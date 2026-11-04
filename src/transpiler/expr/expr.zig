@@ -8,7 +8,10 @@ pub fn transpileExpr(self: *Transpiler, node: *ast.Node) anyerror!void {
             .number => |n| try self.emit("(Dynamic{{ .value = .{{ .float_type = {d} }} }})", .{n}),
             .integer => |i| try self.emit("(Dynamic{{ .value = .{{ .i64_type = {s} }} }})", .{i}),
             .float => |f| try self.emit("(Dynamic{{ .value = .{{ .float_type = {s} }} }})", .{f}),
-            .string => |s| try self.emit("(Dynamic{{ .value = .{{ .str_type = \"{s}\" }} }})", .{s}),
+            .string => |s| {
+                const escaped = @import("expr_string_tools.zig").escapeDoubleQuotesForZig(self.allocator, s);
+                try self.emit("(Dynamic{{ .value = .{{ .str_type = \"{s}\" }} }})", .{escaped});
+            },
             .dstring => |d| {
                 const dedented = @import("expr_string_tools.zig").dedentString(self.allocator, d.value);
                 const escaped = @import("expr_string_tools.zig").escapeForZig(self.allocator, dedented);

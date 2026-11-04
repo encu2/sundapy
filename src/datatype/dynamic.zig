@@ -150,7 +150,20 @@ pub fn fromAny(val: anytype) Dynamic {
     pub fn initFloat(val: f64) Dynamic { return .{ .value = .{ .float_type = val } }; }
     pub fn initComplex(val: std.math.Complex(f64)) Dynamic { return .{ .value = .{ .complex_type = val } }; }
     pub fn initStr(val: []const u8) Dynamic { return .{ .value = .{ .str_type = val } }; }
-    pub fn initList(val: std.ArrayList(Dynamic)) Dynamic { return .{ .value = .{ .list_type = .{ .items = val } } }; }
+    pub fn initList(val: anytype) Dynamic {
+        const T = @TypeOf(val);
+        if (T == std.mem.Allocator) return .{ .value = .{ .list_type = .{ .items = std.ArrayList(Dynamic).empty } } };
+        if (@typeInfo(T) == .@"struct" and @hasField(T, "items")) return .{ .value = .{ .list_type = .{ .items = val } } };
+        return .{ .value = .{ .list_type = .{ .items = std.ArrayList(Dynamic).empty } } };
+    }
+    pub fn initTuple(allocator: std.mem.Allocator, items: []const Dynamic) Dynamic {
+        const slice = allocator.alloc(Dynamic, items.len) catch return .{ .value = .{ .tuple_type = .{} } };
+        @memcpy(slice, items);
+        return .{ .value = .{ .tuple_type = .{ .items = slice, .allocator = allocator } } };
+    }
+    pub fn initTupleSlice(allocator: ?std.mem.Allocator, slice: []const Dynamic) Dynamic {
+        return .{ .value = .{ .tuple_type = .{ .items = slice, .allocator = allocator } } };
+    }
     pub fn initDict(allocator: std.mem.Allocator) Dynamic { return .{ .value = .{ .dict_type = mapping.Dict.init(allocator) catch unreachable } }; }
     pub fn initSet(allocator: std.mem.Allocator) Dynamic { return .{ .value = .{ .set_type = set_type.Set.init(allocator) } }; }
     /// Wrap a heap-allocated struct pointer (class instance) as a Dynamic object.
@@ -176,7 +189,7 @@ pub fn fromAny(val: anytype) Dynamic {
             .bytearray_type => |ba| ba.list.items.len > 0,
             .tuple_type => |t| t.items.len > 0,
             .list_type => |l| l.items.items.len > 0,
-            .dict_type => |d| d.map.count() > 0,
+            .dict_type => @import("dynamic/builtins_conv.zig").dictToBool(self),
             .py_obj_type => |p| if (p) |obj| @import("python_abi.zig").sundapyBridge.isTrue(obj) else false,
             else => true,
         };
@@ -226,6 +239,9 @@ pub fn fromAny(val: anytype) Dynamic {
     pub const delDynamicItem = @import("dynamic_items.zig").delDynamicItem;
     pub const dict_delete = @import("dynamic_items.zig").dict_delete;
     pub const list_delete = @import("dynamic_items.zig").list_delete;
+    pub const setSubscript = @import("dynamic_items.zig").setSubscript;
+    pub const getSubscript = @import("dynamic_items.zig").getSubscript;
+    pub const dictSet = @import("dynamic_items.zig").dictSet; pub const dictGet = @import("dynamic_items.zig").dictGet;
     pub fn print(self: Dynamic) void {
         @import("dynamic/print.zig").printValue(self);
     }
@@ -360,30 +376,5 @@ pub fn stringify(allocator: std.mem.Allocator, val: anytype) Dynamic {
     return Dynamic{ .value = .{ .str_type = stringifyStr(allocator, val) } };
 }
 
-pub fn toDynamicFunc(f: anytype) Dynamic {
-    const T = @TypeOf(f);
-    const info = @typeInfo(T);
-    const fn_info = switch (info) {
-        .@"fn" => info.@"fn",
-        .pointer => |p| switch (@typeInfo(p.child)) {
-            .@"fn" => |f_child| f_child,
-            else => @compileError("toDynamicFunc requires a function"),
-        },
-        else => @compileError("toDynamicFunc requires a function"),
-    };
-    const params = fn_info.params;
-    if (params.len == 0) {
-        return Dynamic{ .value = .{ .func_type_0 = f } };
-    } else if (params.len == 1) {
-        return Dynamic{ .value = .{ .func_type_1 = f } };
-    } else if (params.len == 2) {
-        return Dynamic{ .value = .{ .func_type_2 = f } };
-    } else if (params.len == 3) {
-        return Dynamic{ .value = .{ .func_type_3 = f } };
-    } else if (params.len == 4) {
-        const f_ptr: *const fn (Dynamic, Dynamic, Dynamic, Dynamic) anyerror!Dynamic = @ptrCast(&f);
-        return Dynamic{ .value = .{ .func_type_4 = f_ptr } };
-    } else {
-        @compileError("Unsupported function arity for toDynamicFunc");
-    }
-}
+pub const toDynamicFunc = @import("dynamic_dispatch.zig").toDynamicFunc;
+

@@ -28,6 +28,15 @@ pub inline fn neg(a: Dynamic) Dynamic {
         .i64_type => |v| return Dynamic.initInt(-%v),
         .float_type => |v| return Dynamic.initFloat(-v),
         .bool_type => |v| return Dynamic.initInt(if (v) @as(i64, -1) else @as(i64, 0)),
+        .dict_type => |d| {
+            if (d.get(Dynamic.initStr("__neg__"))) |op_fn| {
+                if (op_fn.value == .func_type_slice) {
+                    const args = [_]Dynamic{a};
+                    if (op_fn.value.func_type_slice(std.heap.page_allocator, &args, null) catch null) |res| return res;
+                }
+            }
+            std.debug.panic("TypeError: bad operand type for unary -\n", .{});
+        },
         else => std.debug.panic("TypeError: bad operand type for unary -\n", .{}),
     }
 }

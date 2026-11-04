@@ -8,7 +8,21 @@ pub fn str_split(self: Dynamic, allocator: std.mem.Allocator, sep: ?Dynamic) !Dy
 }
 
 pub fn str_split_max(self: Dynamic, allocator: std.mem.Allocator, sep: ?Dynamic, maxsplit: ?Dynamic) !Dynamic {
-    if (self.value != .str_type) return error.TypeError;
+    if (self.value != .str_type) {
+        const m = self.builtin_getattr("split");
+        if (!m.isNone()) {
+            if (sep != null and maxsplit != null) {
+                const args = [_]Dynamic{ sep.?, maxsplit.? };
+                return try m.builtin_call(allocator, &args, null);
+            } else if (sep != null) {
+                const args = [_]Dynamic{sep.?};
+                return try m.builtin_call(allocator, &args, null);
+            } else {
+                return try m.builtin_call(allocator, &.{}, null);
+            }
+        }
+        return error.TypeError;
+    }
 
     const max_s: isize = if (maxsplit) |ms| switch (ms.value) {
         .i64_type => |i| @intCast(i),
@@ -44,13 +58,28 @@ pub fn str_split_max(self: Dynamic, allocator: std.mem.Allocator, sep: ?Dynamic,
 }
 
 pub fn str_replace(self: Dynamic, allocator: std.mem.Allocator, old: Dynamic, new: Dynamic) !Dynamic {
-    if (self.value != .str_type or old.value != .str_type or new.value != .str_type) return error.TypeError;
+    if (self.value != .str_type) {
+        const m = self.builtin_getattr("replace");
+        if (!m.isNone()) {
+            const args = [_]Dynamic{ old, new };
+            return try m.builtin_call(allocator, &args, null);
+        }
+        return error.TypeError;
+    }
+    if (old.value != .str_type or new.value != .str_type) return error.TypeError;
     const res = try methods_split.replace(allocator, self.value.str_type, old.value.str_type, new.value.str_type);
     return Dynamic.initStr(res);
 }
 
 pub fn str_join(self: Dynamic, allocator: std.mem.Allocator, iterable: Dynamic) !Dynamic {
-    if (self.value != .str_type) return error.TypeError;
+    if (self.value != .str_type) {
+        const m = self.builtin_getattr("join");
+        if (!m.isNone()) {
+            const args = [_]Dynamic{iterable};
+            return try m.builtin_call(allocator, &args, null);
+        }
+        return error.TypeError;
+    }
     const items: []const Dynamic = switch (iterable.value) {
         .list_type => |l| l.items.items,
         .tuple_type => |t| t.items,
@@ -88,57 +117,140 @@ pub fn str_join(self: Dynamic, allocator: std.mem.Allocator, iterable: Dynamic) 
 }
 
 pub fn str_upper(self: Dynamic, allocator: std.mem.Allocator) !Dynamic {
-    if (self.value != .str_type) return error.TypeError;
+    if (self.value != .str_type) {
+        const m = self.builtin_getattr("upper");
+        if (!m.isNone()) return try m.builtin_call(allocator, &.{}, null);
+        return error.TypeError;
+    }
     const res = try methods_case.upper(allocator, self.value.str_type);
     return Dynamic.initStr(res);
 }
 
 pub fn str_lower(self: Dynamic, allocator: std.mem.Allocator) !Dynamic {
-    if (self.value != .str_type) return error.TypeError;
+    if (self.value != .str_type) {
+        const m = self.builtin_getattr("lower");
+        if (!m.isNone()) return try m.builtin_call(allocator, &.{}, null);
+        return error.TypeError;
+    }
     const res = try methods_case.lower(allocator, self.value.str_type);
     return Dynamic.initStr(res);
 }
 
 pub fn str_startswith(self: Dynamic, allocator: std.mem.Allocator, prefix: Dynamic) !Dynamic {
-    _ = allocator;
-    if (self.value != .str_type or prefix.value != .str_type) return error.TypeError;
-    return Dynamic.initBool(std.mem.startsWith(u8, self.value.str_type, prefix.value.str_type));
+    if (self.value == .str_type) {
+        if (prefix.value == .str_type) return Dynamic.initBool(std.mem.startsWith(u8, self.value.str_type, prefix.value.str_type));
+        if (prefix.value == .bytes_type) return Dynamic.initBool(std.mem.startsWith(u8, self.value.str_type, prefix.value.bytes_type));
+        return error.TypeError;
+    }
+    if (self.value == .bytes_type) {
+        if (prefix.value == .bytes_type) return Dynamic.initBool(std.mem.startsWith(u8, self.value.bytes_type, prefix.value.bytes_type));
+        if (prefix.value == .str_type) return Dynamic.initBool(std.mem.startsWith(u8, self.value.bytes_type, prefix.value.str_type));
+        return error.TypeError;
+    }
+    const m = self.builtin_getattr("startswith");
+    if (!m.isNone()) {
+        const args = [_]Dynamic{prefix};
+        return try m.builtin_call(allocator, &args, null);
+    }
+    return error.TypeError;
 }
 
 pub fn str_endswith(self: Dynamic, allocator: std.mem.Allocator, suffix: Dynamic) !Dynamic {
-    _ = allocator;
-    if (self.value != .str_type or suffix.value != .str_type) return error.TypeError;
-    return Dynamic.initBool(std.mem.endsWith(u8, self.value.str_type, suffix.value.str_type));
+    if (self.value == .str_type) {
+        if (suffix.value == .str_type) return Dynamic.initBool(std.mem.endsWith(u8, self.value.str_type, suffix.value.str_type));
+        if (suffix.value == .bytes_type) return Dynamic.initBool(std.mem.endsWith(u8, self.value.str_type, suffix.value.bytes_type));
+        return error.TypeError;
+    }
+    if (self.value == .bytes_type) {
+        if (suffix.value == .bytes_type) return Dynamic.initBool(std.mem.endsWith(u8, self.value.bytes_type, suffix.value.bytes_type));
+        if (suffix.value == .str_type) return Dynamic.initBool(std.mem.endsWith(u8, self.value.bytes_type, suffix.value.str_type));
+        return error.TypeError;
+    }
+    const m = self.builtin_getattr("endswith");
+    if (!m.isNone()) {
+        const args = [_]Dynamic{suffix};
+        return try m.builtin_call(allocator, &args, null);
+    }
+    return error.TypeError;
 }
 
 pub fn str_find(self: Dynamic, allocator: std.mem.Allocator, sub: Dynamic) !Dynamic {
-    _ = allocator;
-    if (self.value != .str_type or sub.value != .str_type) return error.TypeError;
-    if (std.mem.indexOf(u8, self.value.str_type, sub.value.str_type)) |idx| {
-        return Dynamic.initInt(@intCast(idx));
+    if (self.value == .str_type) {
+        const sub_slice: []const u8 = switch (sub.value) {
+            .str_type => |s| s,
+            .bytes_type => |b| b,
+            else => return error.TypeError,
+        };
+        if (std.mem.indexOf(u8, self.value.str_type, sub_slice)) |idx| {
+            return Dynamic.initInt(@intCast(idx));
+        }
+        return Dynamic.initInt(-1);
     }
-    return Dynamic.initInt(-1);
+    if (self.value == .bytes_type) {
+        const sub_slice: []const u8 = switch (sub.value) {
+            .bytes_type => |b| b,
+            .str_type => |s| s,
+            else => return error.TypeError,
+        };
+        if (std.mem.indexOf(u8, self.value.bytes_type, sub_slice)) |idx| {
+            return Dynamic.initInt(@intCast(idx));
+        }
+        return Dynamic.initInt(-1);
+    }
+    const m = self.builtin_getattr("find");
+    if (!m.isNone()) {
+        const args = [_]Dynamic{sub};
+        return try m.builtin_call(allocator, &args, null);
+    }
+    return error.TypeError;
 }
 
 pub fn str_strip(self: Dynamic, allocator: std.mem.Allocator, chars: ?Dynamic) !Dynamic {
-    _ = allocator;
-    if (self.value != .str_type) return error.TypeError;
+    if (self.value != .str_type) {
+        const m = self.builtin_getattr("strip");
+        if (!m.isNone()) {
+            if (chars) |c| {
+                const args = [_]Dynamic{c};
+                return try m.builtin_call(allocator, &args, null);
+            }
+            return try m.builtin_call(allocator, &.{}, null);
+        }
+        return error.TypeError;
+    }
     const trim_chars = if (chars != null and chars.?.value == .str_type) chars.?.value.str_type else " \t\r\n";
     const res = std.mem.trim(u8, self.value.str_type, trim_chars);
     return Dynamic.initStr(res);
 }
 
 pub fn str_lstrip(self: Dynamic, allocator: std.mem.Allocator, chars: ?Dynamic) !Dynamic {
-    _ = allocator;
-    if (self.value != .str_type) return error.TypeError;
+    if (self.value != .str_type) {
+        const m = self.builtin_getattr("lstrip");
+        if (!m.isNone()) {
+            if (chars) |c| {
+                const args = [_]Dynamic{c};
+                return try m.builtin_call(allocator, &args, null);
+            }
+            return try m.builtin_call(allocator, &.{}, null);
+        }
+        return error.TypeError;
+    }
     const trim_chars = if (chars != null and chars.?.value == .str_type) chars.?.value.str_type else " \t\r\n";
     const res = std.mem.trimStart(u8, self.value.str_type, trim_chars);
     return Dynamic.initStr(res);
 }
 
 pub fn str_rstrip(self: Dynamic, allocator: std.mem.Allocator, chars: ?Dynamic) !Dynamic {
-    _ = allocator;
-    if (self.value != .str_type) return error.TypeError;
+    if (self.value != .str_type) {
+        const m = self.builtin_getattr("rstrip");
+        if (!m.isNone()) {
+            if (chars) |c| {
+                const args = [_]Dynamic{c};
+                return try m.builtin_call(allocator, &args, null);
+            }
+            return try m.builtin_call(allocator, &.{}, null);
+        }
+        return error.TypeError;
+    }
     const trim_chars = if (chars != null and chars.?.value == .str_type) chars.?.value.str_type else " \t\r\n";
     const res = std.mem.trimEnd(u8, self.value.str_type, trim_chars);
     return Dynamic.initStr(res);

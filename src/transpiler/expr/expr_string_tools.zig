@@ -71,3 +71,50 @@ pub fn escapeForZig(allocator: std.mem.Allocator, s: []const u8) []const u8 {
     }
     return out.items;
 }
+
+pub fn escapeDoubleQuotesForZig(allocator: std.mem.Allocator, s: []const u8) []const u8 {
+    var needs_escaping = false;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '\\') {
+            i += 2;
+            continue;
+        }
+        if (s[i] == '"' or s[i] == '\n' or s[i] == '\r') {
+            needs_escaping = true;
+            break;
+        }
+        i += 1;
+    }
+    if (!needs_escaping) return s;
+
+    var out: std.ArrayList(u8) = .empty;
+    i = 0;
+    while (i < s.len) {
+        if (s[i] == '\\' and i + 1 < s.len) {
+            out.appendSlice(allocator, s[i .. i + 2]) catch unreachable;
+            i += 2;
+            continue;
+        }
+        if (s[i] == '"') {
+            out.appendSlice(allocator, "\\\"") catch unreachable;
+            i += 1;
+            continue;
+        }
+        if (s[i] == '\n') {
+            out.appendSlice(allocator, "\\n") catch unreachable;
+            i += 1;
+            continue;
+        }
+        if (s[i] == '\r') {
+            out.appendSlice(allocator, "\\r") catch unreachable;
+            i += 1;
+            continue;
+        }
+        out.append(allocator, s[i]) catch unreachable;
+        i += 1;
+    }
+    return out.items;
+}
+
+

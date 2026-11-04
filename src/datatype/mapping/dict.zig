@@ -128,9 +128,7 @@ pub const Dict = struct {
         }
     }
     
-    pub fn get(self: Dict, key: Dynamic) ?Dynamic {
-        self.lock();
-        defer self.unlock();
+    pub fn getNoLock(self: Dict, key: Dynamic) ?Dynamic {
         var buf: [128]u8 = undefined;
         if (keyToBuf(key, &buf)) |key_str| {
             if (self.map.get(key_str)) |entry| return entry.value;
@@ -145,6 +143,12 @@ pub const Dict = struct {
             return null;
         }
         return null;
+    }
+
+    pub fn get(self: Dict, key: Dynamic) ?Dynamic {
+        self.lock();
+        defer self.unlock();
+        return self.getNoLock(key);
     }
     
     pub fn count(self: Dict) usize {

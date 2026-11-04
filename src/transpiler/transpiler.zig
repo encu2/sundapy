@@ -85,11 +85,22 @@ pub const Transpiler = struct {
     
     pub fn escapeKeyword(self: *Transpiler, name: []const u8) ![]const u8 {
         if (std.mem.eql(u8, name, "*")) { self.label_counter += 1; return std.fmt.allocPrint(self.allocator, "_star_{d}", .{self.label_counter}); }
-        const keywords = [_][]const u8{ "_", "error", "async", "await", "var", "const", "fn", "test", "pub", "inline", "comptime", "switch", "return", "try", "catch", "break", "continue", "if", "else", "while", "for", "and", "or", "struct", "enum", "union", "defer", "errdefer" };
+        const keywords = [_][]const u8{
+            "_", "error", "async", "await", "var", "const", "fn", "test", "pub", "inline", "comptime",
+            "switch", "return", "try", "catch", "break", "continue", "if", "else", "while", "for",
+            "and", "or", "struct", "enum", "union", "defer", "errdefer", "type", "void", "bool",
+            "noreturn", "anyerror", "anyopaque", "isize", "usize", "f16", "f32", "f64", "f80", "f128",
+            "c_short", "c_ushort", "c_int", "c_uint", "c_long", "c_ulong", "c_longlong", "c_ulonglong", "c_longdouble", "c_char",
+        };
         for (keywords) |kw| {
-            if (std.mem.eql(u8, name, kw)) {
-                return std.fmt.allocPrint(self.allocator, "@\"{s}\"", .{name});
+            if (std.mem.eql(u8, name, kw)) return std.fmt.allocPrint(self.allocator, "@\"{s}\"", .{name});
+        }
+        if (name.len >= 2 and (name[0] == 'u' or name[0] == 'i')) {
+            var all_digits = true;
+            for (name[1..]) |c| {
+                if (c < '0' or c > '9') { all_digits = false; break; }
             }
+            if (all_digits) return std.fmt.allocPrint(self.allocator, "@\"{s}\"", .{name});
         }
         const duped = try self.allocator.dupe(u8, name);
         for (duped) |*ch| {
@@ -109,6 +120,13 @@ pub const Transpiler = struct {
         }
         if (std.mem.endsWith(u8, raw, ".zig")) {
             raw = raw[0 .. raw.len - 4];
+        }
+        if (start_idx == 0 and @import("../core/compiler.zig").isNativeStdlib(raw)) {
+            const clean_canon = try self.allocator.dupe(u8, raw);
+            for (clean_canon) |*c| {
+                if (c.* == '.') c.* = '_';
+            }
+            return clean_canon;
         }
         const clean_sub = try self.allocator.dupe(u8, raw);
         defer self.allocator.free(clean_sub);

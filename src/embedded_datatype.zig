@@ -9,6 +9,7 @@ pub const files = [_]struct { []const u8, []const u8 }{
     .{ "dynamic/print.zig", @embedFile("datatype/dynamic/print.zig") },
     .{ "dynamic/str_methods.zig", @embedFile("datatype/dynamic/str_methods.zig") },
     .{ "dynamic_dispatch.zig", @embedFile("datatype/dynamic_dispatch.zig") },
+    .{ "dynamic_dispatch_dict.zig", @embedFile("datatype/dynamic_dispatch_dict.zig") },
     .{ "dynamic_item.zig", @embedFile("datatype/dynamic_item.zig") },
     .{ "dynamic_items.zig", @embedFile("datatype/dynamic_items.zig") },
     .{ "dynamic_ops.zig", @embedFile("datatype/dynamic_ops.zig") },

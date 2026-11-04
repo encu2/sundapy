@@ -191,21 +191,47 @@ pub fn transpileStrictCall(self: *Transpiler, c: anytype) anyerror!void {
         try self.emit("    }}\n", .{});
     } else {
         try self.emit("    }} else {{\n", .{});
-        if (c.args.items.len > 0) {
+        const arg_count = c.args.items.len;
+        if (arg_count > 0) {
             try self.emit("        const _callee_info_{d} = if (@typeInfo(T_callee) == .@\"fn\") @typeInfo(T_callee).@\"fn\" else @typeInfo(@typeInfo(T_callee).pointer.child).@\"fn\";\n", .{lid});
         }
-        try self.emit("        const _raw_call_{d} = _callee(", .{lid});
-        for (c.args.items, 0..) |arg, idx| {
-            try self.emit("_sundapy_cast_param(_sundapy_param_type(_callee_info_{d}, {d}), ", .{ lid, idx });
-            if (is_strict_func or self.is_strict) {
-                try self.transpileExprStrict(arg);
-            } else {
-                try self.transpileExpr(arg);
+        try self.emit("        const _raw_call_{d} = ", .{lid});
+        if (arg_count > 1) {
+            try self.emit("if (comptime _callee_info_{d}.params.len == 1) _callee(.{{ ", .{lid});
+            for (c.args.items, 0..) |arg, idx| {
+                if (is_strict_func or self.is_strict) {
+                    try self.transpileExprStrict(arg);
+                } else {
+                    try self.transpileExpr(arg);
+                }
+                if (idx < arg_count - 1) try self.emit(", ", .{});
             }
-            try self.emit(")", .{});
-            if (idx < c.args.items.len - 1) try self.emit(", ", .{});
+            try self.emit(" }}) else _callee(", .{});
+            for (c.args.items, 0..) |arg, idx| {
+                try self.emit("_sundapy_cast_param(_sundapy_param_type(_callee_info_{d}, {d}), ", .{ lid, idx });
+                if (is_strict_func or self.is_strict) {
+                    try self.transpileExprStrict(arg);
+                } else {
+                    try self.transpileExpr(arg);
+                }
+                try self.emit(")", .{});
+                if (idx < arg_count - 1) try self.emit(", ", .{});
+            }
+            try self.emit(");\n", .{});
+        } else {
+            try self.emit("_callee(", .{});
+            for (c.args.items, 0..) |arg, idx| {
+                try self.emit("_sundapy_cast_param(_sundapy_param_type(_callee_info_{d}, {d}), ", .{ lid, idx });
+                if (is_strict_func or self.is_strict) {
+                    try self.transpileExprStrict(arg);
+                } else {
+                    try self.transpileExpr(arg);
+                }
+                try self.emit(")", .{});
+                if (idx < arg_count - 1) try self.emit(", ", .{});
+            }
+            try self.emit(");\n", .{});
         }
-        try self.emit(");\n", .{});
         try self.emit("        const _res_call_{d} = if (@typeInfo(@TypeOf(_raw_call_{d})) == .error_union) try _raw_call_{d} else _raw_call_{d};\n", .{ lid, lid, lid, lid });
         if (is_strict_func or self.is_strict) {
             try self.emit("        break :blk_{d} @as(anyerror!@TypeOf(_res_call_{d}), _res_call_{d});\n", .{ lid, lid, lid });

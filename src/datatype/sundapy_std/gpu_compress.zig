@@ -231,8 +231,8 @@ pub fn get_codecs() anyerror!Dynamic {
 }
 
 pub fn initBufferHooks() void {
-    gpu_types.buffer_compress_fn = bufferCompressHook;
-    gpu_types.buffer_decompress_inplace_fn = bufferDecompressHook;
+    gpu_types.buffer_compress_hook = bufferCompressHook;
+    gpu_types.buffer_decompress_hook = bufferDecompressHook;
 }
 
 // Slice adaptors for arbitrary-argument Python calls

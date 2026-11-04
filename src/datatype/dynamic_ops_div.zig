@@ -1,7 +1,21 @@
 const std = @import("std");
 const Dynamic = @import("dynamic.zig").Dynamic;
 
+fn tryDictBinOp(lhs: Dynamic, rhs: Dynamic, dunder: []const u8) ?Dynamic {
+    if (lhs.value == .dict_type) {
+        if (lhs.value.dict_type.get(Dynamic.initStr(dunder))) |op_fn| {
+            if (op_fn.value == .func_type_slice) {
+                const args = [_]Dynamic{ lhs, rhs };
+                if (op_fn.value.func_type_slice(std.heap.page_allocator, &args, null) catch null) |res| return res;
+            }
+        }
+    }
+    return null;
+}
+
 pub fn div(a: Dynamic, b: Dynamic) Dynamic {
+    if (tryDictBinOp(a, b, "__truediv__")) |res| return res;
+    if (tryDictBinOp(b, a, "__rtruediv__")) |res| return res;
     if (a.value == .py_obj_type) {
         return @import("python_abi.zig").sundapyBridge.doMath(a.value.py_obj_type.?, b, "/") catch std.debug.panic("Python ABI Math Error for /\n", .{});
     }
@@ -41,6 +55,8 @@ pub fn div(a: Dynamic, b: Dynamic) Dynamic {
 }
 
 pub fn floorDiv(a: Dynamic, b: Dynamic) Dynamic {
+    if (tryDictBinOp(a, b, "__floordiv__")) |res| return res;
+    if (tryDictBinOp(b, a, "__rfloordiv__")) |res| return res;
     if (a.value == .py_obj_type) {
         return @import("python_abi.zig").sundapyBridge.doMath(a.value.py_obj_type.?, b, "//") catch std.debug.panic("Python ABI Math Error for //\n", .{});
     }
@@ -107,6 +123,8 @@ pub fn floorDiv(a: Dynamic, b: Dynamic) Dynamic {
 }
 
 pub fn mod(a: Dynamic, b: Dynamic) Dynamic {
+    if (tryDictBinOp(a, b, "__mod__")) |res| return res;
+    if (tryDictBinOp(b, a, "__rmod__")) |res| return res;
     if (a.value == .py_obj_type) {
         return @import("python_abi.zig").sundapyBridge.doMath(a.value.py_obj_type.?, b, "%") catch std.debug.panic("Python ABI Math Error for %\n", .{});
     }

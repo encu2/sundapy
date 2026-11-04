@@ -2,6 +2,13 @@ const std = @import("std");
 const dynamic = @import("datatype/dynamic.zig");
 const Dynamic = dynamic.Dynamic;
 
+const fact_table = [_]i64{
+    1, 1, 2, 6, 24, 120, 720, 5040, 40320, 362880,
+    3628800, 39916800, 479001600, 6227020800, 87178291200,
+    1307674368000, 20922789888000, 355687428096000,
+    6402373705728000, 121645100408832000, 2432902008176640000,
+};
+
 fn toI64(d: anytype) i64 {
     const T = @TypeOf(d);
     if (T == Dynamic) {
@@ -54,7 +61,10 @@ pub fn popcount(n: anytype) anyerror!Dynamic {
 pub fn bit_length(n: anytype) anyerror!Dynamic {
     const val = toI64(n);
     if (val == 0) return Dynamic.initInt(0);
-    const u: u64 = @intCast(@abs(val));
+    const u: u64 = if (val < 0)
+        (if (val == std.math.minInt(i64)) @as(u64, 1) << 63 else @intCast(-val))
+    else
+        @intCast(val);
     const leading: i64 = @intCast(@clz(u));
     return Dynamic.initInt(64 - leading);
 }
@@ -62,9 +72,9 @@ pub fn bit_length(n: anytype) anyerror!Dynamic {
 pub fn factorial(n: anytype) anyerror!Dynamic {
     const val = toI64(n);
     if (val < 0) return error.ValueError;
-    if (val <= 1) return Dynamic.initInt(1);
-    var acc: i64 = 1;
-    var i: i64 = 2;
+    if (val <= 20) return Dynamic.initInt(fact_table[@intCast(val)]);
+    var acc: i64 = fact_table[20];
+    var i: i64 = 21;
     while (i <= val) : (i += 1) {
         acc *%= i;
     }
@@ -77,12 +87,12 @@ pub fn binomial(n: anytype, k: anytype) anyerror!Dynamic {
     if (k_val < 0 or k_val > n_val) return Dynamic.initInt(0);
     if (k_val == 0 or k_val == n_val) return Dynamic.initInt(1);
     if (k_val > n_val - k_val) k_val = n_val - k_val;
-    var c: i64 = 1;
+    var c: u128 = 1;
     var i: i64 = 0;
     while (i < k_val) : (i += 1) {
-        c = @divExact(c *% (n_val - i), (i + 1));
+        c = (c * @as(u128, @intCast(n_val - i))) / @as(u128, @intCast(i + 1));
     }
-    return Dynamic.initInt(c);
+    return Dynamic.initInt(@intCast(c));
 }
 
 pub fn _is_abi() void {}

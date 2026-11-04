@@ -25,6 +25,15 @@ pub fn builtin_int(self: Dynamic) Dynamic {
             }
             return Dynamic.initInt(0);
         },
+        .dict_type => |d| {
+            if (d.get(Dynamic.initStr("__int__"))) |int_fn| {
+                if (int_fn.value == .func_type_slice) {
+                    const args = [_]Dynamic{self};
+                    if (int_fn.value.func_type_slice(std.heap.page_allocator, &args, null) catch null) |res| return res;
+                }
+            }
+            std.debug.panic("TypeError: int() argument must be a string, a bytes-like object or a real number\n", .{});
+        },
         else => std.debug.panic("TypeError: int() argument must be a string, a bytes-like object or a real number\n", .{}),
     }
 }
@@ -52,8 +61,34 @@ pub fn builtin_float(self: Dynamic) Dynamic {
             }
             return Dynamic.initFloat(0.0);
         },
+        .dict_type => |d| {
+            if (d.get(Dynamic.initStr("__float__"))) |fl_fn| {
+                if (fl_fn.value == .func_type_slice) {
+                    const args = [_]Dynamic{self};
+                    if (fl_fn.value.func_type_slice(std.heap.page_allocator, &args, null) catch null) |res| return res;
+                }
+            }
+            std.debug.panic("TypeError: float() argument must be a string or a real number\n", .{});
+        },
         else => std.debug.panic("TypeError: float() argument must be a string or a real number\n", .{}),
     }
+}
+
+pub fn dictToBool(self: Dynamic) bool {
+    const d = self.value.dict_type;
+    if (d.get(Dynamic.initStr("__bool__"))) |bfn| {
+        if (bfn.value == .func_type_slice) {
+            const args = [_]Dynamic{self};
+            if (bfn.value.func_type_slice(std.heap.page_allocator, &args, null) catch null) |res| return res.toBool();
+        }
+    }
+    if (d.get(Dynamic.initStr("__len__"))) |lfn| {
+        if (lfn.value == .func_type_slice) {
+            const args = [_]Dynamic{self};
+            if (lfn.value.func_type_slice(std.heap.page_allocator, &args, null) catch null) |res| return res.toInt() > 0;
+        }
+    }
+    return d.map.count() > 0;
 }
 pub fn builtin_str(self: Dynamic, alloc: std.mem.Allocator) Dynamic {
     switch (self.value) {
@@ -106,6 +141,14 @@ pub fn builtin_str(self: Dynamic, alloc: std.mem.Allocator) Dynamic {
             return Dynamic.initStr(buf.toOwnedSlice(alloc) catch "[]");
         },
         .dict_type => |d| {
+            if (d.get(Dynamic.initStr("__str__"))) |str_fn| {
+                if (str_fn.value == .func_type_slice) {
+                    const args = [_]Dynamic{self};
+                    if (str_fn.value.func_type_slice(alloc, &args, null) catch null) |res| {
+                        return res;
+                    }
+                }
+            }
             var buf: std.ArrayList(u8) = .empty;
             buf.append(alloc, '{') catch unreachable;
             var it = d.map.iterator();

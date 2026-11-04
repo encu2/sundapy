@@ -1,7 +1,21 @@
 const std = @import("std");
 const Dynamic = @import("dynamic.zig").Dynamic;
 
+fn tryDictBinOp(lhs: Dynamic, rhs: Dynamic, dunder: []const u8) ?Dynamic {
+    if (lhs.value == .dict_type) {
+        if (lhs.value.dict_type.get(Dynamic.initStr(dunder))) |op_fn| {
+            if (op_fn.value == .func_type_slice) {
+                const args = [_]Dynamic{ lhs, rhs };
+                if (op_fn.value.func_type_slice(std.heap.page_allocator, &args, null) catch null) |res| return res;
+            }
+        }
+    }
+    return null;
+}
+
 pub fn eq(a: Dynamic, b: Dynamic) Dynamic {
+    if (tryDictBinOp(a, b, "__eq__")) |res| return res;
+    if (tryDictBinOp(b, a, "__eq__")) |res| return res;
     if (a.value == .py_obj_type) {
         if (a.value.py_obj_type) |p| return Dynamic.initBool(@import("python_abi.zig").sundapyBridge.compare(p, b, 2));
         return Dynamic.initBool(false);
@@ -90,16 +104,25 @@ pub fn eq(a: Dynamic, b: Dynamic) Dynamic {
         .dict_type => |av| {
             switch (b.value) {
                 .dict_type => |bv| {
+                    if (av.map == bv.map) return Dynamic.initBool(true);
                     if (av.count() != bv.count()) return Dynamic.initBool(false);
-                    av.lock();
-                    defer av.unlock();
+                    if (@intFromPtr(av.lock_state) < @intFromPtr(bv.lock_state)) {
+                        av.lock();
+                        bv.lock();
+                    } else {
+                        bv.lock();
+                        av.lock();
+                    }
+                    defer {
+                        av.unlock();
+                        bv.unlock();
+                    }
                     var it = av.map.iterator();
                     while (it.next()) |entry| {
-                        const val_b = bv.get(entry.value_ptr.key) orelse return Dynamic.initBool(false);
+                        const val_b = bv.getNoLock(entry.value_ptr.key) orelse return Dynamic.initBool(false);
                         if (!eq(entry.value_ptr.value, val_b).toBool()) return Dynamic.initBool(false);
                     }
                     return Dynamic.initBool(true);
-
                 },
                 else => return Dynamic.initBool(false),
             }
@@ -143,6 +166,7 @@ inline fn isNumOrBool(d: Dynamic) bool {
 }
 
 pub fn lt(a: Dynamic, b: Dynamic) Dynamic {
+    if (tryDictBinOp(a, b, "__lt__")) |res| return res;
     if (isIntOrBool(a) and isIntOrBool(b)) return Dynamic.initBool(a.toInt() < b.toInt());
     if (isNumOrBool(a) and isNumOrBool(b)) return Dynamic.initBool(a.toFloat() < b.toFloat());
     if (a.value == .str_type and b.value == .str_type) return Dynamic.initBool(std.mem.lessThan(u8, a.value.str_type, b.value.str_type));
@@ -150,6 +174,8 @@ pub fn lt(a: Dynamic, b: Dynamic) Dynamic {
 }
 
 pub fn gt(a: Dynamic, b: Dynamic) Dynamic {
+    if (tryDictBinOp(a, b, "__gt__")) |res| return res;
+    if (tryDictBinOp(b, a, "__lt__")) |res| return res;
     if (isIntOrBool(a) and isIntOrBool(b)) return Dynamic.initBool(a.toInt() > b.toInt());
     if (isNumOrBool(a) and isNumOrBool(b)) return Dynamic.initBool(a.toFloat() > b.toFloat());
     if (a.value == .str_type and b.value == .str_type) return Dynamic.initBool(std.mem.lessThan(u8, b.value.str_type, a.value.str_type));
@@ -157,6 +183,8 @@ pub fn gt(a: Dynamic, b: Dynamic) Dynamic {
 }
 
 pub fn le(a: Dynamic, b: Dynamic) Dynamic {
+    if (tryDictBinOp(a, b, "__le__")) |res| return res;
+    if (tryDictBinOp(a, b, "__lt__")) |res| return if (res.toBool()) res else eq(a, b);
     if (isIntOrBool(a) and isIntOrBool(b)) return Dynamic.initBool(a.toInt() <= b.toInt());
     if (isNumOrBool(a) and isNumOrBool(b)) return Dynamic.initBool(a.toFloat() <= b.toFloat());
     if (a.value == .str_type and b.value == .str_type) return Dynamic.initBool(std.mem.lessThan(u8, a.value.str_type, b.value.str_type) or std.mem.eql(u8, a.value.str_type, b.value.str_type));
@@ -164,6 +192,8 @@ pub fn le(a: Dynamic, b: Dynamic) Dynamic {
 }
 
 pub fn ge(a: Dynamic, b: Dynamic) Dynamic {
+    if (tryDictBinOp(a, b, "__ge__")) |res| return res;
+    if (tryDictBinOp(a, b, "__lt__")) |res| return Dynamic.initBool(!res.toBool());
     if (isIntOrBool(a) and isIntOrBool(b)) return Dynamic.initBool(a.toInt() >= b.toInt());
     if (isNumOrBool(a) and isNumOrBool(b)) return Dynamic.initBool(a.toFloat() >= b.toFloat());
     if (a.value == .str_type and b.value == .str_type) return Dynamic.initBool(std.mem.lessThan(u8, b.value.str_type, a.value.str_type) or std.mem.eql(u8, a.value.str_type, b.value.str_type));
@@ -186,13 +216,28 @@ pub fn contains(collection: Dynamic, item: Dynamic) Dynamic {
             return Dynamic.initBool(false);
         },
         .str_type => |sv| {
-            if (item.value == .str_type) {
-                if (std.mem.indexOf(u8, sv, item.value.str_type) != null) return Dynamic.initBool(true);
-                return Dynamic.initBool(false);
-            }
-            return Dynamic.initBool(false);
+            const sub = switch (item.value) {
+                .str_type => |s| s,
+                .bytes_type => |b| b,
+                else => return Dynamic.initBool(false),
+            };
+            return Dynamic.initBool(std.mem.indexOf(u8, sv, sub) != null);
+        },
+        .bytes_type => |bv| {
+            const sub = switch (item.value) {
+                .bytes_type => |b| b,
+                .str_type => |s| s,
+                else => return Dynamic.initBool(false),
+            };
+            return Dynamic.initBool(std.mem.indexOf(u8, bv, sub) != null);
         },
         .dict_type => |dv| {
+            if (dv.get(Dynamic.initStr("__contains__"))) |c_fn| {
+                if (c_fn.value == .func_type_slice) {
+                    const args = [_]Dynamic{ collection, item };
+                    if (c_fn.value.func_type_slice(std.heap.page_allocator, &args, null) catch null) |res| return res;
+                }
+            }
             return Dynamic.initBool(dv.get(item) != null);
         },
         .set_type => |sv| {

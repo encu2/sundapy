@@ -8,9 +8,11 @@ const mapping = @import("../mapping.zig");
         if (self.value == .list_type) {
             try self.value.list_type.items.append(alloc, item);
             return Dynamic.initNone();
-        } else if (self.value == .py_obj_type) {
+        }
+        const m = self.builtin_getattr("append");
+        if (!m.isNone()) {
             const args = [_]Dynamic{item};
-            return try self.builtin_getattr("append").builtin_call(alloc, &args, null);
+            return try m.builtin_call(alloc, &args, null);
         }
         return error.AttributeError;
     }
@@ -24,9 +26,11 @@ const mapping = @import("../mapping.zig");
             if (idx > len_i64) idx = len_i64;
             try self.value.list_type.items.insert(alloc, @intCast(idx), item);
             return Dynamic.initNone();
-        } else if (self.value == .py_obj_type) {
+        }
+        const m = self.builtin_getattr("insert");
+        if (!m.isNone()) {
             const args = [_]Dynamic{ index, item };
-            return try self.builtin_getattr("insert").builtin_call(alloc, &args, null);
+            return try m.builtin_call(alloc, &args, null);
         }
         return error.AttributeError;
     }
@@ -40,9 +44,11 @@ const mapping = @import("../mapping.zig");
                 }
             }
             std.debug.panic("ValueError: list.remove(x): x not in list\n", .{});
-        } else if (self.value == .py_obj_type) {
+        }
+        const m = self.builtin_getattr("remove");
+        if (!m.isNone()) {
             const args = [_]Dynamic{item};
-            return try self.builtin_getattr("remove").builtin_call(std.heap.c_allocator, &args, null);
+            return try m.builtin_call(std.heap.c_allocator, &args, null);
         }
         return error.AttributeError;
     }
@@ -51,8 +57,10 @@ const mapping = @import("../mapping.zig");
             const items = self.value.list_type.items.items;
             std.mem.reverse(Dynamic, items);
             return Dynamic.initNone();
-        } else if (self.value == .py_obj_type) {
-            return try self.builtin_getattr("reverse").builtin_call(std.heap.c_allocator, &.{}, null);
+        }
+        const m = self.builtin_getattr("reverse");
+        if (!m.isNone()) {
+            return try m.builtin_call(std.heap.c_allocator, &.{}, null);
         }
         return error.AttributeError;
     }
@@ -82,8 +90,10 @@ const mapping = @import("../mapping.zig");
     pub fn list_pop(self: *Dynamic) !Dynamic {
         if (self.value == .list_type) {
             return self.value.list_type.items.pop() orelse std.debug.panic("IndexError: pop from empty list\n", .{});
-        } else if (self.value == .py_obj_type) {
-            return try self.builtin_getattr("pop").builtin_call(std.heap.c_allocator, &.{}, null);
+        }
+        const m = self.builtin_getattr("pop");
+        if (!m.isNone()) {
+            return try m.builtin_call(std.heap.c_allocator, &.{}, null);
         }
         return error.AttributeError;
     }
@@ -100,10 +110,17 @@ const mapping = @import("../mapping.zig");
                 _ = self.value.dict_type.remove(index);
                 return val;
             }
+            const m = self.builtin_getattr("pop");
+            if (!m.isNone()) {
+                const args = [_]Dynamic{index};
+                return try m.builtin_call(std.heap.c_allocator, &args, null);
+            }
             return error.KeyError;
-        } else if (self.value == .py_obj_type) {
+        }
+        const m = self.builtin_getattr("pop");
+        if (!m.isNone()) {
             const args = [_]Dynamic{index};
-            return try self.builtin_getattr("pop").builtin_call(std.heap.c_allocator, &args, null);
+            return try m.builtin_call(std.heap.c_allocator, &args, null);
         }
         return error.AttributeError;
     }
@@ -116,6 +133,10 @@ const mapping = @import("../mapping.zig");
             defer self.value.dict_type.unlock();
             self.value.dict_type.map.clearRetainingCapacity();
             return Dynamic.initNone();
+        }
+        const m = self.builtin_getattr("clear");
+        if (!m.isNone()) {
+            return try m.builtin_call(std.heap.c_allocator, &.{}, null);
         }
         return error.AttributeError;
     }
@@ -135,8 +156,11 @@ const mapping = @import("../mapping.zig");
             while (it.next()) |entry| {
                 try new_dict.value.dict_type.put(entry.value_ptr.key, entry.value_ptr.value);
             }
-
             return new_dict;
+        }
+        const m = self.builtin_getattr("copy");
+        if (!m.isNone()) {
+            return try m.builtin_call(alloc, &.{}, null);
         }
         return error.AttributeError;
     }
@@ -156,6 +180,11 @@ const mapping = @import("../mapping.zig");
                 }
                 return Dynamic.initNone();
             }
+        }
+        const m = self.builtin_getattr("extend");
+        if (!m.isNone()) {
+            const args = [_]Dynamic{iterable};
+            return try m.builtin_call(alloc, &args, null);
         }
         return error.AttributeError;
     }

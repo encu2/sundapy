@@ -12,7 +12,7 @@ pub const Set = struct {
     }
 
     pub fn deinit(self: *Set) void {
-        self.items.deinit();
+        self.items.deinit(std.heap.c_allocator);
     }
     
     pub fn add(self: *Set, alloc: std.mem.Allocator, item: Dynamic) !void {

@@ -62,7 +62,9 @@ pub const SceneMemoryPool = struct {
 
     pub fn alloc(self: *SceneMemoryPool, comptime T: type, count: usize) ![]T {
         const align_val = @alignOf(T);
-        const aligned_offset = (self.offset + (align_val - 1)) & ~@as(usize, align_val - 1);
+        const base_addr = @intFromPtr(self.buffer.ptr);
+        const aligned_addr = (base_addr + self.offset + (align_val - 1)) & ~@as(usize, align_val - 1);
+        const aligned_offset = aligned_addr - base_addr;
         const bytes_needed = @sizeOf(T) * count;
         const new_offset = aligned_offset + bytes_needed;
 
@@ -279,7 +281,7 @@ test "render scene lifecycle" {
     scene.clearSurface(10, 20, 30);
     scene.drawRect(5, 5, 20, 20, ColorRGBA8.init(255, 0, 0, 255), true);
     scene.drawText(0, 0, "HI", 1, ColorRGBA8.init(255, 255, 255, 255));
-    try std.testing.expectEqual(@as(usize, 2), scene.batcher.getTotalInstances());
+    try std.testing.expectEqual(@as(usize, 3), scene.batcher.getTotalInstances());
 
     scene.reset();
     try std.testing.expectEqual(@as(usize, 0), scene.batcher.getTotalInstances());

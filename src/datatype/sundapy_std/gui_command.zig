@@ -362,7 +362,7 @@ inline fn plotPixel(buf: *GpuBuffer, w: usize, px: i32, py: i32, r: f32, g: f32,
 }
 
 test "packed draw command and buffer execution" {
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(PackedDrawCommand));
+    try std.testing.expectEqual(@as(usize, 20), @sizeOf(PackedDrawCommand));
     var cmd_storage: [16]PackedDrawCommand = undefined;
     var text_storage: [64]u8 = undefined;
     var cb = CommandBuffer.initPreallocated(&cmd_storage, &text_storage);

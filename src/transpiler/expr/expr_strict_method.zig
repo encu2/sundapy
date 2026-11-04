@@ -30,72 +30,7 @@ pub fn transpileStrictMethodCall(self: *Transpiler, m: anytype) anyerror!void {
     if (try @import("expr_math_intrinsics.zig").tryLowerMathIntrinsic(self, m)) return;
     const is_class = (m.method.len > 0 and m.method[0] >= 'A' and m.method[0] <= 'Z');
     if (is_class) {
-        self.label_counter += 1;
-        const lid = self.label_counter;
-        try self.emit("(blk_{d}: {{\n", .{lid});
-        try self.emitIndent();
-        try self.emit("    const _target_{d} = ", .{lid});
-        try self.transpileExpr(m.target);
-        try self.emit(";\n", .{});
-        try self.emitIndent();
-        try self.emit("    const T_target_{d} = @TypeOf(_target_{d});\n", .{lid, lid});
-        try self.emitIndent();
-        try self.emit("    if (comptime T_target_{d} == dynamic.Dynamic or (T_target_{d} == type and @hasDecl(_target_{d}, \"builtin_getattr\"))) {{\n", .{ lid, lid, lid });
-        try self.emitIndent();
-        try self.emit("        var _args_arr = [_]dynamic.Dynamic{{", .{});
-        for (m.args.items, 0..) |arg, idx| {
-            if (self.is_strict) {
-                try self.emit("dynamic.Dynamic.fromAny(", .{}); try self.transpileExprStrict(arg); try self.emit(")", .{});
-            } else {
-                try self.transpileExpr(arg);
-            }
-            if (idx < m.args.items.len - 1) try self.emit(", ", .{});
-        }
-        try self.emit("}};\n", .{});
-        if (m.kwargs.items.len > 0) {
-            try self.emitIndent();
-            try self.emit("        var _kwargs_dict = dynamic.Dynamic.initDict(alloc);\n", .{});
-            for (m.kwargs.items) |kw| {
-                try self.emitIndent();
-                try self.emit("        _kwargs_dict.setDynamicItem(dynamic.Dynamic.initStr(\"{s}\"), ", .{kw.key});
-                if (self.is_strict) {
-                    try self.emit("dynamic.Dynamic.fromAny(", .{}); try self.transpileExprStrict(kw.value); try self.emit(")", .{});
-                } else {
-                    try self.transpileExpr(kw.value);
-                }
-                try self.emit(") catch {{}};\n", .{});
-            }
-            try self.emitIndent();
-            try self.emit("        break :blk_{d} try _target_{d}.builtin_getattr(\"{s}\").builtin_call(alloc, &_args_arr, _kwargs_dict);\n", .{lid, lid, m.method});
-        } else {
-            try self.emitIndent();
-            try self.emit("        break :blk_{d} try _target_{d}.builtin_getattr(\"{s}\").builtin_call(alloc, &_args_arr, null);\n", .{lid, lid, m.method});
-        }
-        try self.emitIndent();
-        try self.emit("    }} else {{\n", .{});
-        try self.emitIndent();
-        try self.emit("        var obj = _target_{d}.{s}{{}};\n", .{lid, m.method});
-        try self.emitIndent();
-        try self.emit("        if (@hasDecl(@TypeOf(obj), \"__init__\")) {{\n", .{});
-        try self.emitIndent();
-        try self.emit("            _ = try obj.__init__(", .{});
-        for (m.args.items, 0..) |arg, idx| {
-            if (self.is_strict) {
-                try self.transpileExprStrict(arg);
-            } else {
-                try self.transpileExpr(arg);
-            }
-            if (idx < m.args.items.len - 1) try self.emit(", ", .{});
-        }
-        try self.emit(");\n", .{});
-        try self.emitIndent();
-        try self.emit("        }}\n", .{});
-        try self.emitIndent();
-        try self.emit("        break :blk_{d} obj;\n", .{lid});
-        try self.emitIndent();
-        try self.emit("    }}\n", .{});
-        try self.emit("}})", .{});
-        return;
+        return @import("expr_strict_method_class.zig").transpileClassMethodCall(self, m);
     }
     var target_is_module = false;
     if (m.target.* == .identifier) {
@@ -108,15 +43,18 @@ pub fn transpileStrictMethodCall(self: *Transpiler, m: anytype) anyerror!void {
         }
     } else if (m.target.* == .getattr) {
         if (getRootId(m.target)) |root_name| {
-            if (self.c_imported_modules.contains(root_name)) {
+            for (self.imported_modules.items) |mod| {
+                if (std.mem.eql(u8, root_name, mod)) { target_is_module = true; break; }
+            }
+            if (!target_is_module and self.c_imported_modules.contains(root_name)) {
                 target_is_module = true;
-            } else if (self.module_aliases.get(root_name)) |orig| {
-                if (std.mem.endsWith(u8, orig, ".h") or std.mem.endsWith(u8, orig, ".c") or std.mem.endsWith(u8, orig, ".zig")) target_is_module = true;
+            } else if (!target_is_module and self.module_aliases.get(root_name) != null) {
+                target_is_module = true;
             }
         }
         if (!target_is_module and (m.target.getattr.attr.len > 0 and m.target.getattr.attr[0] >= 'A' and m.target.getattr.attr[0] <= 'Z')) target_is_module = true;
     }
-    const is_string_method = !target_is_module and (std.mem.eql(u8, m.method, "split") or std.mem.eql(u8, m.method, "replace") or (std.mem.eql(u8, m.method, "join") and m.args.items.len > 0) or std.mem.eql(u8, m.method, "upper") or std.mem.eql(u8, m.method, "lower") or std.mem.eql(u8, m.method, "startswith") or std.mem.eql(u8, m.method, "endswith") or std.mem.eql(u8, m.method, "find") or std.mem.eql(u8, m.method, "strip") or std.mem.eql(u8, m.method, "lstrip") or std.mem.eql(u8, m.method, "rstrip"));
+    const is_string_method = !target_is_module and (std.mem.eql(u8, m.method, "split") or std.mem.eql(u8, m.method, "replace") or (std.mem.eql(u8, m.method, "join") and m.args.items.len == 1) or std.mem.eql(u8, m.method, "upper") or std.mem.eql(u8, m.method, "lower") or std.mem.eql(u8, m.method, "startswith") or std.mem.eql(u8, m.method, "endswith") or std.mem.eql(u8, m.method, "find") or std.mem.eql(u8, m.method, "strip") or std.mem.eql(u8, m.method, "lstrip") or std.mem.eql(u8, m.method, "rstrip"));
     const is_list_method = !target_is_module and (std.mem.eql(u8, m.method, "append") or std.mem.eql(u8, m.method, "pop") or std.mem.eql(u8, m.method, "sort") or std.mem.eql(u8, m.method, "insert") or std.mem.eql(u8, m.method, "remove") or std.mem.eql(u8, m.method, "reverse") or std.mem.eql(u8, m.method, "count") or std.mem.eql(u8, m.method, "index") or std.mem.eql(u8, m.method, "clear") or std.mem.eql(u8, m.method, "copy") or std.mem.eql(u8, m.method, "extend"));
     const is_general_method = !target_is_module and !(is_string_method or is_list_method);
     
@@ -205,18 +143,46 @@ pub fn transpileStrictMethodCall(self: *Transpiler, m: anytype) anyerror!void {
         try self.emit("                break :blk_{d} _obj_{d};\n", .{lid, lid});
         try self.emit("            }}\n", .{});
         try self.emit("        }} else {{\n", .{});
-        try self.emit("            const _fn_{d} = _target_{d}.{s};\n", .{lid, lid, m.method});
-        if (m.args.items.len > 0) {
+        const m_len = m.args.items.len;
+            try self.emit("            const _fn_{d} = _target_{d}.{s};\n", .{lid, lid, m.method});
             try self.emit("            const _fn_info_{d} = @typeInfo(@TypeOf(_fn_{d})).@\"fn\";\n", .{lid, lid});
-        }
-        try self.emit("            const _raw_{d} = _fn_{d}(", .{lid, lid});
-        for (m.args.items, 0..) |arg, idx| {
-            try self.emit("_sundapy_cast_param(_sundapy_param_type(_fn_info_{d}, {d}), ", .{lid, idx});
-            if (self.is_strict) { try self.transpileExprStrict(arg); } else { try self.transpileExpr(arg); }
-            try self.emit(")", .{});
-            if (idx < m.args.items.len - 1) try self.emit(", ", .{});
-        }
-        try self.emit(");\n", .{});
+            for (m.args.items, 0..) |arg, idx| {
+                try self.emit("            const _arg_{d}_{d} = ", .{lid, idx});
+                if (self.is_strict) { try self.transpileExprStrict(arg); } else { try self.transpileExpr(arg); }
+                try self.emit(";\n", .{});
+            }
+            try self.emit("            const _raw_{d} = blk_call_{d}: {{\n", .{lid, lid});
+            try self.emit("                if (comptime _fn_info_{d}.params.len == {d}) {{\n", .{lid, m_len});
+            try self.emit("                    break :blk_call_{d} _fn_{d}(", .{lid, lid});
+            for (0..m_len) |idx| {
+                try self.emit("_sundapy_cast_param(_sundapy_param_type(_fn_info_{d}, {d}), _arg_{d}_{d})", .{lid, idx, lid, idx});
+                if (idx < m_len - 1) try self.emit(", ", .{});
+            }
+            try self.emit(");\n", .{});
+            for (1..6) |extra| {
+                try self.emit("                }} else if (comptime _fn_info_{d}.params.len == {d}) {{\n", .{lid, m_len + extra});
+                try self.emit("                    break :blk_call_{d} _fn_{d}(", .{lid, lid});
+                for (0..m_len) |idx| {
+                    try self.emit("_sundapy_cast_param(_sundapy_param_type(_fn_info_{d}, {d}), _arg_{d}_{d}), ", .{lid, idx, lid, idx});
+                }
+                for (0..extra) |e_idx| {
+                    try self.emit("Dynamic.initNone()", .{});
+                    if (e_idx < extra - 1) try self.emit(", ", .{});
+                }
+                try self.emit(");\n", .{});
+            }
+            if (m_len > 1) {
+                try self.emit("                }} else if (comptime _fn_info_{d}.params.len == 1) {{\n", .{lid});
+                try self.emit("                    break :blk_call_{d} _fn_{d}(.{{ ", .{lid, lid});
+                for (0..m_len) |idx| {
+                    try self.emit("_arg_{d}_{d}", .{lid, idx});
+                    if (idx < m_len - 1) try self.emit(", ", .{});
+                }
+                try self.emit(" }});\n", .{});
+            }
+            try self.emit("                }} else {{\n", .{});
+            try self.emit("                    @panic(\"function arity mismatch\");\n", .{});
+            try self.emit("                }}\n            }};\n", .{});
         if (self.try_depth > 0) {
             try self.emit("            const _call_res_{d} = if (@typeInfo(@TypeOf(_raw_{d})) == .error_union) (_raw_{d} catch |err_{d}| break :try_blk_{d} err_{d}) else _raw_{d};\n", .{ lid, lid, lid, lid, self.try_depth, lid, lid });
         } else {
@@ -251,11 +217,20 @@ pub fn transpileStrictMethodCall(self: *Transpiler, m: anytype) anyerror!void {
                 try self.emit(") catch {{}};\n", .{});
             }
             try self.emit("        const _fn_{d} = if (@typeInfo(@TypeOf(_target_{d}.builtin_getattr(\"{s}\"))) == .error_union) try _target_{d}.builtin_getattr(\"{s}\") else _target_{d}.builtin_getattr(\"{s}\");\n", .{lid, lid, m.method, lid, m.method, lid, m.method});
-            try self.emit("        break :blk_{d} try _fn_{d}.builtin_call(alloc, &_args_arr, _kwargs_dict);\n", .{lid, lid});
+            try self.emit("        const _call_res_{d} = try _fn_{d}.builtin_call(alloc, &_args_arr, _kwargs_dict);\n", .{lid, lid});
         } else {
             try self.emit("        const _fn_{d} = if (@typeInfo(@TypeOf(_target_{d}.builtin_getattr(\"{s}\"))) == .error_union) try _target_{d}.builtin_getattr(\"{s}\") else _target_{d}.builtin_getattr(\"{s}\");\n", .{lid, lid, m.method, lid, m.method, lid, m.method});
-            try self.emit("        break :blk_{d} try _fn_{d}.builtin_call(alloc, &_args_arr, null);\n", .{lid, lid});
+            try self.emit("        const _call_res_{d} = try _fn_{d}.builtin_call(alloc, &_args_arr, null);\n", .{lid, lid});
         }
+        for (m.args.items, 0..) |arg, idx| {
+            if (arg.* == .identifier) {
+                const nm = arg.identifier.name;
+                if (!std.mem.eql(u8, nm, "True") and !std.mem.eql(u8, nm, "False") and !std.mem.eql(u8, nm, "None") and !std.mem.eql(u8, nm, "Ellipsis")) {
+                    try self.emit("        if (comptime !@typeInfo(@TypeOf(&{s})).pointer.is_const) {s} = _args_arr[{d}];\n", .{ nm, nm, idx });
+                }
+            }
+        }
+        try self.emit("        break :blk_{d} _call_res_{d};\n", .{ lid, lid });
         try self.emit("    }} else {{\n", .{});
         try self.emit("        break :blk_{d} Dynamic{{ .value = .none_type }};\n", .{lid});
         try self.emit("    }}\n", .{});
@@ -270,6 +245,7 @@ pub fn transpileStrictMethodCall(self: *Transpiler, m: anytype) anyerror!void {
         try self.emit("    var _target_{d} = ", .{lid});
         try self.transpileExpr(m.target);
         try self.emit(";\n", .{});
+        try self.emit("    _ = &_target_{d};\n", .{lid});
         try self.emit("    const T_target_{d} = @TypeOf(_target_{d});\n", .{ lid, lid });
         try self.emit("    if (T_target_{d} == dynamic.Dynamic) {{\n", .{lid});
         try self.emit("        var _args_arr = [_]Dynamic{{", .{});
@@ -298,15 +274,22 @@ pub fn transpileStrictMethodCall(self: *Transpiler, m: anytype) anyerror!void {
             } else {
                 try self.emit("        const _call_res_{d} = try _target_{d}.builtin_getattr(\"{s}\").builtin_call(alloc, &_args_arr, _kwargs_dict);\n", .{ lid, lid, m.method });
             }
-            try self.emit("        break :blk_{d} _call_res_{d};\n", .{ lid, lid });
         } else {
             if (self.try_depth > 0) {
                 try self.emit("        const _call_res_{d} = _target_{d}.builtin_getattr(\"{s}\").builtin_call(alloc, &_args_arr, null) catch |err_{d}| break :try_blk_{d} err_{d};\n", .{ lid, lid, m.method, self.label_counter, self.try_depth, self.label_counter });
             } else {
                 try self.emit("        const _call_res_{d} = try _target_{d}.builtin_getattr(\"{s}\").builtin_call(alloc, &_args_arr, null);\n", .{ lid, lid, m.method });
             }
-            try self.emit("        break :blk_{d} _call_res_{d};\n", .{ lid, lid });
         }
+        for (m.args.items, 0..) |arg, idx| {
+            if (arg.* == .identifier) {
+                const nm = arg.identifier.name;
+                if (!std.mem.eql(u8, nm, "True") and !std.mem.eql(u8, nm, "False") and !std.mem.eql(u8, nm, "None") and !std.mem.eql(u8, nm, "Ellipsis")) {
+                    try self.emit("        if (comptime !@typeInfo(@TypeOf(&{s})).pointer.is_const) {s} = _args_arr[{d}];\n", .{ nm, nm, idx });
+                }
+            }
+        }
+        try self.emit("        break :blk_{d} _call_res_{d};\n", .{ lid, lid });
         try self.emit("    }} else {{\n", .{});
         try self.emit("        const _raw_{d} = _target_{d}.{s}(", .{ lid, lid, m.method });
         for (m.args.items, 0..) |arg, idx| {
@@ -343,9 +326,16 @@ pub fn transpileStrictMethodCall(self: *Transpiler, m: anytype) anyerror!void {
     self.label_counter += 1;
     const lid = self.label_counter;
     try self.emit("((blk_{d}: {{\n", .{lid});
-    try self.emit("    var _target_{d} = ", .{lid});
-    try self.transpileExpr(m.target);
-    try self.emit(";\n", .{});
+    if (is_list_method) {
+        try self.emit("    var _target_{d} = ", .{lid});
+        try self.transpileExpr(m.target);
+        try self.emit(";\n", .{});
+        try self.emit("    _ = &_target_{d};\n", .{lid});
+    } else {
+        try self.emit("    const _target_{d} = ", .{lid});
+        try self.transpileExpr(m.target);
+        try self.emit(";\n", .{});
+    }
     if (self.try_depth > 0) try self.emit("    const _res_{d} = _target_{d}", .{ lid, lid }) else try self.emit("    const _res_{d} = try _target_{d}", .{ lid, lid });
                              
     if (is_string_method) {

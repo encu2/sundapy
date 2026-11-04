@@ -31,7 +31,9 @@ fn emitGlobalTupleTarget(self: *Transpiler, tgt: *ast.Node, global_vars: *std.St
         .identifier => |id| {
             if (!global_vars.contains(id.name)) {
                 try global_vars.put(id.name, true);
-                try self.emit("pub var {s}: Dynamic = undefined;\n", .{id.name});
+                const esc_id = try self.escapeKeyword(id.name);
+                defer self.allocator.free(esc_id);
+                try self.emit("pub var {s}: Dynamic = undefined;\n", .{esc_id});
             }
         },
         .starred => |s| try emitGlobalTupleTarget(self, s.value, global_vars),
@@ -45,10 +47,7 @@ fn emitGlobalTupleTarget(self: *Transpiler, tgt: *ast.Node, global_vars: *std.St
 pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const u8 {
     var prefix_buf = try self.allocator.alloc(u8, self.depth * 3);
     defer self.allocator.free(prefix_buf);
-    var _d: usize = 0;
-    while (_d < self.depth) : (_d += 1) {
-        @memcpy(prefix_buf[_d * 3 .. _d * 3 + 3], "../");
-    }
+    for (0..self.depth) |d| @memcpy(prefix_buf[d * 3 .. d * 3 + 3], "../");
     const prefix = prefix_buf;
 
 // First pass: check for #strict and collect imports recursively
@@ -91,12 +90,12 @@ pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const 
                     try self.emit("pub const {s} = @cImport({{\n    @cInclude(\"{s}\");\n}});\n", .{ target_name, i.name });
                 }
             } else {
-                const base_target_name = if (i.alias) |a| a else (if (std.mem.endsWith(u8, i.name, ".zig")) std.fs.path.stem(i.name) else i.name);
+                const base_target_name = if (i.alias) |a| a else (if (std.mem.endsWith(u8, i.name, ".zig")) std.fs.path.stem(i.name) else if (std.mem.indexOfScalar(u8, i.name, '.')) |dot_idx| i.name[0..dot_idx] else i.name);
                 const target_name = try self.escapeKeyword(base_target_name);
                 defer self.allocator.free(target_name);
                 if (!emitted_from_mods.contains(target_name)) {
                     try emitted_from_mods.put(try self.allocator.dupe(u8, target_name), {});
-                    const mod_slash = try self.getModSlash(i.name);
+                    const mod_slash = try self.getModSlash(if (i.alias != null) i.name else base_target_name);
                     defer self.allocator.free(mod_slash);
                     try self.emit("pub const {s} = @import(\"{s}.zig\");\n", .{ target_name, mod_slash });
                 }
@@ -248,39 +247,33 @@ pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const 
             const type_ann = if (stmt.* == .assign) stmt.assign.type_ann else stmt.ann_decl.type_ann;
             if (!global_vars.contains(target)) {
                 try global_vars.put(target, true);
-                if (self.is_strict) {
-                    if (type_ann) |t| {
-                        try self.emit("pub var {s}: {s} = undefined;\n", .{ target, Transpiler.mapType(t) });
-                    } else {
-                        std.debug.print("Strict Mode Error: Variable '{s}' requires explicit static type annotation upon initialization.\n", .{target});
-                        return error.MissingTypeAnnotation;
-                    }
+                const esc_target = try self.escapeKeyword(target);
+                defer self.allocator.free(esc_target);
+                if (type_ann) |t| {
+                    try self.emit("pub var {s}: {s} = undefined;\n", .{ esc_target, Transpiler.mapType(t) });
+                } else if (self.is_strict) {
+                    std.debug.print("Strict Mode Error: Variable '{s}' requires explicit static type annotation upon initialization.\n", .{target});
+                    return error.MissingTypeAnnotation;
                 } else if (stmt.* == .ann_decl) {
-                    try self.emit("pub var {s}: Dynamic = undefined;\n", .{target});
+                    try self.emit("pub var {s}: Dynamic = undefined;\n", .{esc_target});
                 } else {
                     const a = stmt.assign;
-                    if (type_ann) |t| {
-                        try self.emit("pub var {s}: {s} = undefined;\n", .{ target, Transpiler.mapType(t) });
+                    var struct_type_name: ?[]const u8 = null;
+                    if (a.value.* == .method_call and std.mem.eql(u8, a.value.method_call.method, "init")) {
+                        struct_type_name = resolveStructTypeName(self, program, a.value.method_call.target);
+                    } else if (a.value.* == .call) {
+                        struct_type_name = resolveStructTypeName(self, program, a.value.call.callee);
+                    }
+                    if (struct_type_name) |stn| {
+                        try self.emit("pub var {s}: {s} = undefined;\n", .{ esc_target, stn });
+                    } else if (self.escape_analyzer.variables.get(target)) |v_info| blk: {
+                        if (v_info.class == .stack and v_info.is_primitive) {
+                            try self.emit("pub var {s}: {s} = undefined;\n", .{ esc_target, self.escape_analyzer.primitiveTypeString(a.value) });
+                            break :blk;
+                        }
+                        try self.emit("pub var {s}: Dynamic = undefined;\n", .{esc_target});
                     } else {
-                        var struct_type_name: ?[]const u8 = null;
-                        if (a.value.* == .method_call and std.mem.eql(u8, a.value.method_call.method, "init")) {
-                            struct_type_name = resolveStructTypeName(self, program, a.value.method_call.target);
-                        } else if (a.value.* == .call) {
-                            struct_type_name = resolveStructTypeName(self, program, a.value.call.callee);
-                        }
-                        if (struct_type_name) |stn| {
-                            try self.emit("pub var {s}: {s} = undefined;\n", .{ target, stn });
-                            continue;
-                        }
-
-                        if (self.escape_analyzer.variables.get(target)) |v_info| {
-                            if (v_info.class == .stack and v_info.is_primitive) {
-                                const t = self.escape_analyzer.primitiveTypeString(a.value);
-                                try self.emit("pub var {s}: {s} = undefined;\n", .{ target, t });
-                                continue;
-                            }
-                        }
-                        try self.emit("pub var {s}: Dynamic = undefined;\n", .{target});
+                        try self.emit("pub var {s}: Dynamic = undefined;\n", .{esc_target});
                     }
                 }
             }
@@ -329,7 +322,7 @@ pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const 
         if (stmt.* == .import_stmt) {
             const i = stmt.import_stmt;
             if (std.mem.endsWith(u8, i.name, ".h") or std.mem.endsWith(u8, i.name, ".c")) continue;
-            const base_target_name = if (i.alias) |a| a else (if (std.mem.endsWith(u8, i.name, ".zig")) std.fs.path.stem(i.name) else i.name);
+            const base_target_name = if (i.alias) |a| a else (if (std.mem.endsWith(u8, i.name, ".zig")) std.fs.path.stem(i.name) else if (std.mem.indexOfScalar(u8, i.name, '.')) |dot_idx| i.name[0..dot_idx] else i.name);
             const target_name = try self.escapeKeyword(base_target_name);
             defer self.allocator.free(target_name);
             try self.emitIndent();

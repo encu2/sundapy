@@ -4,6 +4,8 @@ const Dynamic = @import("dynamic.zig").Dynamic;
 pub fn len(self: Dynamic) usize {
     return switch (self.value) {
         .str_type => |s| s.len,
+        .bytes_type => |b| b.len,
+        .bytearray_type => |ba| ba.list.items.len,
         .range_type => |r| if (r.step > 0) @intCast(@max(0, @divTrunc(r.stop - r.start + r.step - 1, r.step))) else @intCast(@max(0, @divTrunc(r.start - r.stop - r.step - 1, -r.step))),
         .list_type => |l| l.items.items.len,
         .set_type => |s| s.items.items.len,
@@ -29,6 +31,12 @@ pub fn getItem(self: Dynamic, idx: usize) Dynamic {
 
 pub fn getDynamicItem(self: Dynamic, index: Dynamic) !Dynamic {
     if (self.value == .dict_type) {
+        if (self.value.dict_type.get(Dynamic.initStr("__getitem__"))) |gi| {
+            if (gi.value == .func_type_slice) {
+                const args = [_]Dynamic{ self, index };
+                return gi.value.func_type_slice(std.heap.page_allocator, &args, null);
+            }
+        }
         if (self.value.dict_type.get(index)) |val| {
             return val;
         } else {
@@ -95,6 +103,13 @@ pub fn getDynamicItem(self: Dynamic, index: Dynamic) !Dynamic {
 
 pub fn setDynamicItem(self: Dynamic, index: Dynamic, value: Dynamic) !void {
     if (self.value == .dict_type) {
+        if (self.value.dict_type.get(Dynamic.initStr("__setitem__"))) |si| {
+            if (si.value == .func_type_slice) {
+                const args = [_]Dynamic{ self, index, value };
+                _ = try si.value.func_type_slice(std.heap.page_allocator, &args, null);
+                return;
+            }
+        }
         try self.value.dict_type.put(index, value);
         return;
     } else if (self.value == .list_type) {

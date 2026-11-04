@@ -38,7 +38,7 @@ pub fn transpileGetattr(self: *Transpiler, g: anytype) anyerror!void {
     try self.emit("        break :blk_{d} _target_{d}.builtin_getattr(\"{s}\");\n", .{ lid, lid, g.attr });
     try self.emit("    }} else if (info_{d} == .pointer and @typeInfo(info_{d}.pointer.child) == .@\"struct\") {{\n", .{ lid, lid });
     try self.emit("        if (@hasField(info_{d}.pointer.child, \"{s}\")) {{\n", .{ lid, g.attr });
-    try self.emit("            const _f = _target_{d}.{s};\n", .{ lid, g.attr });
+    try self.emit("            const _f = @field(_target_{d}, \"{s}\");\n", .{ lid, g.attr });
     try self.emit("            const F = @TypeOf(_f);\n", .{});
     try self.emit("            if (F == Dynamic) break :blk_{d} _f;\n", .{lid});
     try self.emit("            if (@typeInfo(F) == .int or F == comptime_int) break :blk_{d} Dynamic{{ .value = .{{ .i64_type = @intCast(_f) }} }};\n", .{lid});
@@ -49,7 +49,7 @@ pub fn transpileGetattr(self: *Transpiler, g: anytype) anyerror!void {
     try self.emit("        }}\n", .{});
     try self.emit("    }} else if (info_{d} == .@\"struct\") {{\n", .{lid});
     try self.emit("        if (@hasField(T_{d}, \"{s}\")) {{\n", .{ lid, g.attr });
-    try self.emit("            const _f = _target_{d}.{s};\n", .{ lid, g.attr });
+    try self.emit("            const _f = @field(_target_{d}, \"{s}\");\n", .{ lid, g.attr });
     try self.emit("            const F = @TypeOf(_f);\n", .{});
     try self.emit("            if (F == Dynamic) break :blk_{d} _f;\n", .{lid});
     try self.emit("            if (@typeInfo(F) == .int or F == comptime_int) break :blk_{d} Dynamic{{ .value = .{{ .i64_type = @intCast(_f) }} }};\n", .{lid});
@@ -67,6 +67,10 @@ pub fn transpileGetattr(self: *Transpiler, g: anytype) anyerror!void {
     try self.emit("            if (@typeInfo(D) == .float or D == comptime_float) break :blk_{d} Dynamic{{ .value = .{{ .float_type = @floatCast(_d) }} }};\n", .{lid});
     try self.emit("            if (D == bool) break :blk_{d} Dynamic{{ .value = .{{ .bool_type = _d }} }};\n", .{lid});
     try self.emit("            if (@typeInfo(D) == .pointer) break :blk_{d} Dynamic{{ .value = .{{ .str_type = _d }} }};\n", .{lid});
+    try self.emit("            if (D == type and @hasDecl(_target_{d}, \"builtin_getattr\")) {{\n", .{lid});
+    try self.emit("                const _res_{d} = _target_{d}.builtin_getattr(\"{s}\");\n", .{ lid, lid, g.attr });
+    try self.emit("                break :blk_{d} if (@typeInfo(@TypeOf(_res_{d})) == .error_union) try _res_{d} else _res_{d};\n", .{ lid, lid, lid, lid });
+    try self.emit("            }}\n", .{});
     try self.emit("            break :blk_{d} Dynamic.fromAny(_d);\n", .{lid});
     try self.emit("        }} else if (@hasDecl(_target_{d}, \"builtin_getattr\")) {{\n", .{lid});
     try self.emit("            const _res_{d} = _target_{d}.builtin_getattr(\"{s}\");\n", .{ lid, lid, g.attr });

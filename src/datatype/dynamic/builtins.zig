@@ -6,8 +6,16 @@ const mapping = @import("../mapping.zig");
 
     pub fn builtin_len(self: Dynamic) Dynamic {
         switch (self.value) {
-            .str_type, .list_type, .tuple_type, .range_type, .set_type, .frozenset_type, .py_obj_type, .gpu_buffer_type => return Dynamic.initInt(@as(i64, @intCast(self.len()))),
-            .dict_type => |d| return Dynamic.initInt(@as(i64, @intCast(d.count()))),
+            .str_type, .bytes_type, .bytearray_type, .list_type, .tuple_type, .range_type, .set_type, .frozenset_type, .py_obj_type, .gpu_buffer_type => return Dynamic.initInt(@as(i64, @intCast(self.len()))),
+            .dict_type => |d| {
+                if (d.get(Dynamic.initStr("__len__"))) |lfn| {
+                    if (lfn.value == .func_type_slice) {
+                        const args = [_]Dynamic{self};
+                        if (lfn.value.func_type_slice(std.heap.page_allocator, &args, null) catch null) |res| return res;
+                    }
+                }
+                return Dynamic.initInt(@as(i64, @intCast(d.count())));
+            },
             else => std.debug.panic("TypeError: object of type has no len()\n", .{}),
         }
     }
@@ -94,6 +102,15 @@ const mapping = @import("../mapping.zig");
             .str_type => |s| {
                 const quoted = std.fmt.allocPrint(alloc, "'{s}'", .{s}) catch unreachable;
                 return Dynamic.initStr(quoted);
+            },
+            .dict_type => |d| {
+                if (d.get(Dynamic.initStr("__repr__"))) |rfn| {
+                    if (rfn.value == .func_type_slice) {
+                        const args = [_]Dynamic{self};
+                        if (rfn.value.func_type_slice(alloc, &args, null) catch null) |res| return res;
+                    }
+                }
+                return self.builtin_str(alloc);
             },
             else => return self.builtin_str(alloc),
         }

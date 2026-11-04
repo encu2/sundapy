@@ -29,32 +29,7 @@ pub fn getAbiAttribute(self: Dynamic, attr: []const u8) Dynamic {
             return self;
         }
     } else if (self.value == .dict_type) {
-        if (self.value.dict_type.get(Dynamic.initStr(attr))) |val| {
-            return val;
-        }
-        var d = self;
-        d.value.dict_type.last_attr = attr;
-        if (std.mem.eql(u8, attr, "values") or 
-            std.mem.eql(u8, attr, "update") or 
-            std.mem.eql(u8, attr, "items") or 
-            std.mem.eql(u8, attr, "keys") or 
-            std.mem.eql(u8, attr, "get") or 
-            std.mem.eql(u8, attr, "pop") or 
-            std.mem.eql(u8, attr, "clear") or 
-            std.mem.eql(u8, attr, "copy") or 
-            std.mem.eql(u8, attr, "setdefault") or 
-            std.mem.eql(u8, attr, "popitem") or 
-            std.mem.eql(u8, attr, "read") or 
-            std.mem.eql(u8, attr, "write") or 
-            std.mem.eql(u8, attr, "close") or 
-            std.mem.eql(u8, attr, "__aenter__") or 
-            std.mem.eql(u8, attr, "__aexit__") or 
-            std.mem.eql(u8, attr, "__enter__") or 
-            std.mem.eql(u8, attr, "__exit__")) {
-            return d;
-        }
-
-        return Dynamic.initNone();
+        return @import("dynamic_dispatch_dict.zig").dictGetAbiAttribute(self, attr);
     } else if (self.value == .float_type) {
         if (std.mem.eql(u8, attr, "real")) return self;
         if (std.mem.eql(u8, attr, "imag")) return Dynamic.initFloat(0.0);
@@ -103,187 +78,7 @@ pub fn builtin_call(self: Dynamic, alloc: std.mem.Allocator, args: []const Dynam
     } else if (self.value == .ffi_obj_type) {
         return @import("ffi_dispatch.zig").ffiCall(self.value.ffi_obj_type, alloc, args, kwargs);
     } else if (self.value == .dict_type) {
-        const attr = self.value.dict_type.last_attr;
-        if (std.mem.eql(u8, attr, "values")) {
-            self.value.dict_type.lock();
-            defer self.value.dict_type.unlock();
-            var list = std.ArrayList(Dynamic).empty;
-            var it = self.value.dict_type.map.iterator();
-            while (it.next()) |entry| {
-                try list.append(alloc, entry.value_ptr.value);
-            }
-            return Dynamic.initList(list);
-        } else if (std.mem.eql(u8, attr, "keys")) {
-            self.value.dict_type.lock();
-            defer self.value.dict_type.unlock();
-            var list = std.ArrayList(Dynamic).empty;
-            var it = self.value.dict_type.map.iterator();
-            while (it.next()) |entry| {
-                try list.append(alloc, entry.value_ptr.key);
-            }
-            return Dynamic.initList(list);
-        } else if (std.mem.eql(u8, attr, "items")) {
-            self.value.dict_type.lock();
-            defer self.value.dict_type.unlock();
-            var list = std.ArrayList(Dynamic).empty;
-            var it = self.value.dict_type.map.iterator();
-            while (it.next()) |entry| {
-                const pair = [_]Dynamic{ entry.value_ptr.key, entry.value_ptr.value };
-                const tuple = try @import("sequence/list.zig").Tuple.init(alloc, &pair);
-                try list.append(alloc, Dynamic{ .value = .{ .tuple_type = tuple } });
-            }
-            return Dynamic.initList(list);
-
-        } else if (std.mem.eql(u8, attr, "get")) {
-            if (args.len > 0) {
-                if (self.value.dict_type.get(args[0])) |val| {
-                    return val;
-                }
-            }
-            if (args.len > 1) {
-                return args[1];
-            }
-            return Dynamic.initNone();
-        } else if (std.mem.eql(u8, attr, "pop")) {
-            if (args.len > 0) {
-                const k = args[0];
-                if (self.value.dict_type.get(k)) |val| {
-                    _ = self.value.dict_type.remove(k);
-                    return val;
-                }
-            }
-            if (args.len > 1) {
-                return args[1];
-            }
-            return error.KeyError;
-        } else if (std.mem.eql(u8, attr, "update")) {
-
-            if (args.len > 0) {
-                const arg = args[0];
-                if (arg.value == .list_type) {
-                    for (arg.value.list_type.items.items) |item| {
-                        if (item.value == .list_type and item.value.list_type.items.items.len >= 2) {
-                            try self.value.dict_type.put(item.value.list_type.items.items[0], item.value.list_type.items.items[1]);
-                        } else if (item.value == .tuple_type and item.value.tuple_type.items.len >= 2) {
-                            try self.value.dict_type.put(item.value.tuple_type.items[0], item.value.tuple_type.items[1]);
-                        }
-                    }
-                } else if (arg.value == .dict_type) {
-                    arg.value.dict_type.lock();
-                    defer arg.value.dict_type.unlock();
-                    var it = arg.value.dict_type.map.iterator();
-                    while (it.next()) |entry| {
-                        try self.value.dict_type.put(entry.value_ptr.key, entry.value_ptr.value);
-                    }
-                }
-            }
-            return Dynamic.initNone();
-        } else if (std.mem.eql(u8, attr, "clear")) {
-            self.value.dict_type.lock();
-            defer self.value.dict_type.unlock();
-            self.value.dict_type.map.clearRetainingCapacity();
-            return Dynamic.initNone();
-        } else if (std.mem.eql(u8, attr, "copy")) {
-            self.value.dict_type.lock();
-            defer self.value.dict_type.unlock();
-            const new_dict = Dynamic.initDict(alloc);
-            var it = self.value.dict_type.map.iterator();
-            while (it.next()) |entry| {
-                try new_dict.value.dict_type.put(entry.value_ptr.key, entry.value_ptr.value);
-            }
-            return new_dict;
-        } else if (std.mem.eql(u8, attr, "setdefault")) {
-            if (args.len > 0) {
-                const k = args[0];
-                if (self.value.dict_type.get(k)) |val| {
-                    return val;
-                }
-                const default_val = if (args.len > 1) args[1] else Dynamic.initNone();
-                try self.value.dict_type.put(k, default_val);
-                return default_val;
-            }
-            return Dynamic.initNone();
-        } else if (std.mem.eql(u8, attr, "popitem")) {
-            self.value.dict_type.lock();
-            defer self.value.dict_type.unlock();
-            var it = self.value.dict_type.map.iterator();
-            if (it.next()) |entry| {
-                const k = entry.value_ptr.key;
-                const v = entry.value_ptr.value;
-                const map_key = entry.key_ptr.*;
-                const pair = [_]Dynamic{ k, v };
-                const tuple = try @import("sequence/list.zig").Tuple.init(alloc, &pair);
-                _ = self.value.dict_type.map.remove(map_key);
-                return Dynamic{ .value = .{ .tuple_type = tuple } };
-            }
-            return error.KeyError;
-        } else if (std.mem.eql(u8, attr, "__aenter__") or std.mem.eql(u8, attr, "__enter__")) {
-            return self;
-        } else if (std.mem.eql(u8, attr, "__aexit__") or std.mem.eql(u8, attr, "__exit__")) {
-
-            return Dynamic.initNone();
-        } else if (std.mem.eql(u8, attr, "read")) {
-            if (self.value.dict_type.get(Dynamic.initStr("path"))) |path_dyn| {
-                if (path_dyn.value == .str_type) {
-                    const path = path_dyn.value.str_type;
-                    var path_buf: [1024]u8 = undefined;
-                    if (path.len >= 1023) return Dynamic.initStr("");
-                    @memcpy(path_buf[0..path.len], path);
-                    path_buf[path.len] = 0;
-                    const f_handle = fopen(@ptrCast(&path_buf), "rb") orelse return Dynamic.initStr("");
-                    defer _ = fclose(f_handle);
-                    var current_offset: usize = 0;
-                    if (self.value.dict_type.get(Dynamic.initStr("offset"))) |off_dyn| {
-                        if (off_dyn.value == .i64_type) {
-                            current_offset = @intCast(@max(0, off_dyn.value.i64_type));
-                        }
-                    }
-                    _ = fseek(f_handle, @intCast(current_offset), 0);
-                    var read_limit: usize = 5120000;
-                    if (args.len > 0 and args[0].value == .i64_type) {
-                        read_limit = @intCast(@max(0, args[0].value.i64_type));
-                    }
-                    const buf = try alloc.alloc(u8, read_limit);
-                    const mode_dyn = self.value.dict_type.get(Dynamic.initStr("mode"));
-                    const is_binary = if (mode_dyn) |m| (m.value == .str_type and std.mem.indexOfScalar(u8, m.value.str_type, 'b') != null) else false;
-                    const bytes_read = fread(buf.ptr, 1, read_limit, f_handle);
-                    if (bytes_read == 0) return if (is_binary) Dynamic{ .value = .{ .bytes_type = "" } } else Dynamic.initStr("");
-                    try self.value.dict_type.put(Dynamic.initStr("offset"), Dynamic.initInt(@intCast(current_offset + bytes_read)));
-                    return if (is_binary) Dynamic{ .value = .{ .bytes_type = buf[0..bytes_read] } } else Dynamic.initStr(buf[0..bytes_read]);
-                }
-            }
-            return Dynamic.initStr("");
-        } else if (std.mem.eql(u8, attr, "write")) {
-            if (self.value.dict_type.get(Dynamic.initStr("path"))) |path_dyn| {
-                if (path_dyn.value == .str_type) {
-                    const path = path_dyn.value.str_type;
-                    var path_buf: [1024]u8 = undefined;
-                    if (path.len >= 1023) return Dynamic.initInt(0);
-                    @memcpy(path_buf[0..path.len], path);
-                    path_buf[path.len] = 0;
-                    const mode_dyn = self.value.dict_type.get(Dynamic.initStr("mode"));
-                    const is_append = if (mode_dyn) |m| (m.value == .str_type and std.mem.indexOfScalar(u8, m.value.str_type, 'a') != null) else false;
-                    const mode_str: [*:0]const u8 = if (is_append) "ab" else "wb";
-                    const f_handle = fopen(@ptrCast(&path_buf), mode_str) orelse return Dynamic.initInt(0);
-                    defer _ = fclose(f_handle);
-                    if (args.len > 0) {
-                        const data_slice: ?[]const u8 = switch (args[0].value) {
-                            .str_type => |s| s,
-                            .bytes_type => |b| b,
-                            else => null,
-                        };
-                        if (data_slice) |ds| {
-                            const written = fwrite(ds.ptr, 1, ds.len, f_handle);
-                            return Dynamic.initInt(@intCast(written));
-                        }
-                    }
-                }
-            }
-            return Dynamic.initInt(0);
-        } else if (std.mem.eql(u8, attr, "close")) {
-            return Dynamic.initNone();
-        }
-        return Dynamic.initNone();
+        return @import("dynamic_dispatch_dict.zig").dictBuiltinCall(self, alloc, args, kwargs);
     } else if (self.value == .func_type_0) {
         return self.value.func_type_0();
     } else if (self.value == .func_type_1) {
@@ -365,3 +160,60 @@ pub fn builtin_call(self: Dynamic, alloc: std.mem.Allocator, args: []const Dynam
     }
     return error.TypeErrorNotCallable;
 }
+
+pub fn toDynamicFunc(f: anytype) Dynamic {
+    const T = @TypeOf(f);
+    const info = @typeInfo(T);
+    if (info == .@"fn") {
+        const fn_info = info.@"fn";
+        return switch (fn_info.params.len) {
+            0 => Dynamic{ .value = .{ .func_type_0 = struct {
+                fn call() anyerror!Dynamic {
+                    const r = f();
+                    return if (@typeInfo(@TypeOf(r)) == .error_union) Dynamic.fromAny(try r) else Dynamic.fromAny(r);
+                }
+            }.call } },
+            1 => Dynamic{ .value = .{ .func_type_1 = struct {
+                fn call(a0: Dynamic) anyerror!Dynamic {
+                    const r = f(a0);
+                    return if (@typeInfo(@TypeOf(r)) == .error_union) Dynamic.fromAny(try r) else Dynamic.fromAny(r);
+                }
+            }.call } },
+            2 => Dynamic{ .value = .{ .func_type_2 = struct {
+                fn call(a0: Dynamic, a1: Dynamic) anyerror!Dynamic {
+                    const r = f(a0, a1);
+                    return if (@typeInfo(@TypeOf(r)) == .error_union) Dynamic.fromAny(try r) else Dynamic.fromAny(r);
+                }
+            }.call } },
+            3 => Dynamic{ .value = .{ .func_type_3 = struct {
+                fn call(a0: Dynamic, a1: Dynamic, a2: Dynamic) anyerror!Dynamic {
+                    const r = f(a0, a1, a2);
+                    return if (@typeInfo(@TypeOf(r)) == .error_union) Dynamic.fromAny(try r) else Dynamic.fromAny(r);
+                }
+            }.call } },
+            4 => Dynamic{ .value = .{ .func_type_4 = struct {
+                fn call(a0: Dynamic, a1: Dynamic, a2: Dynamic, a3: Dynamic) anyerror!Dynamic {
+                    const r = f(a0, a1, a2, a3);
+                    return if (@typeInfo(@TypeOf(r)) == .error_union) Dynamic.fromAny(try r) else Dynamic.fromAny(r);
+                }
+            }.call } },
+            else => @compileError("Unsupported function arity for toDynamicFunc"),
+        };
+    }
+    const fn_info = switch (info) {
+        .pointer => |p| switch (@typeInfo(p.child)) {
+            .@"fn" => |f_child| f_child,
+            else => @compileError("toDynamicFunc requires a function"),
+        },
+        else => @compileError("toDynamicFunc requires a function"),
+    };
+    return switch (fn_info.params.len) {
+        0 => Dynamic{ .value = .{ .func_type_0 = f } },
+        1 => Dynamic{ .value = .{ .func_type_1 = f } },
+        2 => Dynamic{ .value = .{ .func_type_2 = f } },
+        3 => Dynamic{ .value = .{ .func_type_3 = f } },
+        4 => Dynamic{ .value = .{ .func_type_4 = @ptrCast(&f) } },
+        else => @compileError("Unsupported function arity for toDynamicFunc"),
+    };
+}
+

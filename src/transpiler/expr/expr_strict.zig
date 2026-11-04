@@ -7,7 +7,10 @@ pub fn transpileExprStrict(self: *Transpiler, node: *ast.Node) anyerror!void {
         .number => |n| try self.emit("{d}", .{n}),
         .integer => |i| try self.emit("{s}", .{i}),
         .float => |f| try self.emit("{s}", .{f}),
-        .string => |s| try self.emit("\"{s}\"", .{s}),
+        .string => |s| {
+            const escaped = @import("expr_string_tools.zig").escapeDoubleQuotesForZig(self.allocator, s);
+            try self.emit("\"{s}\"", .{escaped});
+        },
         .none => try self.emit("null", .{}),
         .ellipsis => try self.emit("{{}}", .{}),
         .identifier => |i| {
