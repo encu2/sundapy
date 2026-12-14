@@ -12,11 +12,12 @@ pub fn addMissingModule(allocator: std.mem.Allocator, io: std.Io, mod: []const u
     if (!global_missing_initialized) return;
     if (mod.len > 0 and mod[0] == '.') return;
     
-    if (global_failed_modules.contains(mod)) return;
+    const root = if (std.mem.indexOfScalar(u8, mod, '.')) |dot| mod[0..dot] else mod;
+    if (global_failed_modules.contains(root)) return;
     for (global_missing_modules.items) |item| {
-        if (std.mem.eql(u8, item, mod)) return;
+        if (std.mem.eql(u8, item, root)) return;
     }
-    const dup = try allocator.dupe(u8, mod);
+    const dup = try allocator.dupe(u8, root);
     try global_missing_modules.append(allocator, dup);
 }
 
@@ -41,8 +42,11 @@ pub fn findSoFile(allocator: std.mem.Allocator, io: std.Io, base_dir: []const u8
         const entry_opt = iter.next(io) catch break;
         if (entry_opt == null) break;
         const entry = entry_opt.?;
-        if (entry.kind != .file) continue;
-        if (std.mem.startsWith(u8, entry.name, basename) and (std.mem.endsWith(u8, entry.name, ".so") or std.mem.endsWith(u8, entry.name, ".pyd"))) {
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (std.mem.startsWith(u8, entry.name, basename) and
+            entry.name.len > basename.len and entry.name[basename.len] == '.' and
+            (std.mem.endsWith(u8, entry.name, ".so") or std.mem.endsWith(u8, entry.name, ".pyd")))
+        {
             const result = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, entry.name });
             return result;
         }
@@ -50,19 +54,50 @@ pub fn findSoFile(allocator: std.mem.Allocator, io: std.Io, base_dir: []const u8
     return null;
 }
 
+var so_scan_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+var so_scan_cache: std.StringHashMapUnmanaged(bool) = .empty;
+var so_scan_mutex: std.Io.Mutex = .init;
+
+pub fn resetSoScanCache() void {
+    so_scan_cache = .empty;
+    _ = so_scan_arena.reset(.retain_capacity);
+}
+
 pub fn packageContainsSo(allocator: std.mem.Allocator, io: std.Io, base_dir: []const u8, mod_slash: []const u8) bool {
+    const cache_key = std.fmt.allocPrint(allocator, "{s}:{s}", .{ base_dir, mod_slash }) catch null;
+    defer if (cache_key) |ck| allocator.free(ck);
+
+    if (cache_key) |ck| {
+        so_scan_mutex.lock(io) catch {};
+        const hit = so_scan_cache.get(ck);
+        so_scan_mutex.unlock(io);
+        if (hit) |h| return h;
+    }
+
+    const found = packageContainsSoUncached(allocator, io, base_dir, mod_slash);
+    if (cache_key) |ck| {
+        so_scan_mutex.lock(io) catch {};
+        defer so_scan_mutex.unlock(io);
+        if (!so_scan_cache.contains(ck)) {
+            const cache_alloc = so_scan_arena.allocator();
+            if (cache_alloc.dupe(u8, ck)) |pers_k| {
+                so_scan_cache.put(cache_alloc, pers_k, found) catch {};
+            } else |_| {}
+        }
+    }
+    return found;
+}
+
+fn packageContainsSoUncached(allocator: std.mem.Allocator, io: std.Io, base_dir: []const u8, mod_slash: []const u8) bool {
     const cwd = std.Io.Dir.cwd();
 
-    // 1. Direct file check: base_dir/mod_slash.so or .pyd
-    const direct_so = std.fmt.allocPrint(allocator, "{s}/{s}.so", .{ base_dir, mod_slash }) catch return false;
-    defer allocator.free(direct_so);
-    if (cwd.access(io, direct_so, .{})) |_| return true else |_| {}
+    // 1. Direct file or PEP 3149 ABI-tagged extension (e.g. mod.cpython-314-x86_64-linux-gnu.so)
+    if (findSoFile(allocator, io, base_dir, mod_slash) catch null) |matched| {
+        allocator.free(matched);
+        return true;
+    }
 
-    const direct_pyd = std.fmt.allocPrint(allocator, "{s}/{s}.pyd", .{ base_dir, mod_slash }) catch return false;
-    defer allocator.free(direct_pyd);
-    if (cwd.access(io, direct_pyd, .{})) |_| return true else |_| {}
-
-    // 2. Package directory recursive scan: base_dir/mod_slash
+    // 2. Package directory scan: base_dir/mod_slash
     const dir_path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_dir, mod_slash }) catch return false;
     defer allocator.free(dir_path);
 
@@ -129,11 +164,46 @@ fn scanDirForSo(allocator: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir) 
 
 
 pub var global_uses_c_abi: bool = false;
+pub var global_uses_threads: bool = false;
 pub var is_no_panic: bool = false;
+pub var is_safe: bool = true;
+pub var is_unsafe: bool = false;
+pub var is_unsafe_fast: bool = false;
 pub var is_release_fast: bool = false;
+pub var is_no_libc: bool = false;
+pub var target_triple: ?[]const u8 = null;
+pub var target_cpu: ?[]const u8 = null;
 pub var global_uses_dynamic: bool = false;
+pub var global_uses_strict_print: bool = false;
 pub var global_link_libs: std.ArrayList([]const u8) = .empty;
 pub var global_c_source_files: std.ArrayList([]const u8) = .empty;
+
+pub const GpuKernelEntry = struct {
+    name: []const u8,
+    zig_src: []const u8,
+};
+pub var global_gpu_kernels: std.ArrayList(GpuKernelEntry) = .empty;
+
+pub fn registerGpuKernel(allocator: std.mem.Allocator, name: []const u8, zig_src: []const u8) !void {
+    const trimmed = std.mem.trim(u8, name, " \t\r\n");
+    if (trimmed.len == 0) return;
+    for (global_gpu_kernels.items) |existing| {
+        if (std.mem.eql(u8, existing.name, trimmed)) return;
+    }
+    const name_dup = try allocator.dupe(u8, trimmed);
+    errdefer allocator.free(name_dup);
+    const src_dup = try allocator.dupe(u8, zig_src);
+    errdefer allocator.free(src_dup);
+    try global_gpu_kernels.append(allocator, .{ .name = name_dup, .zig_src = src_dup });
+}
+
+pub fn clearGpuKernels(allocator: std.mem.Allocator) void {
+    for (global_gpu_kernels.items) |k| {
+        allocator.free(k.name);
+        allocator.free(k.zig_src);
+    }
+    global_gpu_kernels.clearRetainingCapacity();
+}
 
 pub fn addLinkLib(allocator: std.mem.Allocator, lib: []const u8) !void {
     const trimmed = std.mem.trim(u8, lib, " \t\r\n");
@@ -177,9 +247,7 @@ pub const SharedVisited = struct {
 };
 
 pub fn getSystemPythonVersion(allocator: std.mem.Allocator, io: std.Io, base_dir: []const u8) !?[]const u8 {
-    _ = io;
-    _ = base_dir;
-    return @as(?[]const u8, try allocator.dupe(u8, "python3.14"));
+    return @import("package_resolver.zig").detectSystemPythonVersion(allocator, io, base_dir);
 }
 
 pub fn isNativeStdlib(raw_mod: []const u8) bool {
@@ -194,34 +262,34 @@ pub fn isNativeStdlib(raw_mod: []const u8) bool {
         check_mod = canon_buf[0..mod.len];
     }
     const native_stdlibs = [_][]const u8{
-        "abc", "annotationlib", "argparse", "array", "ast", "asyncio", "atexit",
+        "abc", "annotationlib", "argparse", "array", "ast", "asyncio", "asyncio_loop", "atexit",
         "base64", "bdb", "binascii", "bisect", "builtins", "bz2", "calendar",
-        "cmath", "cmd", "codecs", "collections", "colorsys", "compression",
-        "concurrent", "concurrent_futures", "contextlib", "contextvars", "copy",
+        "cmath", "cmd", "codecs", "collections", "collections_abc", "colorsys", "compression", "compression_zstd",
+        "concurrent", "concurrent_futures", "concurrent_interpreters", "contextlib", "contextvars", "copy",
         "copyreg", "cProfile", "csv", "csv_reader", "csv_writer", "dataclasses",
-        "datetime", "decimal", "difflib", "doctest", "email", "encodings",
+        "datetime", "decimal", "deflate_codec", "difflib", "doctest", "email", "encodings",
         "enum", "errno", "faulthandler", "fcntl", "ffi", "filecmp", "fileinput",
         "fnmatch", "fractions", "ftplib", "functools", "gc", "genericpath",
         "getopt", "getpass", "gettext", "glob", "graphlib", "grp", "gzip",
         "hashlib", "heapq", "hmac", "html", "http", "http_client", "http_cookiejar",
-        "http_cookies", "http_server", "imaplib", "importlib", "inspect", "io",
+        "http_cookies", "http_server", "imaplib", "importlib", "inspect", "interpreters", "io", "io_uring",
         "ipaddress", "itertools", "json", "json_decoder", "json_encoder", "keyword",
         "linecache", "locale", "logging", "lzma", "mailbox", "marshal", "math",
         "math_integer", "mimetypes", "mmap", "multiprocessing", "netrc", "numbers",
         "operator", "os", "os_path", "pathlib", "pdb", "pickle", "pickletools",
         "pkgutil", "platform", "plistlib", "poplib", "posix", "posixpath", "pprint",
-        "profile", "pstats", "pty", "pwd", "queue", "quopri", "random", "re",
+        "profile", "profiling", "pstats", "pty", "pwd", "queue", "quopri", "random", "re",
         "readline", "reprlib", "requests", "resource", "rlcompleter", "sched",
-        "screenGUI", "GUIEngine", "gpu", "secrets", "select", "selectors",
-        "shelve", "shlex", "shutil", "signal", "site", "smtplib", "socket",
-        "socketserver", "ssl", "stat", "statistics", "string", "stringprep",
+        "screenGUI", "GUIEngine", "gpu", "secrets", "select", "selectors", "sentinels",
+        "shelve", "shlex", "shutil", "signal", "site", "smtplib", "socket", "socket_ops",
+        "socketserver", "ssl", "stat", "statistics", "string", "string_templatelib", "stringprep",
         "struct", "struct_engine", "subprocess", "sys", "sysconfig", "syslog",
         "tarfile", "tempfile", "termios", "textwrap", "threading", "_thread",
         "time", "timeit", "token", "tokenize", "tomllib", "toml_parser",
         "traceback", "tty", "types", "typing", "unicodedata", "unittest",
         "urllib", "urllib_error", "urllib_parse", "urllib_request", "urllib_response",
         "uuid", "warnings", "wave", "weakref", "webbrowser", "wsgiref", "xml",
-        "xmlrpc", "zlib", "zoneinfo",
+        "xmlrpc", "zlib", "zoneinfo", "zstd_encoder",
     };
     for (native_stdlibs) |m| {
         if (std.mem.eql(u8, check_mod, m)) return true;
@@ -243,29 +311,27 @@ pub fn isNativeStdlib(raw_mod: []const u8) bool {
 }
 
 fn isStdlibAlreadyProvisioned(io: std.Io, dest_path: []const u8, raw_mod: []const u8) bool {
-    const mod = if (std.mem.endsWith(u8, raw_mod, ".zig")) raw_mod[0 .. raw_mod.len - 4] else raw_mod;
+    _ = raw_mod;
     const cwd = std.Io.Dir.cwd();
-    cwd.access(io, dest_path, .{}) catch return false;
-    if (std.mem.eql(u8, mod, "math") or std.mem.eql(u8, mod, "math_integer")) {
-        cwd.access(io, ".cache/src/math_integer.zig", .{}) catch return false;
-    } else if (std.mem.eql(u8, mod, "os") or std.mem.eql(u8, mod, "os_path") or std.mem.eql(u8, mod, "pathlib") or
-               std.mem.eql(u8, mod, "shutil") or std.mem.eql(u8, mod, "tempfile") or std.mem.eql(u8, mod, "filecmp") or
-               std.mem.eql(u8, mod, "glob") or std.mem.eql(u8, mod, "linecache") or std.mem.eql(u8, mod, "tarfile") or
-               std.mem.eql(u8, mod, "pkgutil") or std.mem.eql(u8, mod, "multiprocessing")) {
-        cwd.access(io, ".cache/src/posixpath.zig", .{}) catch return false;
-        cwd.access(io, ".cache/src/genericpath.zig", .{}) catch return false;
-    } else if (std.mem.eql(u8, mod, "threading") or std.mem.eql(u8, mod, "_thread")) {
-        cwd.access(io, ".cache/src/_thread.zig", .{}) catch return false;
-    } else if (std.mem.eql(u8, mod, "struct") or std.mem.startsWith(u8, mod, "struct_")) {
-        cwd.access(io, ".cache/src/struct_engine.zig", .{}) catch return false;
-    } else if (std.mem.eql(u8, mod, "json") or std.mem.startsWith(u8, mod, "json_")) {
-        cwd.access(io, ".cache/src/json_encoder.zig", .{}) catch return false;
-        cwd.access(io, ".cache/src/json_decoder.zig", .{}) catch return false;
-    } else if (std.mem.eql(u8, mod, "tomllib") or std.mem.startsWith(u8, mod, "toml_")) {
-        cwd.access(io, ".cache/src/toml_parser.zig", .{}) catch return false;
-    } else if (std.mem.eql(u8, mod, "csv") or std.mem.startsWith(u8, mod, "csv_")) {
-        cwd.access(io, ".cache/src/csv_reader.zig", .{}) catch return false;
-        cwd.access(io, ".cache/src/csv_writer.zig", .{}) catch return false;
+    var buf: [64 * 1024]u8 = undefined;
+    const f = cwd.openFile(io, dest_path, .{}) catch return false;
+    defer f.close(io);
+    const n = f.readPositionalAll(io, &buf, 0) catch return false;
+    const content = buf[0..n];
+
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, content, pos, "@import(\"")) |idx| {
+        const start = idx + "@import(\"".len;
+        const end = std.mem.indexOfPos(u8, content, start, "\")") orelse break;
+        const imp = content[start..end];
+        pos = end + 2;
+        if (std.mem.endsWith(u8, imp, ".zig") and std.mem.indexOfScalar(u8, imp, '/') == null) {
+            if (isNativeStdlib(imp)) {
+                var pbuf: [256]u8 = undefined;
+                const dep = std.fmt.bufPrint(&pbuf, ".cache/src/{s}", .{imp}) catch continue;
+                cwd.access(io, dep, .{}) catch return false;
+            }
+        }
     }
     return true;
 }

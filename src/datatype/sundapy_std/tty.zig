@@ -43,7 +43,7 @@ const Termios = extern struct {
     c_cflag: u32 = 0,
     c_lflag: u32 = 0,
     c_line: u8 = 0,
-    c_cc: [32]u8 = [_]u8{0} ** 32,
+    c_cc: [32]u8 = @splat(0),
     c_ispeed: u32 = 0,
     c_ospeed: u32 = 0,
 };
@@ -64,15 +64,33 @@ fn setTermios(fd: i32, when: i64, tio: *const Termios) bool {
 }
 
 
-pub fn setraw(fd_arg: anytype, when_arg: anytype) void {
-    const fd_d = Dynamic.fromAny(fd_arg);
-    const when_d = Dynamic.fromAny(when_arg);
-    const fd: i32 = @intCast(fd_d.toInt());
-    const when = when_d.toInt();
+fn extractFd(alloc: std.mem.Allocator, d: Dynamic) !i32 {
+    const v_opt: ?i64 = switch (d.value) {
+        .i64_type => |x| x, .i32_type => |x| x, .i16_type => |x| x, .i8_type => |x| x,
+        .u32_type => |x| x, .u16_type => |x| x, .u8_type => |x| x,
+        .u64_type => |x| if (x <= std.math.maxInt(i32)) @intCast(x) else return error.ValueError,
+        else => null,
+    };
+    if (v_opt) |v| {
+        if (v < 0 or v > std.math.maxInt(i32)) return error.ValueError;
+        return @intCast(v);
+    }
+    const fa = d.builtin_getattr("fileno");
+    if (!fa.isNone() and fa.isFunction()) {
+        const res = try fa.builtin_call(alloc, &.{}, null);
+        const fv = res.toInt();
+        if (fv < 0 or fv > std.math.maxInt(i32)) return error.ValueError;
+        return @intCast(fv);
+    }
+    return error.TypeError;
+}
 
+fn setrawImpl(fd_arg: Dynamic, when_arg: Dynamic) !void {
+    const fd = try extractFd(std.heap.c_allocator, fd_arg);
+    const when = when_arg.toInt();
+    if (when < 0 or when > 2) return error.ValueError;
     var tio: Termios = .{};
-    if (!getTermios(fd, &tio)) return;
-
+    if (!getTermios(fd, &tio)) return error.OSError;
     tio.c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
     tio.c_oflag &= ~(OPOST);
     tio.c_cflag &= ~(CSIZE | PARENB);
@@ -80,37 +98,38 @@ pub fn setraw(fd_arg: anytype, when_arg: anytype) void {
     tio.c_lflag &= ~(ECHO | ICANON | IEXTEN | ISIG);
     tio.c_cc[VMIN] = 1;
     tio.c_cc[VTIME] = 0;
-
-    _ = setTermios(fd, when, &tio);
+    if (!setTermios(fd, when, &tio)) return error.OSError;
 }
 
-pub fn setcbreak(fd_arg: anytype, when_arg: anytype) void {
-    const fd_d = Dynamic.fromAny(fd_arg);
-    const when_d = Dynamic.fromAny(when_arg);
-    const fd: i32 = @intCast(fd_d.toInt());
-    const when = when_d.toInt();
-
+fn setcbreakImpl(fd_arg: Dynamic, when_arg: Dynamic) !void {
+    const fd = try extractFd(std.heap.c_allocator, fd_arg);
+    const when = when_arg.toInt();
+    if (when < 0 or when > 2) return error.ValueError;
     var tio: Termios = .{};
-    if (!getTermios(fd, &tio)) return;
-
+    if (!getTermios(fd, &tio)) return error.OSError;
     tio.c_lflag &= ~(ECHO | ICANON);
     tio.c_cc[VMIN] = 1;
     tio.c_cc[VTIME] = 0;
+    if (!setTermios(fd, when, &tio)) return error.OSError;
+}
 
-    _ = setTermios(fd, when, &tio);
+pub fn setraw(fd_arg: anytype, when_arg: anytype) void {
+    setrawImpl(Dynamic.fromAny(fd_arg), Dynamic.fromAny(when_arg)) catch {};
+}
+
+pub fn setcbreak(fd_arg: anytype, when_arg: anytype) void {
+    setcbreakImpl(Dynamic.fromAny(fd_arg), Dynamic.fromAny(when_arg)) catch {};
 }
 
 fn dyn_setraw(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
     if (args.len == 0) return error.TypeError;
-    const when = if (args.len > 1) args[1] else Dynamic.initInt(TCSAFLUSH);
-    setraw(args[0], when);
+    try setrawImpl(args[0], if (args.len > 1) args[1] else Dynamic.initInt(TCSAFLUSH));
     return Dynamic.initNone();
 }
 
 fn dyn_setcbreak(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
     if (args.len == 0) return error.TypeError;
-    const when = if (args.len > 1) args[1] else Dynamic.initInt(TCSAFLUSH);
-    setcbreak(args[0], when);
+    try setcbreakImpl(args[0], if (args.len > 1) args[1] else Dynamic.initInt(TCSAFLUSH));
     return Dynamic.initNone();
 }
 

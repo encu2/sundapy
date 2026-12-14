@@ -24,6 +24,10 @@ fn isJunkElem(alloc: std.mem.Allocator, isjunk: Dynamic, elem: Dynamic) bool {
     return (isjunk.builtin_call(alloc, &args, null) catch return false).toBool();
 }
 
+fn mInt(d: Dynamic, k: []const u8) ?i64 {
+    return if (d.value.dict_type.get(Dynamic.initStr(k))) |v| v.toInt() else null;
+}
+
 fn makeMatchObj(alloc: std.mem.Allocator, b: Block) Dynamic {
     const d = Dynamic.initDict(alloc); const dt = d.value.dict_type;
     dt.put(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true)) catch {};
@@ -35,73 +39,69 @@ fn makeMatchObj(alloc: std.mem.Allocator, b: Block) Dynamic {
     }.f } }) catch {};
     dt.put(Dynamic.initStr("__getitem__"), .{ .value = .{ .func_type_slice = struct {
         fn f(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+            if (ag.len < 2 or ag[0].value != .dict_type) return error.IndexError;
             var idx = ag[1].toInt(); if (idx < 0) idx += 3;
-            const s = ag[0].value.dict_type;
-            return if (idx == 0) s.get(Dynamic.initStr("a")).? else if (idx == 1) s.get(Dynamic.initStr("b")).? else if (idx == 2) s.get(Dynamic.initStr("size")).? else error.IndexError;
+            const k = if (idx == 0) "a" else if (idx == 1) "b" else if (idx == 2) "size" else return error.IndexError;
+            return ag[0].value.dict_type.get(Dynamic.initStr(k)) orelse Dynamic.initInt(0);
         }
     }.f } }) catch {};
     dt.put(Dynamic.initStr("__eq__"), .{ .value = .{ .func_type_slice = struct {
         fn f(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            const s = ag[0].value.dict_type;
-            const ma = s.get(Dynamic.initStr("a")).?.toInt();
-            const mb = s.get(Dynamic.initStr("b")).?.toInt();
-            const ms = s.get(Dynamic.initStr("size")).?.toInt();
+            if (ag.len < 2 or ag[0].value != .dict_type) return Dynamic.initBool(false);
+            const ma = mInt(ag[0], "a") orelse return Dynamic.initBool(false);
+            const mb = mInt(ag[0], "b") orelse return Dynamic.initBool(false);
+            const ms = mInt(ag[0], "size") orelse return Dynamic.initBool(false);
             if (ag[1].value == .tuple_type and ag[1].value.tuple_type.items.len == 3) {
                 const t = ag[1].value.tuple_type.items;
                 return Dynamic.initBool(ma == t[0].toInt() and mb == t[1].toInt() and ms == t[2].toInt());
             }
             if (ag[1].value == .dict_type) {
-                const o = ag[1].value.dict_type;
-                return Dynamic.initBool(ma == (o.get(Dynamic.initStr("a")) orelse return Dynamic.initBool(false)).toInt() and
-                    mb == (o.get(Dynamic.initStr("b")) orelse return Dynamic.initBool(false)).toInt() and
-                    ms == (o.get(Dynamic.initStr("size")) orelse return Dynamic.initBool(false)).toInt());
+                const oa = mInt(ag[1], "a") orelse return Dynamic.initBool(false);
+                const ob = mInt(ag[1], "b") orelse return Dynamic.initBool(false);
+                const os = mInt(ag[1], "size") orelse return Dynamic.initBool(false);
+                return Dynamic.initBool(ma == oa and mb == ob and ms == os);
             }
             return Dynamic.initBool(false);
         }
     }.f } }) catch {};
-    dt.put(Dynamic.initStr("__str__"), .{ .value = .{ .func_type_slice = struct {
+    const str_fn = struct {
         fn f(a: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            const s = ag[0].value.dict_type;
-            return Dynamic.initStr(try std.fmt.allocPrint(a, "Match(a={d}, b={d}, size={d})", .{
-                s.get(Dynamic.initStr("a")).?.toInt(), s.get(Dynamic.initStr("b")).?.toInt(), s.get(Dynamic.initStr("size")).?.toInt(),
-            }));
+            if (ag.len < 1 or ag[0].value != .dict_type) return error.TypeError;
+            return Dynamic.initStr(try std.fmt.allocPrint(a, "Match(a={d}, b={d}, size={d})", .{ mInt(ag[0], "a") orelse 0, mInt(ag[0], "b") orelse 0, mInt(ag[0], "size") orelse 0 }));
         }
-    }.f } }) catch {};
-    dt.put(Dynamic.initStr("__repr__"), dt.get(Dynamic.initStr("__str__")).?) catch {};
+    }.f;
+    dt.put(Dynamic.initStr("__str__"), .{ .value = .{ .func_type_slice = str_fn } }) catch {};
+    dt.put(Dynamic.initStr("__repr__"), .{ .value = .{ .func_type_slice = str_fn } }) catch {};
     return d;
 }
 
 fn findLongest(alloc: std.mem.Allocator, isjunk: Dynamic, a: Dynamic, b: Dynamic, alo: usize, ahi: usize, blo: usize, bhi: usize) !Block {
-    const b_len = seqLen(b);
-    if (alo >= ahi or blo >= bhi or b_len == 0) return .{ .a = alo, .b = blo, .size = 0 };
-    const b_junk = try alloc.alloc(bool, b_len); defer alloc.free(b_junk);
-    if (isjunk.isNone()) {
-        @memset(b_junk, false);
-    } else {
-        for (0..b_len) |j| b_junk[j] = isJunkElem(alloc, isjunk, seqElem(b, j));
-    }
-    const prev = try alloc.alloc(usize, b_len + 1); defer alloc.free(prev);
-    const curr = try alloc.alloc(usize, b_len + 1); defer alloc.free(curr);
+    if (alo >= ahi or blo >= bhi) return .{ .a = alo, .b = blo, .size = 0 };
+    const span = bhi - blo;
+    const b_junk = try alloc.alloc(bool, span); defer alloc.free(b_junk);
+    if (isjunk.isNone()) @memset(b_junk, false) else for (0..span) |off| b_junk[off] = isJunkElem(alloc, isjunk, seqElem(b, blo + off));
+    var prev = try alloc.alloc(usize, span + 1); defer alloc.free(prev);
+    var curr = try alloc.alloc(usize, span + 1); defer alloc.free(curr);
     @memset(prev, 0);
-
     var bi = alo; var bj = blo; var bs: usize = 0;
     var i = alo;
     while (i < ahi) : (i += 1) {
         @memset(curr, 0);
         var j = blo;
         while (j < bhi) : (j += 1) {
-            if (!b_junk[j] and seqEq(a, i, b, j)) {
-                const k = prev[j] + 1;
-                curr[j + 1] = k;
+            const off = j - blo;
+            if (!b_junk[off] and seqEq(a, i, b, j)) {
+                const k = prev[off] + 1;
+                curr[off + 1] = k;
                 if (k > bs) { bi = i + 1 - k; bj = j + 1 - k; bs = k; }
             }
         }
-        @memcpy(prev, curr);
+        std.mem.swap([]usize, &prev, &curr);
     }
-    while (bi > alo and bj > blo and !b_junk[bj - 1] and seqEq(a, bi - 1, b, bj - 1)) { bi -= 1; bj -= 1; bs += 1; }
-    while (bi + bs < ahi and bj + bs < bhi and !b_junk[bj + bs] and seqEq(a, bi + bs, b, bj + bs)) bs += 1;
-    while (bi > alo and bj > blo and b_junk[bj - 1] and seqEq(a, bi - 1, b, bj - 1)) { bi -= 1; bj -= 1; bs += 1; }
-    while (bi + bs < ahi and bj + bs < bhi and b_junk[bj + bs] and seqEq(a, bi + bs, b, bj + bs)) bs += 1;
+    while (bi > alo and bj > blo and !b_junk[bj - 1 - blo] and seqEq(a, bi - 1, b, bj - 1)) { bi -= 1; bj -= 1; bs += 1; }
+    while (bi + bs < ahi and bj + bs < bhi and !b_junk[bj + bs - blo] and seqEq(a, bi + bs, b, bj + bs)) bs += 1;
+    while (bi > alo and bj > blo and b_junk[bj - 1 - blo] and seqEq(a, bi - 1, b, bj - 1)) { bi -= 1; bj -= 1; bs += 1; }
+    while (bi + bs < ahi and bj + bs < bhi and b_junk[bj + bs - blo] and seqEq(a, bi + bs, b, bj + bs)) bs += 1;
     return .{ .a = bi, .b = bj, .size = bs };
 }
 
@@ -162,7 +162,7 @@ fn calcQuickRatio(a: Dynamic, b: Dynamic) f64 {
     const la = seqLen(a); const lb = seqLen(b);
     if (la + lb == 0) return 1.0;
     if (isStrLike(a) and isStrLike(b)) {
-        var counts = [_]usize{0} ** 256;
+        var counts: [256]usize = @splat(0);
         for (asBytes(b)) |c| counts[c] += 1;
         var m: usize = 0;
         for (asBytes(a)) |c| {
@@ -171,7 +171,7 @@ fn calcQuickRatio(a: Dynamic, b: Dynamic) f64 {
         return (2.0 * @as(f64, @floatFromInt(m))) / @as(f64, @floatFromInt(la + lb));
     }
     var m: usize = 0;
-    var used = std.StaticBitSet(1024).initEmpty();
+    var used: std.bit_set.Static(1024) = .empty;
     for (0..la) |i| for (0..lb) |j| {
         if (j < 1024 and used.isSet(j)) continue;
         if (seqEq(a, i, b, j)) { if (j < 1024) used.set(j); m += 1; break; }
@@ -381,7 +381,8 @@ fn fn_get_close_matches(alloc: std.mem.Allocator, args: []const Dynamic, kw: ?Dy
         fn gt(_: void, x: Scored, y: Scored) bool { return if (x.score != y.score) x.score > y.score else x.idx < y.idx; }
     }.gt);
     var res = std.ArrayList(Dynamic).empty;
-    for (scored.items[0..@min(scored.items.len, @as(usize, @intCast(n_max)))]) |s| try res.append(alloc, s.item);
+    const take: usize = @intCast(@min(@as(u64, scored.items.len), @as(u64, @intCast(n_max))));
+    for (scored.items[0..take]) |s| try res.append(alloc, s.item);
     return Dynamic.initList(res);
 }
 

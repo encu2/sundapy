@@ -31,6 +31,7 @@ fn initBuiltinGraphModule() void {
 }
 
 fn getNanoseconds() i64 {
+    if (@import("builtin").os.tag != .linux) return 0;
     var ts: std.os.linux.timespec = undefined;
     _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, ts.sec) * 1000000000 + @as(i64, ts.nsec);
@@ -124,14 +125,13 @@ pub const CudaGraph = struct {
     }
 
     pub fn addKernel(self: *CudaGraph, func: ?*anyopaque, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, args_data: []const u64, deps: []const usize) !usize {
-        const num_args = args_data.len;
-        const scalars = try self.allocator.alloc(u64, num_args);
+        const scalars = try self.allocator.alloc(u64, args_data.len);
+        errdefer self.allocator.free(scalars);
         @memcpy(scalars, args_data);
-        try self.raw_scalars.append(self.allocator, scalars);
 
-        const ptr_arr = try self.allocator.alloc(?*anyopaque, num_args);
+        const ptr_arr = try self.allocator.alloc(?*anyopaque, args_data.len);
+        errdefer self.allocator.free(ptr_arr);
         for (scalars, 0..) |*s, i| ptr_arr[i] = @ptrCast(s);
-        try self.arg_arrays.append(self.allocator, ptr_arr);
 
         var dep_nodes = std.ArrayList(?*anyopaque).empty;
         defer dep_nodes.deinit(self.allocator);
@@ -164,7 +164,12 @@ pub const CudaGraph = struct {
             }
         }
 
-        try self.nodes.append(self.allocator, h_node);
+        try self.nodes.ensureUnusedCapacity(self.allocator, 1);
+        try self.arg_arrays.ensureUnusedCapacity(self.allocator, 1);
+        try self.raw_scalars.ensureUnusedCapacity(self.allocator, 1);
+        self.nodes.appendAssumeCapacity(h_node);
+        self.arg_arrays.appendAssumeCapacity(ptr_arr);
+        self.raw_scalars.appendAssumeCapacity(scalars);
         const node_id = self.node_count;
         self.node_count += 1;
         return node_id;
@@ -289,7 +294,8 @@ pub const CudaGraph = struct {
             else if (std.mem.eql(u8, name, "vector_scale")) func = builtin_vec_scale_fn
             else return error.KernelNotFound;
         } else if (raw[0].value == .i64_type) {
-            func = @ptrFromInt(@as(usize, @intCast(@max(0, raw[0].value.i64_type))));
+            if (raw[0].value.i64_type <= 0) return error.InvalidKernel;
+            func = @ptrFromInt(@as(usize, @intCast(raw[0].value.i64_type)));
         } else return error.TypeError;
 
         var raw_args = std.ArrayList(u64).empty;

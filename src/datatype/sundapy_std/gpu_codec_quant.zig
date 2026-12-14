@@ -11,8 +11,27 @@ pub const BLOCK_SIZE: usize = 16;
 // INT8 Linear Dynamic Range Quantization (4.0x compression)
 // ----------------------------------------------------------------------------
 
+fn finiteMinMax(slice: []const f32) struct { min: f32, max: f32, valid: bool } {
+    var min_v: f32 = 0.0;
+    var max_v: f32 = 0.0;
+    var found = false;
+    for (slice) |v| {
+        if (!std.math.isFinite(v)) continue;
+        if (!found) {
+            min_v = v;
+            max_v = v;
+            found = true;
+        } else {
+            if (v < min_v) min_v = v;
+            if (v > max_v) max_v = v;
+        }
+    }
+    return .{ .min = min_v, .max = max_v, .valid = found };
+}
+
 pub fn quant8Compress(allocator: std.mem.Allocator, data: []const f32) ![]u8 {
     const count = data.len;
+    const count_u32 = std.math.cast(u32, count) orelse return error.InputTooLarge;
     if (count == 0) {
         const out = try allocator.alloc(u8, 12);
         std.mem.writeInt(u32, out[0..4], 0, .little);
@@ -20,32 +39,31 @@ pub fn quant8Compress(allocator: std.mem.Allocator, data: []const f32) ![]u8 {
         return out;
     }
 
-    var min_val: f32 = data[0];
-    var max_val: f32 = data[0];
-    for (data[1..]) |v| {
-        if (v < min_val) min_val = v;
-        if (v > max_val) max_val = v;
-    }
+    const mm = finiteMinMax(data);
+    const min_val = mm.min;
+    const max_val = mm.max;
 
     const out_buf = try allocator.alloc(u8, 12 + count);
     errdefer allocator.free(out_buf);
 
-    std.mem.writeInt(u32, out_buf[0..4], @intCast(count), .little);
-    const min_u32: u32 = @bitCast(min_val);
-    const max_u32: u32 = @bitCast(max_val);
-    std.mem.writeInt(u32, out_buf[4..8], min_u32, .little);
-    std.mem.writeInt(u32, out_buf[8..12], max_u32, .little);
+    std.mem.writeInt(u32, out_buf[0..4], count_u32, .little);
+    std.mem.writeInt(u32, out_buf[4..8], @bitCast(min_val), .little);
+    std.mem.writeInt(u32, out_buf[8..12], @bitCast(max_val), .little);
 
     const range = max_val - min_val;
-    if (range <= 1e-12) {
+    if (!mm.valid or !std.math.isFinite(range) or range <= 1e-12) {
         @memset(out_buf[12 .. 12 + count], 0);
         return out_buf;
     }
 
     const inv_scale: f32 = 255.0 / range;
     for (data, 0..) |v, idx| {
+        if (!std.math.isFinite(v)) {
+            out_buf[12 + idx] = 0;
+            continue;
+        }
         const normalized = (v - min_val) * inv_scale;
-        const clamped = @min(255.0, @max(0.0, normalized));
+        const clamped = if (std.math.isFinite(normalized)) @min(255.0, @max(0.0, normalized)) else 0.0;
         out_buf[12 + idx] = @intFromFloat(@round(clamped));
     }
 
@@ -63,11 +81,11 @@ pub fn quant8DecompressInto(comp_data: []const u8, out_slice: []f32) !void {
     const min_val: f32 = @bitCast(min_u32);
     const max_val: f32 = @bitCast(max_u32);
 
-    if (comp_data.len < 12 + count) return error.TruncatedStream;
+    if (count > comp_data.len - 12) return error.TruncatedStream;
     const payload = comp_data[12 .. 12 + count];
 
     const range = max_val - min_val;
-    if (range <= 1e-12) {
+    if (!std.math.isFinite(range) or range <= 1e-12) {
         @memset(out_slice[0..count], min_val);
         return;
     }
@@ -84,6 +102,7 @@ pub fn quant8DecompressInto(comp_data: []const u8, out_slice: []f32) !void {
 
 pub fn quant4Compress(allocator: std.mem.Allocator, data: []const f32) ![]u8 {
     const count = data.len;
+    const count_u32 = std.math.cast(u32, count) orelse return error.InputTooLarge;
     if (count == 0) {
         const out = try allocator.alloc(u8, 12);
         std.mem.writeInt(u32, out[0..4], 0, .little);
@@ -91,25 +110,20 @@ pub fn quant4Compress(allocator: std.mem.Allocator, data: []const f32) ![]u8 {
         return out;
     }
 
-    var min_val: f32 = data[0];
-    var max_val: f32 = data[0];
-    for (data[1..]) |v| {
-        if (v < min_val) min_val = v;
-        if (v > max_val) max_val = v;
-    }
+    const mm = finiteMinMax(data);
+    const min_val = mm.min;
+    const max_val = mm.max;
 
-    const packed_len = (count + 1) / 2;
+    const packed_len = (count / 2) + (count % 2);
     const out_buf = try allocator.alloc(u8, 12 + packed_len);
     errdefer allocator.free(out_buf);
 
-    std.mem.writeInt(u32, out_buf[0..4], @intCast(count), .little);
-    const min_u32: u32 = @bitCast(min_val);
-    const max_u32: u32 = @bitCast(max_val);
-    std.mem.writeInt(u32, out_buf[4..8], min_u32, .little);
-    std.mem.writeInt(u32, out_buf[8..12], max_u32, .little);
+    std.mem.writeInt(u32, out_buf[0..4], count_u32, .little);
+    std.mem.writeInt(u32, out_buf[4..8], @bitCast(min_val), .little);
+    std.mem.writeInt(u32, out_buf[8..12], @bitCast(max_val), .little);
 
     const range = max_val - min_val;
-    if (range <= 1e-12) {
+    if (!mm.valid or !std.math.isFinite(range) or range <= 1e-12) {
         @memset(out_buf[12 .. 12 + packed_len], 0);
         return out_buf;
     }
@@ -118,14 +132,16 @@ pub fn quant4Compress(allocator: std.mem.Allocator, data: []const f32) ![]u8 {
     var i: usize = 0;
     while (i < count) : (i += 2) {
         const v0 = data[i];
-        const n0 = (v0 - min_val) * inv_scale;
-        const q0: u8 = @intFromFloat(@round(@min(15.0, @max(0.0, n0))));
+        const n0 = if (std.math.isFinite(v0)) (v0 - min_val) * inv_scale else 0.0;
+        const c0 = if (std.math.isFinite(n0)) @round(@min(15.0, @max(0.0, n0))) else 0.0;
+        const q0: u8 = @intFromFloat(c0);
 
         var q1: u8 = 0;
         if (i + 1 < count) {
             const v1 = data[i + 1];
-            const n1 = (v1 - min_val) * inv_scale;
-            q1 = @intFromFloat(@round(@min(15.0, @max(0.0, n1))));
+            const n1 = if (std.math.isFinite(v1)) (v1 - min_val) * inv_scale else 0.0;
+            const c1 = if (std.math.isFinite(n1)) @round(@min(15.0, @max(0.0, n1))) else 0.0;
+            q1 = @intFromFloat(c1);
         }
 
         out_buf[12 + (i / 2)] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
@@ -145,12 +161,12 @@ pub fn quant4DecompressInto(comp_data: []const u8, out_slice: []f32) !void {
     const min_val: f32 = @bitCast(min_u32);
     const max_val: f32 = @bitCast(max_u32);
 
-    const packed_len = (count + 1) / 2;
-    if (comp_data.len < 12 + packed_len) return error.TruncatedStream;
+    const packed_len = (count / 2) + (count % 2);
+    if (packed_len > comp_data.len - 12) return error.TruncatedStream;
     const payload = comp_data[12 .. 12 + packed_len];
 
     const range = max_val - min_val;
-    if (range <= 1e-12) {
+    if (!std.math.isFinite(range) or range <= 1e-12) {
         @memset(out_slice[0..count], min_val);
         return;
     }
@@ -175,10 +191,13 @@ pub fn quant4DecompressInto(comp_data: []const u8, out_slice: []f32) !void {
 
 pub fn fp16Compress(allocator: std.mem.Allocator, data: []const f32) ![]u8 {
     const count = data.len;
-    const out_buf = try allocator.alloc(u8, 4 + count * 2);
+    const count_u32 = std.math.cast(u32, count) orelse return error.InputTooLarge;
+    const payload_bytes = try std.math.mul(usize, count, 2);
+    const total_bytes = try std.math.add(usize, 4, payload_bytes);
+    const out_buf = try allocator.alloc(u8, total_bytes);
     errdefer allocator.free(out_buf);
 
-    std.mem.writeInt(u32, out_buf[0..4], @intCast(count), .little);
+    std.mem.writeInt(u32, out_buf[0..4], count_u32, .little);
     for (data, 0..) |v, idx| {
         const h: f16 = @floatCast(v);
         const u: u16 = @bitCast(h);
@@ -191,7 +210,7 @@ pub fn fp16DecompressInto(comp_data: []const u8, out_slice: []f32) !void {
     if (comp_data.len < 4) return error.InvalidData;
     const count: usize = std.mem.readInt(u32, comp_data[0..4], .little);
     if (count > out_slice.len) return error.BufferTooSmall;
-    if (comp_data.len < 4 + count * 2) return error.TruncatedStream;
+    if (count > (comp_data.len - 4) / 2) return error.TruncatedStream;
 
     for (0..count) |idx| {
         const u = std.mem.readInt(u16, comp_data[4 + idx * 2 ..][0..2], .little);
@@ -206,14 +225,14 @@ pub fn fp16DecompressInto(comp_data: []const u8, out_slice: []f32) !void {
 
 pub fn blockQuantCompress(allocator: std.mem.Allocator, data: []const f32) ![]u8 {
     const count = data.len;
-    const num_blocks = (count + BLOCK_SIZE - 1) / BLOCK_SIZE;
-    // Header: count (4 bytes), block_size (2 bytes) = 6 bytes
-    // Per block: min(2 bytes f16), max(2 bytes f16), 8 bytes nibbles = 12 bytes
-    const total_bytes = 6 + num_blocks * 12;
+    const count_u32 = std.math.cast(u32, count) orelse return error.InputTooLarge;
+    const num_blocks = if (count == 0) 0 else ((count - 1) / BLOCK_SIZE) + 1;
+    const blk_bytes = try std.math.mul(usize, num_blocks, 12);
+    const total_bytes = try std.math.add(usize, 6, blk_bytes);
     const out_buf = try allocator.alloc(u8, total_bytes);
     errdefer allocator.free(out_buf);
 
-    std.mem.writeInt(u32, out_buf[0..4], @intCast(count), .little);
+    std.mem.writeInt(u32, out_buf[0..4], count_u32, .little);
     std.mem.writeInt(u16, out_buf[4..6], @intCast(BLOCK_SIZE), .little);
 
     var offset: usize = 6;
@@ -223,12 +242,9 @@ pub fn blockQuantCompress(allocator: std.mem.Allocator, data: []const f32) ![]u8
         const end = @min(start + BLOCK_SIZE, count);
         const blk_slice = data[start..end];
 
-        var b_min: f32 = blk_slice[0];
-        var b_max: f32 = blk_slice[0];
-        for (blk_slice[1..]) |v| {
-            if (v < b_min) b_min = v;
-            if (v > b_max) b_max = v;
-        }
+        const mm = finiteMinMax(blk_slice);
+        const b_min = mm.min;
+        const b_max = mm.max;
 
         const h_min: f16 = @floatCast(b_min);
         const h_max: f16 = @floatCast(b_max);
@@ -237,15 +253,22 @@ pub fn blockQuantCompress(allocator: std.mem.Allocator, data: []const f32) ![]u8
         offset += 4;
 
         const b_range = b_max - b_min;
-        const inv_s: f32 = if (b_range > 1e-12) 15.0 / b_range else 0.0;
+        const valid_range = mm.valid and std.math.isFinite(b_range) and b_range > 1e-12;
+        const inv_s: f32 = if (valid_range) 15.0 / b_range else 0.0;
 
         var k: usize = 0;
         while (k < BLOCK_SIZE) : (k += 2) {
             const v0 = if (start + k < count) data[start + k] else b_min;
-            const q0: u8 = if (b_range > 1e-12) @intFromFloat(@round(@min(15.0, @max(0.0, (v0 - b_min) * inv_s)))) else 0;
+            const q0: u8 = if (valid_range and std.math.isFinite(v0)) blk: {
+                const n0 = (v0 - b_min) * inv_s;
+                break :blk if (std.math.isFinite(n0)) @intFromFloat(@round(@min(15.0, @max(0.0, n0)))) else 0;
+            } else 0;
 
             const v1 = if (start + k + 1 < count) data[start + k + 1] else b_min;
-            const q1: u8 = if (b_range > 1e-12) @intFromFloat(@round(@min(15.0, @max(0.0, (v1 - b_min) * inv_s)))) else 0;
+            const q1: u8 = if (valid_range and std.math.isFinite(v1)) blk: {
+                const n1 = (v1 - b_min) * inv_s;
+                break :blk if (std.math.isFinite(n1)) @intFromFloat(@round(@min(15.0, @max(0.0, n1)))) else 0;
+            } else 0;
 
             out_buf[offset + (k / 2)] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
         }
@@ -263,7 +286,8 @@ pub fn blockQuantDecompressInto(comp_data: []const u8, out_slice: []f32) !void {
 
     const blk_size: usize = std.mem.readInt(u16, comp_data[4..6], .little);
     if (blk_size != BLOCK_SIZE) return error.UnsupportedBlockSize;
-    const num_blocks = (count + blk_size - 1) / blk_size;
+    const num_blocks = ((count - 1) / blk_size) + 1;
+    if (num_blocks > (comp_data.len - 6) / 12) return error.TruncatedStream;
 
     var offset: usize = 6;
     for (0..num_blocks) |b_idx| {

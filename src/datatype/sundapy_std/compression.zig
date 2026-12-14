@@ -4,6 +4,7 @@ const zlib = @import("zlib.zig");
 const gzip = @import("gzip.zig");
 const bz2 = @import("bz2.zig");
 const lzma = @import("lzma.zig");
+pub const zstd = @import("compression_zstd.zig");
 
 fn toSlice(d: Dynamic) []const u8 {
     return switch (d.value) {
@@ -22,6 +23,8 @@ pub fn compress(data_arg: anytype, fmt_arg: anytype) anyerror!Dynamic {
         return bz2.compress(data_arg, Dynamic.initInt(9));
     } else if (std.mem.eql(u8, fmt, "lzma") or std.mem.eql(u8, fmt, "xz")) {
         return lzma.compress(data_arg, Dynamic.initInt(lzma.FORMAT_XZ), Dynamic.initInt(lzma.CHECK_CRC32), Dynamic.initInt(lzma.PRESET_DEFAULT));
+    } else if (std.mem.eql(u8, fmt, "zstd") or std.mem.eql(u8, fmt, "zstandard")) {
+        return zstd.compress(data_arg, Dynamic.initInt(zstd.COMPRESSION_LEVEL_DEFAULT));
     } else {
         return zlib.compress(data_arg, Dynamic.initInt(zlib.Z_DEFAULT_COMPRESSION));
     }
@@ -35,6 +38,8 @@ pub fn decompress(data_arg: anytype, fmt_arg: anytype) anyerror!Dynamic {
         return bz2.decompress(data_arg);
     } else if (std.mem.eql(u8, fmt, "lzma") or std.mem.eql(u8, fmt, "xz")) {
         return lzma.decompress(data_arg);
+    } else if (std.mem.eql(u8, fmt, "zstd") or std.mem.eql(u8, fmt, "zstandard")) {
+        return zstd.decompress(data_arg);
     } else {
         return zlib.decompress(data_arg, Dynamic.initInt(zlib.MAX_WBITS));
     }
@@ -55,6 +60,7 @@ fn dyn_decompress(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anye
 pub fn builtin_getattr(attr: []const u8) Dynamic {
     if (std.mem.eql(u8, attr, "compress")) return Dynamic{ .value = .{ .func_type_slice = dyn_compress } };
     if (std.mem.eql(u8, attr, "decompress")) return Dynamic{ .value = .{ .func_type_slice = dyn_decompress } };
+    if (std.mem.eql(u8, attr, "zstd")) return zstd.get_module_dict();
     return Dynamic.initNone();
 }
 

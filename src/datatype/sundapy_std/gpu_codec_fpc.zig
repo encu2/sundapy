@@ -27,7 +27,7 @@ pub fn compress(allocator: std.mem.Allocator, data: []const f32) ![]u8 {
     const payload_start: usize = 4 + code_bytes_count;
 
     var payload_pos: usize = payload_start;
-    var table: [TABLE_SIZE]u32 = [_]u32{0} ** TABLE_SIZE;
+    var table: [TABLE_SIZE]u32 = @splat(0);
     var last_val: u32 = 0;
 
     var i: usize = 0;
@@ -39,7 +39,7 @@ pub fn compress(allocator: std.mem.Allocator, data: []const f32) ![]u8 {
             const f_val = data[i + k];
             const u_val: u32 = @bitCast(f_val);
 
-            const hash = (u_val ^ (u_val >> 5)) & (TABLE_SIZE - 1);
+            const hash = (last_val ^ (last_val >> 5)) & (TABLE_SIZE - 1);
             const pred0 = last_val;
             const pred1 = table[hash];
 
@@ -70,8 +70,8 @@ pub fn compress(allocator: std.mem.Allocator, data: []const f32) ![]u8 {
                 temp_diff >>= 8;
             }
 
-            last_val = u_val;
             table[hash] = u_val;
+            last_val = u_val;
         }
 
         const byte_idx = code_start + (i / 2);
@@ -97,7 +97,7 @@ pub fn decompress(allocator: std.mem.Allocator, comp_data: []const u8) ![]f32 {
     errdefer allocator.free(out_slice);
 
     var payload_pos: usize = payload_start;
-    var table: [TABLE_SIZE]u32 = [_]u32{0} ** TABLE_SIZE;
+    var table: [TABLE_SIZE]u32 = @splat(0);
     var last_val: u32 = 0;
 
     var i: usize = 0;
@@ -111,15 +111,15 @@ pub fn decompress(allocator: std.mem.Allocator, comp_data: []const u8) ![]f32 {
             const nibble = nibbles[k];
             const pred_id = (nibble >> 3) & 1;
             const payload_len = nibble & 0x07;
+            if (payload_len > 4) return error.InvalidData;
 
             var diff: u32 = 0;
-            var shift: u5 = 0;
-            for (0..payload_len) |_| {
+            for (0..payload_len) |b_idx| {
                 if (payload_pos >= comp_data.len) return error.TruncatedStream;
                 const b: u32 = comp_data[payload_pos];
                 payload_pos += 1;
+                const shift: u5 = @intCast(b_idx * 8);
                 diff |= (b << shift);
-                shift += 8;
             }
 
             const hash = (last_val ^ (last_val >> 5)) & (TABLE_SIZE - 1);
@@ -127,9 +127,8 @@ pub fn decompress(allocator: std.mem.Allocator, comp_data: []const u8) ![]f32 {
             const restored_u32 = pred ^ diff;
 
             out_slice[i + k] = @bitCast(restored_u32);
+            table[hash] = restored_u32;
             last_val = restored_u32;
-            const new_hash = (restored_u32 ^ (restored_u32 >> 5)) & (TABLE_SIZE - 1);
-            table[new_hash] = restored_u32;
         }
     }
 
@@ -148,7 +147,7 @@ pub fn decompressInto(comp_data: []const u8, out_slice: []f32) !void {
     if (comp_data.len < payload_start) return error.InvalidData;
 
     var payload_pos: usize = payload_start;
-    var table: [TABLE_SIZE]u32 = [_]u32{0} ** TABLE_SIZE;
+    var table: [TABLE_SIZE]u32 = @splat(0);
     var last_val: u32 = 0;
 
     var i: usize = 0;
@@ -162,15 +161,15 @@ pub fn decompressInto(comp_data: []const u8, out_slice: []f32) !void {
             const nibble = nibbles[k];
             const pred_id = (nibble >> 3) & 1;
             const payload_len = nibble & 0x07;
+            if (payload_len > 4) return error.InvalidData;
 
             var diff: u32 = 0;
-            var shift: u5 = 0;
-            for (0..payload_len) |_| {
+            for (0..payload_len) |b_idx| {
                 if (payload_pos >= comp_data.len) return error.TruncatedStream;
                 const b: u32 = comp_data[payload_pos];
                 payload_pos += 1;
+                const shift: u5 = @intCast(b_idx * 8);
                 diff |= (b << shift);
-                shift += 8;
             }
 
             const hash = (last_val ^ (last_val >> 5)) & (TABLE_SIZE - 1);
@@ -178,9 +177,45 @@ pub fn decompressInto(comp_data: []const u8, out_slice: []f32) !void {
             const restored_u32 = pred ^ diff;
 
             out_slice[i + k] = @bitCast(restored_u32);
+            table[hash] = restored_u32;
             last_val = restored_u32;
-            const new_hash = (restored_u32 ^ (restored_u32 >> 5)) & (TABLE_SIZE - 1);
-            table[new_hash] = restored_u32;
         }
+    }
+}
+
+test "FPC lossless bit-exact round-trip on 32769 floats and edge bit patterns" {
+    const alloc = std.testing.allocator;
+    const n: usize = 32769;
+    const src = try alloc.alloc(f32, n);
+    defer alloc.free(src);
+
+    // Smooth wave + repeating cycles + edge IEEE-754 patterns
+    for (0..n) |i| {
+        const fi: f32 = @floatFromInt(i);
+        src[i] = @sin(fi * 0.005) * 100.0 + @cos(fi * 0.0013) * 12.5;
+    }
+    src[0] = 0.0;
+    src[1] = -0.0;
+    src[2] = std.math.inf(f32);
+    src[3] = -std.math.inf(f32);
+    src[4] = @bitCast(@as(u32, 0x0000_0001)); // smallest subnormal
+    src[5] = @bitCast(@as(u32, 0x7FC0_1234)); // custom quiet NaN payload
+
+    const comp = try compress(alloc, src);
+    defer alloc.free(comp);
+    try std.testing.expect(comp.len < n * @sizeOf(f32));
+
+    const dec = try decompress(alloc, comp);
+    defer alloc.free(dec);
+    try std.testing.expectEqual(n, dec.len);
+    for (src, dec) |a, b| {
+        try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+    }
+
+    const dec2 = try alloc.alloc(f32, n);
+    defer alloc.free(dec2);
+    try decompressInto(comp, dec2);
+    for (src, dec2) |a, b| {
+        try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
     }
 }

@@ -29,7 +29,7 @@ pub const Field = struct {
         var f_shape = [_]usize{ 1, 1, 1, 1 };
         for (shape_slice, 0..) |dim, i| {
             f_shape[i] = @max(1, dim);
-            total *= f_shape[i];
+            total = std.math.mul(usize, total, f_shape[i]) catch return error.Overflow;
         }
 
         var f_strides = [_]usize{ 1, 1, 1, 1 };
@@ -41,12 +41,12 @@ pub const Field = struct {
         } else if (shape_slice.len == 3) {
             f_strides[2] = 1;
             f_strides[1] = f_shape[2];
-            f_strides[0] = f_shape[1] * f_shape[2];
+            f_strides[0] = std.math.mul(usize, f_shape[1], f_shape[2]) catch return error.Overflow;
         } else if (shape_slice.len == 4) {
             f_strides[3] = 1;
             f_strides[2] = f_shape[3];
-            f_strides[1] = f_shape[2] * f_shape[3];
-            f_strides[0] = f_shape[1] * f_shape[2] * f_shape[3];
+            f_strides[1] = std.math.mul(usize, f_shape[2], f_shape[3]) catch return error.Overflow;
+            f_strides[0] = std.math.mul(usize, f_shape[1], f_strides[1]) catch return error.Overflow;
         }
 
         const buf = try arena.getGlobalArena().allocBuffer(total);
@@ -67,7 +67,11 @@ pub const Field = struct {
     }
 
     pub inline fn computeIndex(self: *const Field, idx0: usize, idx1: usize, idx2: usize, idx3: usize) usize {
-        return idx0 * self.strides[0] + idx1 * self.strides[1] + idx2 * self.strides[2] + idx3 * self.strides[3];
+        const t0 = idx0 *| self.strides[0];
+        const t1 = idx1 *| self.strides[1];
+        const t2 = idx2 *| self.strides[2];
+        const t3 = idx3 *| self.strides[3];
+        return t0 +| t1 +| t2 +| t3;
     }
 
     pub fn get(self: *Field, idx0: usize, idx1: usize, idx2: usize, idx3: usize) f32 {
@@ -126,5 +130,6 @@ pub fn create_field(args: []const Dynamic) anyerror!Dynamic {
     }
 
     const f = try Field.init(shape_buf[0..ndim], layout);
+    defer std.heap.c_allocator.destroy(f);
     return f.buffer.asDynamic();
 }

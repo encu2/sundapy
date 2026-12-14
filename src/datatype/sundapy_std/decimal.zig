@@ -10,8 +10,13 @@ pub const ROUND_FLOOR = "ROUND_FLOOR";
 pub const ROUND_CEILING = "ROUND_CEILING";
 pub const ROUND_05UP = "ROUND_05UP";
 
-var ctx_mtx: std.atomic.Mutex = .unlocked;
+const sync = @import("datatype/dynamic/sync.zig");
+var ctx_mtx: sync.Mutex = .{};
 var global_ctx: ?Dynamic = null;
+
+fn lockCtx() void {
+    ctx_mtx.lock();
+}
 
 fn makeCtxDict(alloc: std.mem.Allocator, prec: i64, rounding: []const u8) Dynamic {
     const d = Dynamic.initDict(alloc);
@@ -21,7 +26,7 @@ fn makeCtxDict(alloc: std.mem.Allocator, prec: i64, rounding: []const u8) Dynami
 }
 
 fn ensureCtx() Dynamic {
-    while (!ctx_mtx.tryLock()) std.atomic.spinLoopHint();
+    lockCtx();
     defer ctx_mtx.unlock();
     if (global_ctx) |c| return c;
     global_ctx = makeCtxDict(std.heap.c_allocator, 28, ROUND_HALF_EVEN);
@@ -132,9 +137,13 @@ fn toDecVal(v: Dynamic) !DecVal {
             if (t.items.len != 3) return error.InvalidOperation;
             const sign: u8 = if (t.items[0].toInt() != 0) 1 else 0;
             if (t.items[2].value == .str_type) break :blk .{ .sign = sign, .kind = if (std.mem.eql(u8, t.items[2].value.str_type, "F")) 1 else 2 };
-            var coeff: u128 = 0; var i: usize = 0;
-            while (i < t.items[1].len()) : (i += 1) coeff = coeff * 10 + @as(u128, @intCast(@max(0, t.items[1].getItem(i).toInt())));
-            break :blk .{ .coeff = coeff, .exp = @intCast(t.items[2].toInt()), .sign = sign, .kind = 0 };
+            var coeff: u128 = 0; var i: usize = 0; var extra_exp: i64 = 0;
+            while (i < t.items[1].len()) : (i += 1) {
+                const dig: u128 = @intCast(@min(9, @max(0, t.items[1].getItem(i).toInt())));
+                if (coeff <= (std.math.maxInt(u128) - 9) / 10) coeff = coeff * 10 + dig else extra_exp += 1;
+            }
+            const raw_exp = std.math.clamp(t.items[2].toInt() +| extra_exp, std.math.minInt(i32) + 64, std.math.maxInt(i32) - 64);
+            break :blk .{ .coeff = coeff, .exp = @intCast(raw_exp), .sign = sign, .kind = 0 };
         },
         else => error.TypeError,
     };
@@ -147,21 +156,21 @@ fn formatDec(alloc: std.mem.Allocator, d: DecVal) ![]const u8 {
     const digs = std.fmt.bufPrint(&dbuf, "{d}", .{d.coeff}) catch "0";
     var out = std.ArrayList(u8).empty;
     if (d.sign == 1) try out.append(alloc, '-');
-    const dlen: i32 = @intCast(digs.len);
-    const adj = d.exp + dlen - 1;
+    const dlen: i64 = @intCast(digs.len);
+    const adj: i64 = @as(i64, d.exp) + dlen - 1;
     if (d.exp <= 0 and adj >= -6) {
-        if (d.exp == 0) try out.appendSlice(alloc, digs) else if (dlen > -d.exp) {
-            const sp: usize = @intCast(dlen + d.exp);
+        if (d.exp == 0) try out.appendSlice(alloc, digs) else if (dlen > -@as(i64, d.exp)) {
+            const sp: usize = @intCast(dlen + @as(i64, d.exp));
             try out.appendSlice(alloc, digs[0..sp]); try out.append(alloc, '.'); try out.appendSlice(alloc, digs[sp..]);
         } else {
             try out.appendSlice(alloc, "0.");
-            var z: i32 = 0; while (z < -d.exp - dlen) : (z += 1) try out.append(alloc, '0');
+            var z: i64 = 0; while (z < -@as(i64, d.exp) - dlen) : (z += 1) try out.append(alloc, '0');
             try out.appendSlice(alloc, digs);
         }
     } else {
         try out.append(alloc, digs[0]);
         if (digs.len > 1) { try out.append(alloc, '.'); try out.appendSlice(alloc, digs[1..]); }
-        var ebuf: [20]u8 = undefined;
+        var ebuf: [24]u8 = undefined;
         try out.appendSlice(alloc, if (adj >= 0) try std.fmt.bufPrint(&ebuf, "E+{d}", .{adj}) else try std.fmt.bufPrint(&ebuf, "E{d}", .{adj}));
     }
     return out.toOwnedSlice(alloc);
@@ -173,8 +182,14 @@ fn addSubDec(a: DecVal, b_in: DecVal, sub_op: bool) DecVal {
     if (a.kind == 1 or b.kind == 1) return if (a.kind == 1 and b.kind == 1 and a.sign != b.sign) .{ .kind = 2 } else if (a.kind == 1) a else b;
     var x = a; var y = b;
     const mode = getRounding(null);
-    while (x.exp > y.exp) if (x.coeff <= std.math.maxInt(u128) / 10) { x.coeff *= 10; x.exp -= 1; } else { y.coeff = roundQuotient(y.coeff / 10, y.coeff % 10, 10, y.sign, mode); y.exp += 1; };
-    while (y.exp > x.exp) if (y.coeff <= std.math.maxInt(u128) / 10) { y.coeff *= 10; y.exp -= 1; } else { x.coeff = roundQuotient(x.coeff / 10, x.coeff % 10, 10, x.sign, mode); x.exp += 1; };
+    while (x.exp > y.exp) {
+        if (x.coeff == 0) { x.exp = y.exp; break; }
+        if (x.coeff <= std.math.maxInt(u128) / 10) { x.coeff *= 10; x.exp -= 1; } else if (y.coeff == 0) { y.exp = x.exp; break; } else { y.coeff = roundQuotient(y.coeff / 10, y.coeff % 10, 10, y.sign, mode); y.exp += 1; }
+    }
+    while (y.exp > x.exp) {
+        if (y.coeff == 0) { y.exp = x.exp; break; }
+        if (y.coeff <= std.math.maxInt(u128) / 10) { y.coeff *= 10; y.exp -= 1; } else if (x.coeff == 0) { x.exp = y.exp; break; } else { x.coeff = roundQuotient(x.coeff / 10, x.coeff % 10, 10, x.sign, mode); x.exp += 1; }
+    }
     const res: DecVal = if (x.sign == y.sign) .{ .coeff = x.coeff +| y.coeff, .exp = x.exp, .sign = x.sign }
     else if (x.coeff >= y.coeff) .{ .coeff = x.coeff - y.coeff, .exp = x.exp, .sign = if (x.coeff == y.coeff) 0 else x.sign }
     else .{ .coeff = y.coeff - x.coeff, .exp = x.exp, .sign = y.sign };
@@ -186,7 +201,7 @@ fn mulDec(a: DecVal, b: DecVal) DecVal {
     if (a.kind == 2 or b.kind == 2) return .{ .kind = 2 };
     if (a.kind == 1 or b.kind == 1) return if ((a.kind == 0 and a.coeff == 0) or (b.kind == 0 and b.coeff == 0)) .{ .kind = 2 } else .{ .sign = s, .kind = 1 };
     var prod: u256 = @as(u256, a.coeff) * @as(u256, b.coeff);
-    var exp = a.exp + b.exp;
+    var exp: i32 = @intCast(std.math.clamp(@as(i64, a.exp) + @as(i64, b.exp), std.math.minInt(i32) + 64, std.math.maxInt(i32) - 64));
     while (prod > std.math.maxInt(u128)) { prod = (prod + 5) / 10; exp += 1; }
     return roundToPrec(.{ .coeff = @intCast(prod), .exp = exp, .sign = s }, getPrec(), getRounding(null));
 }
@@ -199,7 +214,8 @@ fn divDec(a: DecVal, b: DecVal) !DecVal {
     if (b.coeff == 0) return error.ZeroDivisionError;
     if (a.coeff == 0) return .{ .sign = s };
     const prec = getPrec(); const div256: u256 = b.coeff;
-    var q: u128 = a.coeff / b.coeff; var rem: u256 = a.coeff % b.coeff; var exp: i32 = a.exp - b.exp;
+    var q: u128 = a.coeff / b.coeff; var rem: u256 = a.coeff % b.coeff;
+    var exp: i32 = @intCast(std.math.clamp(@as(i64, a.exp) - @as(i64, b.exp), std.math.minInt(i32) + 64, std.math.maxInt(i32) - 64));
     while (rem != 0 and numDigits(q) < prec) {
         rem *= 10; q = q * 10 + @as(u128, @intCast(rem / div256)); rem %= div256; exp -= 1;
     }
@@ -224,11 +240,12 @@ fn cmpDec(a: DecVal, b: DecVal) ?i8 {
 fn quantizeDec(d: DecVal, target_exp: i32, mode: []const u8) DecVal {
     if (d.kind != 0) return d;
     var res = d;
+    if (res.coeff == 0) { res.exp = target_exp; return res; }
     while (res.exp > target_exp and res.coeff <= std.math.maxInt(u128) / 10) { res.coeff *= 10; res.exp -= 1; }
     if (res.exp < target_exp) {
-        const sh: u32 = @intCast(target_exp - res.exp);
-        if (sh >= 39) res.coeff = roundQuotient(0, if (res.coeff > 0) 1 else 0, 10, res.sign, mode)
-        else { const p = pow10(sh); res.coeff = roundQuotient(res.coeff / p, res.coeff % p, p, res.sign, mode); }
+        const diff = @as(i64, target_exp) - @as(i64, res.exp);
+        if (diff >= 39) res.coeff = roundQuotient(0, if (res.coeff > 0) 1 else 0, 10, res.sign, mode)
+        else { const p = pow10(@intCast(diff)); res.coeff = roundQuotient(res.coeff / p, res.coeff % p, p, res.sign, mode); }
         res.exp = target_exp;
     }
     return res;
@@ -336,7 +353,7 @@ fn fn_Context(alloc: std.mem.Allocator, args: []const Dynamic, kw: ?Dynamic) any
 }
 fn fn_getcontext(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return ensureCtx(); }
 fn fn_setcontext(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (args.len > 0 and args[0].value == .dict_type) { while (!ctx_mtx.tryLock()) std.atomic.spinLoopHint(); defer ctx_mtx.unlock(); global_ctx = args[0]; }
+    if (args.len > 0 and args[0].value == .dict_type) { lockCtx(); defer ctx_mtx.unlock(); global_ctx = args[0]; }
     return Dynamic.initNone();
 }
 fn fn_localcontext(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
@@ -346,13 +363,15 @@ fn fn_localcontext(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic)
     dt.put(Dynamic.initStr("_next"), if (args.len > 0 and args[0].value == .dict_type) args[0] else makeCtxDict(alloc, getPrec(), getRounding(null))) catch {};
     dt.put(Dynamic.initStr("__enter__"), .{ .value = .{ .func_type_slice = struct {
         fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            const n = a[0].value.dict_type.get(Dynamic.initStr("_next")) orelse ensureCtx();
-            while (!ctx_mtx.tryLock()) std.atomic.spinLoopHint(); defer ctx_mtx.unlock(); global_ctx = n; return n;
+            const n = if (a.len > 0 and a[0].value == .dict_type) (a[0].value.dict_type.get(Dynamic.initStr("_next")) orelse ensureCtx()) else ensureCtx();
+            lockCtx(); defer ctx_mtx.unlock(); global_ctx = n; return n;
         }
     }.f } }) catch {};
     dt.put(Dynamic.initStr("__exit__"), .{ .value = .{ .func_type_slice = struct {
         fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            if (a[0].value.dict_type.get(Dynamic.initStr("_saved"))) |sv| { while (!ctx_mtx.tryLock()) std.atomic.spinLoopHint(); defer ctx_mtx.unlock(); global_ctx = sv; }
+            if (a.len > 0 and a[0].value == .dict_type) {
+                if (a[0].value.dict_type.get(Dynamic.initStr("_saved"))) |sv| { lockCtx(); defer ctx_mtx.unlock(); global_ctx = sv; }
+            }
             return Dynamic.initBool(false);
         }
     }.f } }) catch {};

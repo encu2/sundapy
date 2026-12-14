@@ -13,6 +13,7 @@ const gui_palette = @import("gui_palette.zig");
 const ColorRGBA8 = gui_palette.ColorRGBA8;
 const gui_command = @import("gui_command.zig");
 const CommandBuffer = gui_command.CommandBuffer;
+const sync = @import("gpu_sync.zig");
 const PackedDrawCommand = gui_command.PackedDrawCommand;
 const gui_batch = @import("gui_batch.zig");
 const InstanceBatcher = gui_batch.InstanceBatcher;
@@ -61,12 +62,14 @@ pub const SceneMemoryPool = struct {
     }
 
     pub fn alloc(self: *SceneMemoryPool, comptime T: type, count: usize) ![]T {
+        if (count == 0) return &[_]T{};
         const align_val = @alignOf(T);
         const base_addr = @intFromPtr(self.buffer.ptr);
-        const aligned_addr = (base_addr + self.offset + (align_val - 1)) & ~@as(usize, align_val - 1);
+        const cur_addr = std.math.add(usize, base_addr, self.offset) catch return error.OutOfMemory;
+        const aligned_addr = (std.math.add(usize, cur_addr, align_val - 1) catch return error.OutOfMemory) & ~@as(usize, align_val - 1);
         const aligned_offset = aligned_addr - base_addr;
-        const bytes_needed = @sizeOf(T) * count;
-        const new_offset = aligned_offset + bytes_needed;
+        const bytes_needed = std.math.mul(usize, @sizeOf(T), count) catch return error.OutOfMemory;
+        const new_offset = std.math.add(usize, aligned_offset, bytes_needed) catch return error.OutOfMemory;
 
         if (new_offset > self.buffer.len) {
             return error.OutOfMemory;
@@ -77,7 +80,8 @@ pub const SceneMemoryPool = struct {
             self.peak_offset = self.offset;
         }
 
-        const ptr = @as([*]T, @ptrCast(@alignCast(&self.buffer[aligned_offset])));
+        if (bytes_needed == 0) return &[_]T{};
+        const ptr: [*]T = @ptrCast(@alignCast(self.buffer[aligned_offset..new_offset].ptr));
         return ptr[0..count];
     }
 
@@ -181,10 +185,10 @@ pub const RenderScene = struct {
         _ = self.scissor.push(r);
         _ = self.cmd_buffer.push(PackedDrawCommand{
             .op = .set_clip,
-            .x = @truncate(x),
-            .y = @truncate(y),
-            .w = @truncate(@as(u32, @intCast(@max(0, w)))),
-            .h = @truncate(@as(u32, @intCast(@max(0, h)))),
+            .x = @intCast(std.math.clamp(x, std.math.minInt(i16), std.math.maxInt(i16))),
+            .y = @intCast(std.math.clamp(y, std.math.minInt(i16), std.math.maxInt(i16))),
+            .w = @intCast(std.math.clamp(@max(0, w), 0, std.math.maxInt(u16))),
+            .h = @intCast(std.math.clamp(@max(0, h), 0, std.math.maxInt(u16))),
         });
     }
 
@@ -244,10 +248,15 @@ pub const SceneFramePool = struct {
 var global_pool_storage: [1024 * 1024]u8 = undefined;
 var global_pool = SceneMemoryPool.initPreallocated(&global_pool_storage);
 var global_scene: ?RenderScene = null;
+var global_scene_mtx: sync.FutexMutex = .{};
 
 pub fn getGlobalScene() *RenderScene {
+    global_scene_mtx.lock();
+    defer global_scene_mtx.unlock();
     if (global_scene == null) {
-        global_scene = RenderScene.create(&global_pool, 4096, 4096, 8192, 2048, 65536) catch unreachable;
+        global_scene = RenderScene.create(&global_pool, 4096, 4096, 8192, 2048, 65536) catch
+            RenderScene.create(&global_pool, 64, 64, 128, 32, 1024) catch
+            @panic("gui_pool: failed to initialize RenderScene");
     }
     return &global_scene.?;
 }

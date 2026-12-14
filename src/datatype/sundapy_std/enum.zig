@@ -17,13 +17,15 @@ fn createEnumMember(alloc: std.mem.Allocator, name: []const u8, value: i64) Dyna
 }
 
 fn enum_call(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (a.len < 2) return error.TypeError;
+    if (a.len < 2 or a[0].value != .dict_type) return error.TypeError;
     const self_dict = a[0].value.dict_type;
     const target_val = a[1].toInt();
+    self_dict.lock();
+    defer self_dict.unlock();
     var it = self_dict.map.iterator();
     while (it.next()) |entry| {
         const val_dyn = entry.value_ptr.value;
-        if (val_dyn.value == .dict_type) {
+        if (val_dyn.value == .dict_type and val_dyn.value.dict_type.lock_state != self_dict.lock_state) {
             if (val_dyn.value.dict_type.get(Dynamic.initStr("value"))) |v| {
                 if (v.toInt() == target_val) {
                     return val_dyn;
@@ -70,11 +72,9 @@ fn enum_factory(alloc: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyer
     return cls;
 }
 
-var auto_counter: i64 = 1;
+var auto_counter: std.atomic.Value(usize) = .init(1);
 pub fn auto() Dynamic {
-    const val = auto_counter;
-    auto_counter += 1;
-    return Dynamic.initInt(val);
+    return Dynamic.initInt(@intCast(auto_counter.fetchAdd(1, .acq_rel)));
 }
 
 pub fn unique(enumeration: anytype) Dynamic {
@@ -86,7 +86,7 @@ pub fn builtin_getattr(attr: []const u8) Dynamic {
         return Dynamic{ .value = .{ .func_type_slice = enum_factory } };
     }
     if (std.mem.eql(u8, attr, "auto")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return auto(); } }.f } };
-    if (std.mem.eql(u8, attr, "unique")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return unique(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "unique")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return unique(a[0]); } }.f } };
     return Dynamic.initNone();
 }
 

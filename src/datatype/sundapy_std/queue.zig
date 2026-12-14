@@ -1,5 +1,6 @@
 const std = @import("std");
 const Dynamic = @import("datatype/dynamic.zig").Dynamic;
+const linux = std.os.linux;
 
 pub const Empty = "Empty";
 pub const Full = "Full";
@@ -7,7 +8,9 @@ pub const Full = "Full";
 const QueueKind = enum { fifo, lifo, priority, simple };
 
 const QueueState = struct {
-    mtx: std.atomic.Mutex = .unlocked,
+    mtx: @import("datatype/dynamic/sync.zig").Mutex = .{},
+    wait_seq: std.atomic.Value(u32) = .init(0),
+    join_seq: std.atomic.Value(u32) = .init(0),
     kind: QueueKind,
     maxsize: usize,
     items: std.ArrayList(Dynamic) = .empty,
@@ -15,13 +18,17 @@ const QueueState = struct {
     unfinished: usize = 0,
 
     fn lock(self: *QueueState) void {
-        while (!self.mtx.tryLock()) std.atomic.spinLoopHint();
+        self.mtx.lock();
     }
     fn unlock(self: *QueueState) void {
         self.mtx.unlock();
     }
     fn countUnlocked(self: *const QueueState) usize {
         return self.items.items.len - self.head;
+    }
+    fn notifyWaiters(seq: *std.atomic.Value(u32)) void {
+        _ = seq.fetchAdd(1, .release);
+        _ = linux.futex_3arg(&seq.raw, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
     }
     fn pushUnlocked(self: *QueueState, item: Dynamic) !void {
         const alloc = std.heap.c_allocator;
@@ -43,9 +50,7 @@ const QueueState = struct {
         self.unfinished += 1;
     }
     fn popUnlocked(self: *QueueState) Dynamic {
-        if (self.kind == .lifo) {
-            return self.items.pop().?;
-        }
+        if (self.kind == .lifo) return self.items.pop().?;
         if (self.kind == .priority) {
             const top = self.items.items[0];
             const last = self.items.pop().?;
@@ -81,12 +86,39 @@ const QueueState = struct {
 };
 
 fn nowNs() i128 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
     return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
 }
 
-fn getState(self: Dynamic) !*QueueState {
+fn parseDeadline(timeout_dyn: Dynamic) !?i128 {
+    if (timeout_dyn.isNone()) return null;
+    const tf = timeout_dyn.toFloat();
+    if (std.math.isNan(tf) or tf < 0.0) return error.ValueError;
+    if (std.math.isInf(tf) or tf > 315_360_000.0) return null;
+    return nowNs() + @as(i128, @intFromFloat(tf * 1_000_000_000.0));
+}
+
+fn futexWaitUntil(seq: *const std.atomic.Value(u32), observed: u32, deadline: ?i128) bool {
+    if (deadline) |dl| {
+        const rem = dl - nowNs();
+        if (rem <= 0) return false;
+        const max_sec: i128 = std.math.maxInt(@FieldType(linux.timespec, "sec"));
+        const sec_i128 = @min(@divTrunc(rem, 1_000_000_000), max_sec);
+        const ts = linux.timespec{
+            .sec = @intCast(sec_i128),
+            .nsec = @intCast(@mod(rem, 1_000_000_000)),
+        };
+        _ = linux.futex_4arg(&seq.raw, .{ .cmd = .WAIT, .private = true }, observed, &ts);
+    } else {
+        _ = linux.futex_4arg(&seq.raw, .{ .cmd = .WAIT, .private = true }, observed, null);
+    }
+    return true;
+}
+
+fn getState(ag: []const Dynamic) !*QueueState {
+    if (ag.len == 0) return error.TypeError;
+    const self = ag[0];
     if (self.value == .dict_type) {
         if (self.value.dict_type.get(Dynamic.initStr("_qs"))) |obj| {
             if (obj.value == .py_obj_type and obj.value.py_obj_type != null) {
@@ -99,23 +131,26 @@ fn getState(self: Dynamic) !*QueueState {
 
 const QMethods = struct {
     fn qsize(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-        const st = try getState(ag[0]);
-        st.lock(); defer st.unlock();
+        const st = try getState(ag);
+        st.lock();
+        defer st.unlock();
         return Dynamic.initInt(@intCast(st.countUnlocked()));
     }
     fn empty(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-        const st = try getState(ag[0]);
-        st.lock(); defer st.unlock();
+        const st = try getState(ag);
+        st.lock();
+        defer st.unlock();
         return Dynamic.initBool(st.countUnlocked() == 0);
     }
     fn full(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-        const st = try getState(ag[0]);
-        st.lock(); defer st.unlock();
+        const st = try getState(ag);
+        st.lock();
+        defer st.unlock();
         return Dynamic.initBool(st.maxsize > 0 and st.countUnlocked() >= st.maxsize);
     }
     fn put(_: std.mem.Allocator, ag: []const Dynamic, kw: ?Dynamic) anyerror!Dynamic {
         if (ag.len < 2) return error.TypeError;
-        const st = try getState(ag[0]);
+        const st = try getState(ag);
         var block = if (ag.len > 2 and !ag[2].isNone()) ag[2].toBool() else true;
         var timeout_dyn: Dynamic = if (ag.len > 3) ag[3] else Dynamic.initNone();
         if (kw) |k| if (k.value == .dict_type) {
@@ -123,82 +158,83 @@ const QMethods = struct {
             if (k.value.dict_type.get(Dynamic.initStr("timeout"))) |v| timeout_dyn = v;
         };
         if (st.kind == .simple) block = true;
-        var deadline: ?i128 = null;
-        if (block and !timeout_dyn.isNone()) {
-            const tf = timeout_dyn.toFloat();
-            if (tf < 0.0) return error.ValueError;
-            deadline = nowNs() + @as(i128, @intFromFloat(tf * 1_000_000_000.0));
-        }
+        const deadline = if (block) try parseDeadline(timeout_dyn) else null;
+
         while (true) {
+            const obs = st.wait_seq.load(.acquire);
             st.lock();
             if (st.maxsize == 0 or st.countUnlocked() < st.maxsize) {
                 defer st.unlock();
                 try st.pushUnlocked(ag[1]);
+                QueueState.notifyWaiters(&st.wait_seq);
                 return Dynamic.initNone();
             }
             st.unlock();
             if (!block) return error.Full;
-            if (deadline) |dl| if (nowNs() >= dl) return error.Full;
-            std.atomic.spinLoopHint();
-            std.Thread.yield() catch {};
+            if (!futexWaitUntil(&st.wait_seq, obs, deadline)) return error.Full;
         }
     }
     fn put_nowait(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
         if (ag.len < 2) return error.TypeError;
-        const st = try getState(ag[0]);
-        st.lock(); defer st.unlock();
+        const st = try getState(ag);
+        st.lock();
+        defer st.unlock();
         if (st.maxsize > 0 and st.countUnlocked() >= st.maxsize) return error.Full;
         try st.pushUnlocked(ag[1]);
+        QueueState.notifyWaiters(&st.wait_seq);
         return Dynamic.initNone();
     }
     fn get(_: std.mem.Allocator, ag: []const Dynamic, kw: ?Dynamic) anyerror!Dynamic {
-        const st = try getState(ag[0]);
+        const st = try getState(ag);
         var block = if (ag.len > 1 and !ag[1].isNone()) ag[1].toBool() else true;
         var timeout_dyn: Dynamic = if (ag.len > 2) ag[2] else Dynamic.initNone();
         if (kw) |k| if (k.value == .dict_type) {
             if (k.value.dict_type.get(Dynamic.initStr("block"))) |v| block = v.toBool();
             if (k.value.dict_type.get(Dynamic.initStr("timeout"))) |v| timeout_dyn = v;
         };
-        var deadline: ?i128 = null;
-        if (block and !timeout_dyn.isNone()) {
-            const tf = timeout_dyn.toFloat();
-            if (tf < 0.0) return error.ValueError;
-            deadline = nowNs() + @as(i128, @intFromFloat(tf * 1_000_000_000.0));
-        }
+        const deadline = if (block) try parseDeadline(timeout_dyn) else null;
+
         while (true) {
+            const obs = st.wait_seq.load(.acquire);
             st.lock();
             if (st.countUnlocked() > 0) {
                 defer st.unlock();
-                return st.popUnlocked();
+                const val = st.popUnlocked();
+                QueueState.notifyWaiters(&st.wait_seq);
+                return val;
             }
             st.unlock();
             if (!block) return error.Empty;
-            if (deadline) |dl| if (nowNs() >= dl) return error.Empty;
-            std.atomic.spinLoopHint();
-            std.Thread.yield() catch {};
+            if (!futexWaitUntil(&st.wait_seq, obs, deadline)) return error.Empty;
         }
     }
     fn get_nowait(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-        const st = try getState(ag[0]);
-        st.lock(); defer st.unlock();
+        const st = try getState(ag);
+        st.lock();
+        defer st.unlock();
         if (st.countUnlocked() == 0) return error.Empty;
-        return st.popUnlocked();
+        const val = st.popUnlocked();
+        QueueState.notifyWaiters(&st.wait_seq);
+        return val;
     }
     fn task_done(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-        const st = try getState(ag[0]);
-        st.lock(); defer st.unlock();
+        const st = try getState(ag);
+        st.lock();
+        defer st.unlock();
         if (st.unfinished == 0) return error.ValueError;
         st.unfinished -= 1;
+        if (st.unfinished == 0) QueueState.notifyWaiters(&st.join_seq);
         return Dynamic.initNone();
     }
     fn join(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-        const st = try getState(ag[0]);
+        const st = try getState(ag);
         while (true) {
+            const obs = st.join_seq.load(.acquire);
             st.lock();
             const done = (st.unfinished == 0);
             st.unlock();
             if (done) return Dynamic.initNone();
-            std.atomic.spinLoopHint();
+            _ = futexWaitUntil(&st.join_seq, obs, null);
         }
     }
 };
@@ -208,14 +244,15 @@ fn makeQueue(alloc: std.mem.Allocator, kind: QueueKind, args: []const Dynamic, k
     if (kind != .simple and kw != null and kw.?.value == .dict_type) {
         if (kw.?.value.dict_type.get(Dynamic.initStr("maxsize"))) |v| ms_i = v.toInt();
     }
-    const maxsize: usize = if (ms_i <= 0) 0 else @intCast(ms_i);
+    const maxsize: usize = if (ms_i <= 0) 0 else if (ms_i > std.math.maxInt(usize)) return error.Overflow else @intCast(ms_i);
     const st = try std.heap.c_allocator.create(QueueState);
     st.* = .{ .kind = kind, .maxsize = maxsize };
 
-    const d = Dynamic.initDict(alloc); const dt = d.value.dict_type;
+    const d = Dynamic.initDict(alloc);
+    const dt = d.value.dict_type;
     dt.put(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true)) catch {};
     dt.put(Dynamic.initStr("_qs"), Dynamic.initObject(st)) catch {};
-    dt.put(Dynamic.initStr("maxsize"), Dynamic.initInt(if (ms_i < 0) ms_i else @intCast(maxsize))) catch {};
+    dt.put(Dynamic.initStr("maxsize"), Dynamic.initInt(if (ms_i < 0) ms_i else if (maxsize > std.math.maxInt(i64)) std.math.maxInt(i64) else @intCast(maxsize))) catch {};
     const bind = [_]struct { []const u8, *const fn (std.mem.Allocator, []const Dynamic, ?Dynamic) anyerror!Dynamic }{
         .{ "qsize", QMethods.qsize }, .{ "empty", QMethods.empty }, .{ "full", QMethods.full },
         .{ "put", QMethods.put }, .{ "put_nowait", QMethods.put_nowait },

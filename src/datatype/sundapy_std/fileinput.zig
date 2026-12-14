@@ -23,15 +23,16 @@ pub fn nextfile() void {}
 pub fn close() void {}
 
 fn fi_readline(alloc: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+    if (a.len == 0 or a[0].value != .dict_type) return error.TypeError;
     const s = a[0].value.dict_type;
-    const files = s.get(Dynamic.initStr("_files")).?;
-    var f_idx: usize = @intCast(s.get(Dynamic.initStr("_f_idx")).?.toInt());
-    var byte_pos: usize = @intCast(s.get(Dynamic.initStr("_pos")).?.toInt());
+    const files = s.get(Dynamic.initStr("_files")) orelse return Dynamic.initStr("");
+    var f_idx: usize = std.math.cast(usize, @max(0, (s.get(Dynamic.initStr("_f_idx")) orelse Dynamic.initInt(0)).toInt())) orelse return Dynamic.initStr("");
+    var byte_pos: usize = std.math.cast(usize, @max(0, (s.get(Dynamic.initStr("_pos")) orelse Dynamic.initInt(0)).toInt())) orelse 0;
 
     while (f_idx < files.len()) {
         const fname = toSlice(files.getItem(f_idx));
         var content = toSlice(s.get(Dynamic.initStr("_cur_content")) orelse Dynamic.initStr(""));
-        if (content.len == 0 and fname.len > 0) {
+        if (content.len == 0 and fname.len > 0 and std.mem.indexOfScalar(u8, fname, 0) == null) {
             var threaded = std.Io.Threaded.init(alloc, .{});
             defer threaded.deinit();
             const io = threaded.io();
@@ -62,7 +63,9 @@ fn fi_readline(alloc: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerr
 }
 
 fn fi_close(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    a[0].value.dict_type.put(Dynamic.initStr("closed"), Dynamic.initBool(true)) catch {};
+    if (a.len > 0 and a[0].value == .dict_type) {
+        a[0].value.dict_type.put(Dynamic.initStr("closed"), Dynamic.initBool(true)) catch {};
+    }
     return Dynamic.initNone();
 }
 

@@ -72,23 +72,35 @@ pub fn rleDecompressFloatsInto(comp_data: []const u8, out_slice: []f32) !void {
 
 pub fn lzCompressBytes(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     const in_len = input.len;
+    if (in_len > std.math.maxInt(u32)) return error.InputTooLarge;
     if (in_len == 0) {
         const out = try allocator.alloc(u8, 4);
         std.mem.writeInt(u32, out[0..4], 0, .little);
         return out;
     }
 
-    var out_buf = try allocator.alloc(u8, 4 + in_len + (in_len / 4) + 64);
+    const extra_hdr = (in_len / 65535) * 4 + 64;
+    var out_buf = try allocator.alloc(u8, 4 + in_len + (in_len / 4) + extra_hdr);
     errdefer allocator.free(out_buf);
 
     std.mem.writeInt(u32, out_buf[0..4], @intCast(in_len), .little);
     var out_pos: usize = 4;
 
-    var hash_table: [HASH_TABLE_SIZE]u32 = [_]u32{0} ** HASH_TABLE_SIZE;
+    var hash_table: [HASH_TABLE_SIZE]u32 = @splat(0);
     var in_pos: usize = 0;
     var anchor: usize = 0;
 
     while (in_pos + 4 < in_len) {
+        if (in_pos - anchor >= 65535 + 127) {
+            const chunk_len: usize = 65535 + 127;
+            out_buf[out_pos] = 127;
+            out_pos += 1;
+            std.mem.writeInt(u16, out_buf[out_pos .. out_pos + 2][0..2], 65535, .little);
+            out_pos += 2;
+            @memcpy(out_buf[out_pos .. out_pos + chunk_len], input[anchor .. anchor + chunk_len]);
+            out_pos += chunk_len;
+            anchor += chunk_len;
+        }
         const word = std.mem.readInt(u32, input[in_pos .. in_pos + 4][0..4], .little);
         const h = ((word *% 2654435761) >> 21) & (HASH_TABLE_SIZE - 1);
         const ref_pos = hash_table[h];
@@ -102,15 +114,12 @@ pub fn lzCompressBytes(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
                 match_len += 1;
             }
 
-            // Emit literals from anchor .. in_pos
             const lit_len = in_pos - anchor;
-            // Token: bit 7 = has_match (1), lower 7 bits = min(lit_len, 127)
             const lit_token: u8 = @intCast(@min(127, lit_len));
             out_buf[out_pos] = 0x80 | lit_token;
             out_pos += 1;
 
             if (lit_token == 127) {
-                // Write remaining lit_len as u16
                 const rem = lit_len - 127;
                 std.mem.writeInt(u16, out_buf[out_pos .. out_pos + 2][0..2], @intCast(rem), .little);
                 out_pos += 2;
@@ -119,7 +128,6 @@ pub fn lzCompressBytes(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
             @memcpy(out_buf[out_pos .. out_pos + lit_len], input[anchor .. anchor + lit_len]);
             out_pos += lit_len;
 
-            // Emit match: offset (u16) and match_len (u16)
             const offset: u16 = @intCast(in_pos - ref_pos);
             std.mem.writeInt(u16, out_buf[out_pos .. out_pos + 2][0..2], offset, .little);
             std.mem.writeInt(u16, out_buf[out_pos + 2 .. out_pos + 4][0..2], @intCast(match_len), .little);
@@ -133,9 +141,9 @@ pub fn lzCompressBytes(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
         in_pos += 1;
     }
 
-    // Emit remaining literals
-    const rem_len = in_len - anchor;
-    if (rem_len > 0) {
+    // Emit remaining literals in bounded <= (65535 + 127) chunks
+    while (anchor < in_len) {
+        const rem_len = @min(in_len - anchor, @as(usize, 65535 + 127));
         const lit_token: u8 = @intCast(@min(127, rem_len));
         out_buf[out_pos] = lit_token; // bit 7 = 0 (no match follows)
         out_pos += 1;
@@ -148,6 +156,7 @@ pub fn lzCompressBytes(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
 
         @memcpy(out_buf[out_pos .. out_pos + rem_len], input[anchor .. anchor + rem_len]);
         out_pos += rem_len;
+        anchor += rem_len;
     }
 
     return try allocator.realloc(out_buf, out_pos);
@@ -188,7 +197,7 @@ pub fn lzDecompressBytesInto(comp_data: []const u8, out_bytes: []u8) !void {
             const match_len: usize = std.mem.readInt(u16, comp_data[in_pos + 2 .. in_pos + 4][0..2], .little);
             in_pos += 4;
 
-            if (offset == 0 or offset > out_pos or out_pos + match_len > orig_len) return error.CorruptMatchOffset;
+            if (offset == 0 or offset > out_pos or match_len > orig_len - out_pos) return error.CorruptMatchOffset;
             const match_src = out_pos - offset;
             for (0..match_len) |m| {
                 out_bytes[out_pos + m] = out_bytes[match_src + m];
@@ -196,14 +205,17 @@ pub fn lzDecompressBytesInto(comp_data: []const u8, out_bytes: []u8) !void {
             out_pos += match_len;
         }
     }
+    if (out_pos < orig_len) return error.TruncatedStream;
 }
 
 pub fn lzCompressFloats(allocator: std.mem.Allocator, data: []const f32) ![]u8 {
-    const byte_slice: []const u8 = @as([*]const u8, @ptrCast(data.ptr))[0 .. data.len * @sizeOf(f32)];
+    const byte_len = try std.math.mul(usize, data.len, @sizeOf(f32));
+    const byte_slice: []const u8 = @as([*]const u8, @ptrCast(data.ptr))[0..byte_len];
     return lzCompressBytes(allocator, byte_slice);
 }
 
 pub fn lzDecompressFloatsInto(comp_data: []const u8, out_slice: []f32) !void {
-    const byte_slice: []u8 = @as([*]u8, @ptrCast(out_slice.ptr))[0 .. out_slice.len * @sizeOf(f32)];
+    const byte_len = try std.math.mul(usize, out_slice.len, @sizeOf(f32));
+    const byte_slice: []u8 = @as([*]u8, @ptrCast(out_slice.ptr))[0..byte_len];
     return lzDecompressBytesInto(comp_data, byte_slice);
 }

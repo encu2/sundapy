@@ -2,47 +2,9 @@ const std = @import("std");
 const ast = @import("../core/ast.zig");
 const Transpiler = @import("transpiler.zig").Transpiler;
 
-fn isModOrAlias(self: *Transpiler, name: []const u8) bool {
-    if (self.module_aliases.get(name) != null) return true;
-    for (self.imported_modules.items) |mod| { if (std.mem.eql(u8, name, mod)) return true; }
-    return false;
-}
-
-fn isFromImport(program: std.ArrayList(*ast.Node), name: []const u8) bool {
-    for (program.items) |stmt| {
-        if (stmt.* == .from_import and std.mem.eql(u8, if (stmt.from_import.alias) |a| a else stmt.from_import.name, name)) return true;
-    }
-    return false;
-}
-
-fn resolveStructTypeName(self: *Transpiler, program: std.ArrayList(*ast.Node), node: *ast.Node) ?[]const u8 {
-    return switch (node.*) {
-        .identifier => |i| if (isModOrAlias(self, i.name) or ((self.classes.contains(i.name) or isFromImport(program, i.name)) and (i.name.len > 0 and i.name[0] >= 'A' and i.name[0] <= 'Z'))) i.name else null,
-        .getattr => |g| blk: {
-            const parent = resolveStructTypeName(self, program, g.target) orelse break :blk null;
-            break :blk std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ parent, g.attr }) catch null;
-        },
-        else => null,
-    };
-}
-
-fn emitGlobalTupleTarget(self: *Transpiler, tgt: *ast.Node, global_vars: *std.StringHashMap(bool)) anyerror!void {
-    switch (tgt.*) {
-        .identifier => |id| {
-            if (!global_vars.contains(id.name)) {
-                try global_vars.put(id.name, true);
-                const esc_id = try self.escapeKeyword(id.name);
-                defer self.allocator.free(esc_id);
-                try self.emit("pub var {s}: Dynamic = undefined;\n", .{esc_id});
-            }
-        },
-        .starred => |s| try emitGlobalTupleTarget(self, s.value, global_vars),
-        .list_expr, .tuple_expr => |lt| {
-            for (lt.items.items) |item| try emitGlobalTupleTarget(self, item, global_vars);
-        },
-        else => {},
-    }
-}
+const helper = @import("driver_helper.zig");
+const resolveStructTypeName = helper.resolveStructTypeName;
+const emitGlobalTupleTarget = helper.emitGlobalTupleTarget;
 
 pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const u8 {
     var prefix_buf = try self.allocator.alloc(u8, self.depth * 3);
@@ -50,26 +12,57 @@ pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const 
     for (0..self.depth) |d| @memcpy(prefix_buf[d * 3 .. d * 3 + 3], "../");
     const prefix = prefix_buf;
 
-// First pass: check for #strict and collect imports recursively
+    const driver_imports = @import("driver_imports.zig");
+    const analysis = @import("analysis/analysis.zig");
+    const scope = @import("transpiler_scope.zig");
+
+    // Pre-pass: scan identifiers used across program for PEP 810 lazy import DCE
+    for (program.items) |stmt| {
+        if (stmt.* != .import_stmt and stmt.* != .from_import) {
+            try driver_imports.scanUsedIdentifiers(stmt, &self.used_lazy_imports);
+        }
+    }
+
+    // First pass: check for #strict, record generator funcs, collect active imports
     var seen_code_before_strict = false;
     for (program.items) |stmt| {
         if (stmt.* == .directive_strict) {
             self.is_strict = true;
             if (seen_code_before_strict) {
-                // User requirement: if there is Python code before #strict, dynamic cannot be dropped.
                 @import("../core/compiler.zig").global_uses_dynamic = true;
             }
-        } else if (stmt.* != .import_stmt and stmt.* != .from_import) {
-            // Not an import, not a strict directive, this is actual code.
+        } else if (!self.is_strict and stmt.* != .import_stmt and stmt.* != .from_import) {
             seen_code_before_strict = true;
         }
-        
+        if (stmt.* == .def_stmt) {
+            for (stmt.def_stmt.body.items) |bs| {
+                if (analysis.hasYield(bs)) {
+                    try self.gen_funcs.put(stmt.def_stmt.name, true);
+                    break;
+                }
+            }
+        }
         try self.collectImports(stmt);
-        try self.escape_analyzer.analyzeFirstPass(stmt);
     }
-    for (program.items) |stmt| {
-        try self.escape_analyzer.analyzeSecondPass(stmt);
+    try self.escape_analyzer.analyzeProgram(program.items);
+    // Tahap 2: Static type / exhaustiveness / PEP 698/702/705/765/800 + pre-transpile memory/flow verification
+    const is_global_strict = self.is_strict and !seen_code_before_strict;
+    {
+        const StrictChecker = @import("analysis/strict_checker.zig").StrictChecker;
+        var sc = StrictChecker.init(self.allocator, self.file_path, self.source, is_global_strict);
+        defer sc.deinit();
+        try sc.checkProgram(program.items);
     }
+    if (!@import("../core/compiler.zig").is_unsafe) {
+        const OwnershipChecker = @import("analysis/ownership_checker.zig").OwnershipChecker;
+        var oc = OwnershipChecker.init(self.allocator, self.file_path, self.source, is_global_strict);
+        try oc.checkProgram(program.items);
+
+        const MemoryVerifier = @import("analysis/memory_verifier.zig").MemoryVerifier;
+        var mv = MemoryVerifier.init(self.allocator, self.file_path, self.source, is_global_strict);
+        try mv.checkProgram(program.items);
+    }
+    self.uses_annotations = @import("stmt/stmt_annotations.zig").programUsesAnnotations(program.items);
     try self.emit("const std = @import(\"std\");\n\n/// IMPORTS_PLACEHOLDER\n\n", .{});
     var emitted_from_mods = std.StringHashMap(void).init(self.allocator);
     defer {
@@ -79,6 +72,7 @@ pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const 
     }
     
     for (program.items) |stmt| {
+        if (!driver_imports.isImportActive(self, stmt)) continue;
         if (stmt.* == .import_stmt) {
             const i = stmt.import_stmt;
             if (std.mem.endsWith(u8, i.name, ".h") or std.mem.endsWith(u8, i.name, ".c")) {
@@ -87,7 +81,7 @@ pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const 
                 defer self.allocator.free(target_name);
                 if (!emitted_from_mods.contains(target_name)) {
                     try emitted_from_mods.put(try self.allocator.dupe(u8, target_name), {});
-                    try self.emit("pub const {s} = @cImport({{\n    @cInclude(\"{s}\");\n}});\n", .{ target_name, i.name });
+                    try helper.emitCHeaderImport(self, target_name, i.name, prefix);
                 }
             } else {
                 const base_target_name = if (i.alias) |a| a else (if (std.mem.endsWith(u8, i.name, ".zig")) std.fs.path.stem(i.name) else if (std.mem.indexOfScalar(u8, i.name, '.')) |dot_idx| i.name[0..dot_idx] else i.name);
@@ -113,7 +107,7 @@ pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const 
                 defer self.allocator.free(c_ident);
                 if (!emitted_from_mods.contains(c_ident)) {
                     try emitted_from_mods.put(try self.allocator.dupe(u8, c_ident), {});
-                    try self.emit("pub const {s}_c = @cImport({{\n    @cInclude(\"{s}\");\n}});\n", .{ c_mod_name, f.module });
+                    try helper.emitCHeaderImport(self, c_ident, f.module, prefix);
                 }
                 try self.emit("pub const {s} = @field({s}_c, \"{s}\");\n", .{ target_name, c_mod_name, f.name });
             } else {
@@ -140,104 +134,34 @@ pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const 
                         try emitted_from_mods.put(try self.allocator.dupe(u8, mod_var_ident), {});
                         try self.emit("pub const {s}_mod = @import(\"{s}.zig\");\n", .{mod_ident, mod_slash});
                     }
-                    try self.emit("pub const _sundapy_has_decl_{s} = @hasDecl({s}_mod, \"{s}\");\n", .{target_name, mod_ident, f.name});
-                    try self.emit("pub const _sundapy_is_abi_{s} = !_sundapy_has_decl_{s};\n", .{target_name, target_name});
-                    try self.emit("pub const {s} = if (_sundapy_has_decl_{s}) @field({s}_mod, \"{s}\") else void;\n", .{target_name, target_name, mod_ident, f.name});
-                    try self.emit("pub var {s}_dyn: @import(\"{s}datatype/dynamic.zig\").Dynamic = undefined;\n", .{target_name, prefix});
+                    if (!std.mem.eql(u8, f.name, "*") and !emitted_from_mods.contains(target_name)) {
+                        try emitted_from_mods.put(try self.allocator.dupe(u8, target_name), {});
+                        const bare = helper.bareIdent(target_name);
+                        try self.emit("pub const _sundapy_has_decl_{s} = @hasDecl({s}_mod, \"{s}\");\n", .{bare, mod_ident, f.name});
+                        try self.emit("pub const _sundapy_is_abi_{s} = !_sundapy_has_decl_{s};\n", .{bare, bare});
+                        try self.emit("pub const {s} = if (_sundapy_has_decl_{s}) @field({s}_mod, \"{s}\") else void;\n", .{target_name, bare, mod_ident, f.name});
+                        try self.emit("pub var {s}_dyn: if (_sundapy_is_abi_{s}) @This().Dynamic else void = undefined;\n", .{bare, bare});
+                    }
                 }
             }
         }
     }
     
-    try self.out.appendSlice(self.allocator,
-        \\pub inline fn _sundapy_to_f64(__sundapy_v: anytype) f64 {
-        \\    const __sundapy_T = @TypeOf(__sundapy_v);
-        \\    if (__sundapy_T == comptime_int or @typeInfo(__sundapy_T) == .int) return @as(f64, @floatFromInt(__sundapy_v));
-        \\    if (__sundapy_T == comptime_float or @typeInfo(__sundapy_T) == .float) return @as(f64, @floatCast(__sundapy_v));
-        \\    return 0.0;
-        \\}
-        \\pub inline fn _sundapy_pow(__sundapy_pa: anytype, __sundapy_pb: anytype) if (@TypeOf(__sundapy_pa) == comptime_float or @typeInfo(@TypeOf(__sundapy_pa)) == .float or @TypeOf(__sundapy_pb) == comptime_float or @typeInfo(@TypeOf(__sundapy_pb)) == .float) f64 else i64 {
-        \\    if (comptime (@TypeOf(__sundapy_pa) == comptime_float or @typeInfo(@TypeOf(__sundapy_pa)) == .float or @TypeOf(__sundapy_pb) == comptime_float or @typeInfo(@TypeOf(__sundapy_pb)) == .float)) return std.math.pow(f64, _sundapy_to_f64(__sundapy_pa), _sundapy_to_f64(__sundapy_pb));
-        \\    const __sundapy_bi: i64 = @intCast(__sundapy_pb);
-        \\    return if (__sundapy_bi < 0) 0 else std.math.pow(i64, @as(i64, @intCast(__sundapy_pa)), @as(usize, @intCast(__sundapy_bi)));
-        \\}
-        \\pub inline fn _sundapy_to_c_arg(comptime TargetT: type, __sundapy_c_in: anytype) TargetT {
-        \\    const ValT = @TypeOf(__sundapy_c_in);
-        \\    if (ValT == TargetT) return __sundapy_c_in;
-        \\    if (ValT == Dynamic) {
-        \\        if (@typeInfo(TargetT) == .int) return @intCast(__sundapy_c_in.asInt());
-        \\        if (@typeInfo(TargetT) == .float) return @floatCast(__sundapy_c_in.asFloat());
-        \\        if (TargetT == bool) return __sundapy_c_in.toBool();
-        \\        if (TargetT == []const u8 or TargetT == [:0]const u8) return __sundapy_c_in.value.str_type;
-        \\        if (TargetT == [*c]const u8 or TargetT == [*:0]const u8) return @ptrCast(__sundapy_c_in.value.str_type.ptr);
-        \\        if (TargetT == ?*anyopaque or TargetT == *anyopaque) return @ptrFromInt(@as(usize, @bitCast(__sundapy_c_in.asInt())));
-        \\    }
-        \\    if (@typeInfo(TargetT) == .int and @typeInfo(ValT) == .int) return @intCast(__sundapy_c_in);
-        \\    if (@typeInfo(TargetT) == .float and @typeInfo(ValT) == .int) return @floatFromInt(__sundapy_c_in);
-        \\    if (@typeInfo(TargetT) == .float and @typeInfo(ValT) == .float) return @floatCast(__sundapy_c_in);
-        \\    return __sundapy_c_in;
-        \\}
-        \\pub inline fn _sundapy_param_type(comptime fn_info: anytype, comptime idx: usize) ?type {
-        \\    return if (idx < fn_info.params.len) fn_info.params[idx].type else null;
-        \\}
-        \\pub inline fn _sundapy_cast_param(comptime OptT: ?type, __sundapy_c_in: anytype) if (OptT) |T| T else @TypeOf(__sundapy_c_in) {
-        \\    return if (comptime OptT) |T| _sundapy_to_c_arg(T, __sundapy_c_in) else __sundapy_c_in;
-        \\}
-        \\pub var alloc: std.mem.Allocator = undefined;
-        \\
-    );
+    try self.out.appendSlice(self.allocator, "/// RUNTIME_HELPERS_PLACEHOLDER\n\n");
     const name_str = if (self.is_root) "__main__" else "module";
-    const sundapy_header = try std.fmt.allocPrint(self.allocator,
-        \\pub const __name__: []const u8 = "{s}";
-        \\pub inline fn _sundapy_is_str(comptime __sundapy_T: type) bool {{
-        \\    if (__sundapy_T == []const u8 or __sundapy_T == [:0]const u8 or __sundapy_T == []u8 or __sundapy_T == [:0]u8) return true;
-        \\    const __sundapy_info = @typeInfo(__sundapy_T);
-        \\    if (__sundapy_info == .pointer) {{
-        \\        if (__sundapy_info.pointer.size == .slice and __sundapy_info.pointer.child == u8) return true;
-        \\        if (__sundapy_info.pointer.size == .one and @typeInfo(__sundapy_info.pointer.child) == .array and @typeInfo(__sundapy_info.pointer.child).array.child == u8) return true;
-        \\    }}
-        \\    return false;
-        \\}}
-        \\pub inline fn _sundapy_eq(__sundapy_a: anytype, __sundapy_b: anytype) bool {{
-        \\    const __sundapy_TA = @TypeOf(__sundapy_a);
-        \\    const __sundapy_TB = @TypeOf(__sundapy_b);
-        \\    const __sundapy_is_str_a = _sundapy_is_str(__sundapy_TA);
-        \\    const __sundapy_is_str_b = _sundapy_is_str(__sundapy_TB);
-        \\    if (comptime __sundapy_is_str_a and __sundapy_is_str_b) {{
-        \\        return std.mem.eql(u8, __sundapy_a, __sundapy_b);
-        \\    }} else if (comptime @typeInfo(__sundapy_TA) == .optional) {{
-        \\        if (__sundapy_a) |__sundapy_val_a| return _sundapy_eq(__sundapy_val_a, __sundapy_b) else return __sundapy_b == null;
-        \\    }} else if (comptime @typeInfo(__sundapy_TB) == .optional) {{
-        \\        if (__sundapy_b) |__sundapy_val_b| return _sundapy_eq(__sundapy_a, __sundapy_val_b) else return __sundapy_a == null;
-        \\    }} else if (comptime __sundapy_is_str_a != __sundapy_is_str_b) {{
-        \\        return false;
-        \\    }} else if (comptime (@typeInfo(__sundapy_TA) == .int or __sundapy_TA == comptime_int) and (@typeInfo(__sundapy_TB) == .int or __sundapy_TB == comptime_int)) {{
-        \\        return if (comptime __sundapy_TA == __sundapy_TB) __sundapy_a == __sundapy_b else @as(i128, __sundapy_a) == @as(i128, __sundapy_b);
-        \\    }} else if (comptime (@typeInfo(__sundapy_TA) == .float or __sundapy_TA == comptime_float) and (@typeInfo(__sundapy_TB) == .int or __sundapy_TB == comptime_int)) {{
-        \\        return __sundapy_a == @as(f64, @floatFromInt(__sundapy_b));
-        \\    }} else if (comptime (@typeInfo(__sundapy_TA) == .int or __sundapy_TA == comptime_int) and (@typeInfo(__sundapy_TB) == .float or __sundapy_TB == comptime_float)) {{
-        \\        return @as(f64, @floatFromInt(__sundapy_a)) == __sundapy_b;
-        \\    }} else {{
-        \\        return __sundapy_a == __sundapy_b;
-        \\    }}
-        \\}}
-        \\pub inline fn _sundapy_ne(__sundapy_a: anytype, __sundapy_b: anytype) bool {{
-        \\    return !_sundapy_eq(__sundapy_a, __sundapy_b);
-        \\}}
-    , .{name_str});
-    defer self.allocator.free(sundapy_header);
-    try self.out.appendSlice(self.allocator, sundapy_header);
     var global_vars = std.StringHashMap(bool).init(self.allocator);
     defer global_vars.deinit();
     var strict_funcs = std.StringHashMap(bool).init(self.allocator);
     defer strict_funcs.deinit();
-    
-    
     for (program.items) |stmt| {
         if (stmt.* == .class_stmt) {
             const c = stmt.class_stmt;
             try self.classes.put(c.name, true);
             try self.class_asts.put(c.name, stmt);
+            if (@import("analysis/strict_checker_class.zig").isTypedDictBase(c)) try self.typed_dicts.put(c.name, stmt);
+            try global_vars.put(c.name, true);
+        } else if (stmt.* == .def_stmt) {
+            try global_vars.put(stmt.def_stmt.name, true);
         }
     }
 
@@ -245,16 +169,20 @@ pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const 
         if (stmt.* == .assign or stmt.* == .ann_decl) {
             const target = if (stmt.* == .assign) stmt.assign.target else stmt.ann_decl.target;
             const type_ann = if (stmt.* == .assign) stmt.assign.type_ann else stmt.ann_decl.type_ann;
-            if (!global_vars.contains(target)) {
+            if (!global_vars.contains(target) and !@import("driver_helper.zig").isModuleBuiltinVar(target)) {
                 try global_vars.put(target, true);
                 const esc_target = try self.escapeKeyword(target);
                 defer self.allocator.free(esc_target);
                 if (type_ann) |t| {
-                    try self.emit("pub var {s}: {s} = undefined;\n", .{ esc_target, Transpiler.mapType(t) });
+                    if (self.is_strict) try self.strict_var_types.put(target, t);
+                    const mapped = if (self.is_strict) scope.mapStrictType(t) else if (self.typed_dicts.contains(std.mem.trim(u8, t, " \t"))) "Dynamic" else Transpiler.mapType(t);
+                    if (!self.is_strict and std.mem.eql(u8, mapped, "Dynamic")) try self.dyn_vars.put(target, true);
+                    try self.emit("pub var {s}: {s} = undefined;\n", .{ esc_target, mapped });
                 } else if (self.is_strict) {
                     std.debug.print("Strict Mode Error: Variable '{s}' requires explicit static type annotation upon initialization.\n", .{target});
                     return error.MissingTypeAnnotation;
                 } else if (stmt.* == .ann_decl) {
+                    try self.dyn_vars.put(target, true);
                     try self.emit("pub var {s}: Dynamic = undefined;\n", .{esc_target});
                 } else {
                     const a = stmt.assign;
@@ -268,11 +196,13 @@ pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const 
                         try self.emit("pub var {s}: {s} = undefined;\n", .{ esc_target, stn });
                     } else if (self.escape_analyzer.variables.get(target)) |v_info| blk: {
                         if (v_info.class == .stack and v_info.is_primitive) {
-                            try self.emit("pub var {s}: {s} = undefined;\n", .{ esc_target, self.escape_analyzer.primitiveTypeString(a.value) });
+                            try self.emit("pub var {s}: {s} = undefined;\n", .{ esc_target, v_info.primitive_type });
                             break :blk;
                         }
+                        try self.dyn_vars.put(target, true);
                         try self.emit("pub var {s}: Dynamic = undefined;\n", .{esc_target});
                     } else {
+                        try self.dyn_vars.put(target, true);
                         try self.emit("pub var {s}: Dynamic = undefined;\n", .{esc_target});
                     }
                 }
@@ -287,10 +217,54 @@ pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const 
                     for (targets) |tgt| try emitGlobalTupleTarget(self, tgt, &global_vars);
                 }
             }
+        } else if (stmt.* == .type_alias) {
+            const name = stmt.type_alias.name;
+            try self.type_aliases.put(name, true);
+            if (!global_vars.contains(name) and !@import("driver_helper.zig").isModuleBuiltinVar(name)) {
+                try global_vars.put(name, true);
+                const esc_name = try self.escapeKeyword(name);
+                defer self.allocator.free(esc_name);
+                try self.emit("pub var {s}: Dynamic = undefined;\n", .{esc_name});
+            }
         } else if (stmt.* == .def_stmt) {
-            if (stmt.def_stmt.is_strict or self.is_strict) try strict_funcs.put(stmt.def_stmt.name, true);
+            const uses_tp = Transpiler.hasTypeParamRef(stmt.def_stmt.type_params, stmt.def_stmt);
+            var has_yld = false;
+            for (stmt.def_stmt.body.items) |bs| {
+                if (@import("analysis/analysis.zig").hasYield(bs)) { has_yld = true; break; }
+            }
+            if ((stmt.def_stmt.is_strict or self.is_strict) and !uses_tp and !has_yld) {
+                try strict_funcs.put(stmt.def_stmt.name, true);
+                if (!stmt.def_stmt.is_async) {
+                    if (stmt.def_stmt.return_type) |rt_ann| try self.strict_fn_rets.put(stmt.def_stmt.name, rt_ann);
+                }
+            }
         }
     }
+
+    if (!self.is_strict) {
+        var block_vars = std.StringHashMap(bool).init(self.allocator);
+        defer block_vars.deinit();
+        for (program.items) |stmt| {
+            switch (stmt.*) {
+                .with_stmt, .if_stmt, .while_stmt, .for_stmt, .try_stmt, .match_stmt, .compound_stmt => try helper.collectTopLevelBlockVars(stmt, &block_vars),
+                else => {},
+            }
+        }
+        var bvit = block_vars.keyIterator();
+        while (bvit.next()) |kp| {
+            const name = kp.*;
+            if (std.mem.eql(u8, name, "_") or global_vars.contains(name) or helper.isModuleBuiltinVar(name) or helper.isModuleBuiltinConstant(name)) continue;
+            const esc_name = try self.escapeKeyword(name);
+            defer self.allocator.free(esc_name);
+            if (emitted_from_mods.contains(esc_name)) continue;
+            if (self.escape_analyzer.variables.getPtr(name)) |vi| vi.is_primitive = false;
+            try global_vars.put(name, true);
+            try self.dyn_vars.put(name, true);
+            try self.emit("pub var {s}: Dynamic = Dynamic.initNone();\n", .{esc_name});
+        }
+    }
+
+    self.module_globals = &global_vars;
 
     
     // Output all top-level defs or classes
@@ -304,23 +278,16 @@ pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const 
     }
     
     // For python-like scripts, top level statements must be in __sundapy_module_init
-    try self.emit("var _module_initialized: bool = false;\npub fn __sundapy_module_init() anyerror!void {{\n    if (_module_initialized) return;\n    _module_initialized = true;\n", .{});
+    try self.emit("var _module_initialized: bool = false;\npub fn __sundapy_module_init() anyerror!void {{\n    if (_module_initialized) return;\n    _module_initialized = true;\n/// ROOT_FLUSH_PLACEHOLDER\n", .{});
     self.indent_level += 1;
-    const compiler = @import("../core/compiler.zig");
-    if (compiler.is_release_fast) {
-        try self.emitIndent();
-        try self.emit("@setRuntimeSafety(false);\n", .{});
-    } else if (self.is_strict) {
-        try self.emitIndent();
-        try self.emit("@setRuntimeSafety(true);\n", .{});
-    }
-    try self.emitIndent();
-    try self.emit("alloc = std.heap.c_allocator;\n", .{});
+    try @import("stmt/stmt_def_strict.zig").emitSafetyDirective(self);
 
-    // Emit init calls for all imported modules (ABI wrappers need __sundapy_module_init)
+    // Emit init calls for all active imported modules (ABI wrappers need __sundapy_module_init)
     for (program.items) |stmt| {
+        if (!driver_imports.isImportActive(self, stmt)) continue;
         if (stmt.* == .import_stmt) {
             const i = stmt.import_stmt;
+            if (i.is_lazy) continue;
             if (std.mem.endsWith(u8, i.name, ".h") or std.mem.endsWith(u8, i.name, ".c")) continue;
             const base_target_name = if (i.alias) |a| a else (if (std.mem.endsWith(u8, i.name, ".zig")) std.fs.path.stem(i.name) else if (std.mem.indexOfScalar(u8, i.name, '.')) |dot_idx| i.name[0..dot_idx] else i.name);
             const target_name = try self.escapeKeyword(base_target_name);
@@ -329,6 +296,7 @@ pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const 
             try self.emit("if (@hasDecl({s}, \"__sundapy_module_init\")) try {s}.__sundapy_module_init();\n", .{target_name, target_name});
         } else if (stmt.* == .from_import) {
             const f = stmt.from_import;
+            if (f.is_lazy) continue;
             if (std.mem.endsWith(u8, f.module, ".h") or std.mem.endsWith(u8, f.module, ".c")) continue;
             const base_target_name = if (f.alias) |a| a else f.name;
             const target_name = try self.escapeKeyword(base_target_name);
@@ -345,8 +313,10 @@ pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const 
                 for (mod_ident) |*c_| { if (c_.* == '/' or c_.* == '(' or c_.* == ')' or c_.* == '-' or c_.* == '.') { c_.* = '_'; } }
                 try self.emitIndent();
                 try self.emit("if (@hasDecl({s}_mod, \"__sundapy_module_init\")) try {s}_mod.__sundapy_module_init();\n", .{mod_ident, mod_ident});
-                try self.emitIndent();
-                try self.emit("if (comptime @hasDecl({s}_mod, \"builtin_getattr\")) {s}_dyn = if (comptime @typeInfo(@TypeOf({s}_mod.builtin_getattr(\"{s}\"))) == .error_union) ({s}_mod.builtin_getattr(\"{s}\") catch Dynamic.initNone()) else {s}_mod.builtin_getattr(\"{s}\");\n", .{ mod_ident, target_name, mod_ident, f.name, mod_ident, f.name, mod_ident, f.name });
+                if (!std.mem.eql(u8, f.name, "*")) {
+                    try self.emitIndent();
+                    try self.emit("if (comptime _sundapy_is_abi_{s} and @This().Dynamic != void and @hasDecl({s}_mod, \"builtin_getattr\")) {s}_dyn = if (comptime @typeInfo(@TypeOf({s}_mod.builtin_getattr(\"{s}\"))) == .error_union) ({s}_mod.builtin_getattr(\"{s}\") catch _sundapy_abi_fallback) else {s}_mod.builtin_getattr(\"{s}\");\n", .{ helper.bareIdent(target_name), mod_ident, helper.bareIdent(target_name), mod_ident, f.name, mod_ident, f.name, mod_ident, f.name });
+                }
             }
         }
     }
@@ -360,31 +330,50 @@ pub fn transpile(self: *Transpiler, program: std.ArrayList(*ast.Node)) ![]const 
     }
 
     for (program.items) |stmt| {
-        if (stmt.* == .import_stmt or stmt.* == .from_import) continue;
+        if (stmt.* == .import_stmt or stmt.* == .from_import or stmt.* == .def_stmt or stmt.* == .class_stmt) continue;
         try self.transpileStmt(stmt, &declared_vars, &strict_funcs);
     }
     
     self.indent_level -= 1;
     try self.emit("}}\n", .{});
-    
-    if (std.mem.indexOf(u8, self.out.items, "dynamic.") != null or std.mem.indexOf(u8, self.out.items, " Dynamic") != null or std.mem.indexOf(u8, self.out.items, "(Dynamic") != null or std.mem.indexOf(u8, self.out.items, "Dynamic.") != null) {
-        @import("../core/compiler.zig").global_uses_dynamic = true;
+    if (self.uses_annotations) {
+        try @import("stmt/stmt_annotations.zig").emitModuleAnnotations(self, program.items);
     }
     
-    const out_str = self.out.items;
-    
-    const dyn_import_str = if (@import("../core/compiler.zig").global_uses_dynamic)
-        try std.fmt.allocPrint(self.allocator, "const dynamic = @import(\"{s}datatype/dynamic.zig\");\nconst Dynamic = dynamic.Dynamic;\nconst int = Dynamic.initStr(\"int\");\nconst @\"float\" = Dynamic.initStr(\"float\");\nconst str = Dynamic.initStr(\"str\");\nconst list = Dynamic.initStr(\"list\");\nconst dict = Dynamic.initStr(\"dict\");\nconst @\"bool\" = Dynamic.initStr(\"bool\");\nconst Ellipsis = dynamic.Ellipsis;\n\n", .{prefix})
+    const rt = @import("driver_runtime.zig");
+    const uses_dyn_here = rt.usesDynamicRuntime(self.out.items) or seen_code_before_strict;
+    if (uses_dyn_here) @import("../core/compiler.zig").global_uses_dynamic = true;
+    const has_strict_print = rt.hasRef(self.out.items, "_sundapy_strict_print");
+    if (has_strict_print) @import("../core/compiler.zig").global_uses_strict_print = true;
+    const force_strict_flush = self.is_root and has_strict_print;
+
+    const rt_helpers = try rt.buildRuntimeHelpers(self.allocator, prefix, name_str, uses_dyn_here, self.is_root, force_strict_flush, self.out.items);
+    defer self.allocator.free(rt_helpers);
+
+    const flush_line: []const u8 = if (!self.is_root)
+        ""
+    else if (uses_dyn_here and has_strict_print)
+        "    defer { _sundapy_strict_flush(); if (comptime @hasDecl(dynamic, \"flushStdout\")) dynamic.flushStdout(); if (comptime @hasDecl(dynamic, \"flushStderr\")) dynamic.flushStderr(); }\n"
+    else if (uses_dyn_here)
+        "    defer { if (comptime @hasDecl(dynamic, \"flushStdout\")) dynamic.flushStdout(); if (comptime @hasDecl(dynamic, \"flushStderr\")) dynamic.flushStderr(); }\n"
+    else if (has_strict_print)
+        "    defer _sundapy_strict_flush();\n"
     else
-        try std.fmt.allocPrint(self.allocator, "// Pure static mode\nconst Dynamic = void;\nconst Ellipsis = void;\n", .{});
+        "";
+
+    const out_str = self.out.items;
+    const pkg = if (self.is_package) self.mod_name else if (std.mem.lastIndexOfScalar(u8, self.mod_name, '.')) |dot| self.mod_name[0..dot] else "";
+    const dyn_import_str = try rt.buildModuleHeader(self.allocator, prefix, self.file_path, pkg, uses_dyn_here, self.is_root, out_str, &global_vars);
     defer self.allocator.free(dyn_import_str);
-        
-    const final_out = try std.mem.replaceOwned(u8, self.allocator, out_str, "/// IMPORTS_PLACEHOLDER\n\n", dyn_import_str);
+    const with_imports = try std.mem.replaceOwned(u8, self.allocator, out_str, "/// IMPORTS_PLACEHOLDER\n\n", dyn_import_str);
+    defer self.allocator.free(with_imports);
+    const with_rt = try std.mem.replaceOwned(u8, self.allocator, with_imports, "/// RUNTIME_HELPERS_PLACEHOLDER\n\n", rt_helpers);
+    defer self.allocator.free(with_rt);
+    const final_out = try std.mem.replaceOwned(u8, self.allocator, with_rt, "/// ROOT_FLUSH_PLACEHOLDER\n", flush_line);
     self.out.deinit(self.allocator);
     var new_out = std.ArrayListUnmanaged(u8).empty;
     try new_out.appendSlice(self.allocator, final_out);
     self.allocator.free(final_out);
     self.out = new_out;
-
     return self.out.items;
 }

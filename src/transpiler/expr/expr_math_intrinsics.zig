@@ -15,6 +15,20 @@ fn isMathModule(self: *Transpiler, target: *ast.Node) bool {
 pub fn tryLowerMathIntrinsic(self: *Transpiler, m: anytype) anyerror!bool {
     if (!self.isStrict()) return false;
     if (!isMathModule(self, m.target)) return false;
+    return lowerMathCall(self, m);
+}
+
+pub fn tryLowerMathDirectCall(self: *Transpiler, c: anytype, name: []const u8) anyerror!bool {
+    if (!self.isStrict()) return false;
+    if (self.module_aliases.get(name)) |orig| {
+        if (std.mem.eql(u8, orig, "math")) {
+            return lowerMathCall(self, .{ .method = name, .args = c.args, .kwargs = c.kwargs });
+        }
+    }
+    return false;
+}
+
+fn lowerMathCall(self: *Transpiler, m: anytype) anyerror!bool {
     if (m.kwargs.items.len > 0) return false;
 
     const args = m.args.items;
@@ -113,9 +127,13 @@ pub fn tryLowerMathIntrinsic(self: *Transpiler, m: anytype) anyerror!bool {
         }
 
         if (std.mem.eql(u8, m.method, "factorial")) {
-            try self.emit("(blk: {{ const _n: i64 = @intCast(", .{});
+            self.label_counter += 1;
+            const lid = self.label_counter;
+            try self.emit("(blk_{d}: {{ const _n_{d}: i64 = @intCast(", .{ lid, lid });
             try self.transpileExprStrict(arg);
-            try self.emit("); var _acc: i64 = 1; var _i: i64 = 2; while (_i <= _n) : (_i += 1) _acc *%= _i; break :blk _acc; }})", .{});
+            try self.emit("); var _acc_{d}: i64 = 1; var _i_{d}: i64 = 2; ", .{ lid, lid });
+            try self.emit("while (_i_{d} <= _n_{d}) : (_i_{d} += 1) _acc_{d} *%= _i_{d}; ", .{ lid, lid, lid, lid, lid });
+            try self.emit("break :blk_{d} _acc_{d}; }})", .{ lid, lid });
             return true;
         }
     }
@@ -132,20 +150,30 @@ pub fn tryLowerMathIntrinsic(self: *Transpiler, m: anytype) anyerror!bool {
         }
 
         if (std.mem.eql(u8, m.method, "lcm")) {
-            try self.emit("blk: {{ const _a: u64 = @intCast(@abs(", .{});
+            self.label_counter += 1;
+            const lid = self.label_counter;
+            try self.emit("(blk_{d}: {{ const _a_{d}: u64 = @intCast(@abs(", .{ lid, lid });
             try self.transpileExprStrict(args[0]);
-            try self.emit(")); const _b: u64 = @intCast(@abs(", .{});
+            try self.emit(")); const _b_{d}: u64 = @intCast(@abs(", .{lid});
             try self.transpileExprStrict(args[1]);
-            try self.emit(")); if (_a == 0 or _b == 0) break :blk @as(i64, 0); const _g = std.math.gcd(_a, _b); break :blk @as(i64, @intCast((_a / _g) * _b)); }}", .{});
+            try self.emit(")); if (_a_{d} == 0 or _b_{d} == 0) break :blk_{d} @as(i64, 0); ", .{ lid, lid, lid });
+            try self.emit("const _g_{d} = std.math.gcd(_a_{d}, _b_{d}); ", .{ lid, lid, lid });
+            try self.emit("break :blk_{d} @as(i64, @intCast((_a_{d} / _g_{d}) * _b_{d})); }})", .{ lid, lid, lid, lid });
             return true;
         }
 
         if (std.mem.eql(u8, m.method, "comb") or std.mem.eql(u8, m.method, "binomial")) {
-            try self.emit("(blk: {{ const _n: i64 = @intCast(", .{});
+            self.label_counter += 1;
+            const lid = self.label_counter;
+            try self.emit("(blk_{d}: {{ const _n_{d}: i64 = @intCast(", .{ lid, lid });
             try self.transpileExprStrict(args[0]);
-            try self.emit("); var _k: i64 = @intCast(", .{});
+            try self.emit("); var _k_{d}: i64 = @intCast(", .{lid});
             try self.transpileExprStrict(args[1]);
-            try self.emit("); if (_k < 0 or _k > _n) break :blk @as(i64, 0); if (_k == 0 or _k == _n) break :blk @as(i64, 1); if (_k > _n - _k) _k = _n - _k; var _c: i64 = 1; var _i: i64 = 0; while (_i < _k) : (_i += 1) _c = @divExact(_c *% (_n - _i), _i + 1); break :blk _c; }})", .{});
+            try self.emit("); if (_k_{d} < 0 or _k_{d} > _n_{d}) break :blk_{d} @as(i64, 0); ", .{ lid, lid, lid, lid });
+            try self.emit("if (_k_{d} == 0 or _k_{d} == _n_{d}) break :blk_{d} @as(i64, 1); ", .{ lid, lid, lid, lid });
+            try self.emit("if (_k_{d} > _n_{d} - _k_{d}) _k_{d} = _n_{d} - _k_{d}; ", .{ lid, lid, lid, lid, lid, lid });
+            try self.emit("var _c_{d}: i64 = 1; var _i_{d}: i64 = 0; while (_i_{d} < _k_{d}) : (_i_{d} += 1) ", .{ lid, lid, lid, lid, lid });
+            try self.emit("_c_{d} = @divExact(_c_{d} *% (_n_{d} - _i_{d}), _i_{d} + 1); break :blk_{d} _c_{d}; }})", .{ lid, lid, lid, lid, lid, lid, lid });
             return true;
         }
         if (std.mem.eql(u8, m.method, "hypot")) {

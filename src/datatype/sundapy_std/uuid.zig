@@ -11,32 +11,50 @@ fn hexVal(c: u8) ?u8 {
 }
 
 fn uuidStr(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (a.len == 0) return Dynamic.initStr("");
-    return a[0].value.dict_type.get(Dynamic.initStr("_str")) orelse Dynamic.initStr("");
+    if (a.len == 0 or a[0].value != .dict_type) return Dynamic.initStr("");
+    const s = a[0].value.dict_type.get(Dynamic.initStr("_str")) orelse return Dynamic.initStr("");
+    return if (s.value == .str_type) s else Dynamic.initStr("");
 }
 fn uuidRepr(alloc: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (a.len == 0) return Dynamic.initStr("UUID('')");
+    if (a.len == 0 or a[0].value != .dict_type) return Dynamic.initStr("UUID('')");
     const s = a[0].value.dict_type.get(Dynamic.initStr("_str")) orelse Dynamic.initStr("");
-    return Dynamic.initStr(try std.fmt.allocPrint(alloc, "UUID('{s}')", .{s.value.str_type}));
+    const str_val = if (s.value == .str_type) s.value.str_type else "";
+    return Dynamic.initStr(try std.fmt.allocPrint(alloc, "UUID('{s}')", .{str_val}));
 }
 fn uuidEq(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (a.len < 2) return Dynamic.initBool(false);
+    if (a.len < 2 or a[0].value != .dict_type) return Dynamic.initBool(false);
     const s1 = a[0].value.dict_type.get(Dynamic.initStr("_str")) orelse return Dynamic.initBool(false);
+    if (s1.value != .str_type) return Dynamic.initBool(false);
     if (a[1].value == .dict_type) {
-        if (a[1].value.dict_type.get(Dynamic.initStr("_str"))) |s2| return Dynamic.initBool(std.mem.eql(u8, s1.value.str_type, s2.value.str_type));
+        if (a[1].value.dict_type.get(Dynamic.initStr("_str"))) |s2| {
+            if (s2.value == .str_type) return Dynamic.initBool(std.mem.eql(u8, s1.value.str_type, s2.value.str_type));
+        }
     } else if (a[1].value == .str_type) {
         const h1 = a[0].value.dict_type.get(Dynamic.initStr("hex")) orelse Dynamic.initStr("");
-        return Dynamic.initBool(std.mem.eql(u8, s1.value.str_type, a[1].value.str_type) or std.mem.eql(u8, h1.value.str_type, a[1].value.str_type));
+        const h1_str = if (h1.value == .str_type) h1.value.str_type else "";
+        return Dynamic.initBool(std.mem.eql(u8, s1.value.str_type, a[1].value.str_type) or std.mem.eql(u8, h1_str, a[1].value.str_type));
     }
     return Dynamic.initBool(false);
 }
 
 fn makeUuid(bytes: [16]u8) Dynamic {
     const alloc = std.heap.c_allocator;
-    const str_out = alloc.alloc(u8, 36) catch unreachable;
-    const hex_out = alloc.alloc(u8, 32) catch unreachable;
-    const urn_out = alloc.alloc(u8, 45) catch unreachable;
-    const bytes_out = alloc.alloc(u8, 16) catch unreachable;
+    const str_out = alloc.alloc(u8, 36) catch return Dynamic.initNone();
+    const hex_out = alloc.alloc(u8, 32) catch {
+        alloc.free(str_out);
+        return Dynamic.initNone();
+    };
+    const urn_out = alloc.alloc(u8, 45) catch {
+        alloc.free(hex_out);
+        alloc.free(str_out);
+        return Dynamic.initNone();
+    };
+    const bytes_out = alloc.alloc(u8, 16) catch {
+        alloc.free(urn_out);
+        alloc.free(hex_out);
+        alloc.free(str_out);
+        return Dynamic.initNone();
+    };
     @memcpy(bytes_out, &bytes);
 
     var s_idx: usize = 0;
@@ -70,7 +88,7 @@ fn makeUuid(bytes: [16]u8) Dynamic {
 }
 
 fn extractBytes(d: Dynamic) [16]u8 {
-    var out: [16]u8 = [_]u8{0} ** 16;
+    var out: [16]u8 = @splat(0);
     if (d.value == .dict_type) {
         if (d.value.dict_type.get(Dynamic.initStr("bytes"))) |b| {
             const sl = if (b.value == .bytes_type) b.value.bytes_type else if (b.value == .str_type) b.value.str_type else "";
@@ -91,7 +109,7 @@ fn extractBytes(d: Dynamic) [16]u8 {
 }
 
 fn parseHex(s: []const u8) [16]u8 {
-    var out: [16]u8 = [_]u8{0} ** 16;
+    var out: [16]u8 = @splat(0);
     var byte_idx: usize = 0;
     var hi: ?u8 = null;
     var input = s;
@@ -184,9 +202,9 @@ pub fn get_NAMESPACE_X500() Dynamic {
 pub fn builtin_getattr(attr: []const u8) Dynamic {
     if (std.mem.eql(u8, attr, "uuid4")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return uuid4(); } }.f } };
     if (std.mem.eql(u8, attr, "uuid1")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return uuid1(); } }.f } };
-    if (std.mem.eql(u8, attr, "uuid5")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return uuid5(a[0], a[1]); } }.f } };
-    if (std.mem.eql(u8, attr, "uuid3")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return uuid3(a[0], a[1]); } }.f } };
-    if (std.mem.eql(u8, attr, "UUID")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return UUID(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "uuid5")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 2) return error.TypeError; return uuid5(a[0], a[1]); } }.f } };
+    if (std.mem.eql(u8, attr, "uuid3")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 2) return error.TypeError; return uuid3(a[0], a[1]); } }.f } };
+    if (std.mem.eql(u8, attr, "UUID")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 1) return error.TypeError; return UUID(a[0]); } }.f } };
     if (std.mem.eql(u8, attr, "NAMESPACE_DNS")) return get_NAMESPACE_DNS();
     if (std.mem.eql(u8, attr, "NAMESPACE_URL")) return get_NAMESPACE_URL();
     if (std.mem.eql(u8, attr, "NAMESPACE_OID")) return get_NAMESPACE_OID();

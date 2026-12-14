@@ -21,22 +21,30 @@ pub fn sundapy_now() Dynamic {
 pub const now = sundapy_now;
 pub const utcnow = sundapy_now;
 
+fn clampU32(v: i64) u32 {
+    if (v <= 0) return 0;
+    if (v >= std.math.maxInt(u32)) return std.math.maxInt(u32);
+    return @intCast(v);
+}
+
 fn date_isoformat(a: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+    if (args.len < 1 or args[0].value != .dict_type) return error.TypeError;
     const s = args[0].value.dict_type;
-    const y: u32 = @intCast(@max(0, (s.get(Dynamic.initStr("year")) orelse Dynamic.initInt(1970)).toInt()));
-    const m: u32 = @intCast(@max(0, (s.get(Dynamic.initStr("month")) orelse Dynamic.initInt(1)).toInt()));
-    const d: u32 = @intCast(@max(0, (s.get(Dynamic.initStr("day")) orelse Dynamic.initInt(1)).toInt()));
+    const y = clampU32((s.get(Dynamic.initStr("year")) orelse Dynamic.initInt(1970)).toInt());
+    const m = clampU32((s.get(Dynamic.initStr("month")) orelse Dynamic.initInt(1)).toInt());
+    const d = clampU32((s.get(Dynamic.initStr("day")) orelse Dynamic.initInt(1)).toInt());
     return Dynamic.initStr(try std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2}", .{ y, m, d }));
 }
 
 fn dt_isoformat(a: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+    if (args.len < 1 or args[0].value != .dict_type) return error.TypeError;
     const s = args[0].value.dict_type;
-    const y: u32 = @intCast(@max(0, (s.get(Dynamic.initStr("year")) orelse Dynamic.initInt(1970)).toInt()));
-    const m: u32 = @intCast(@max(0, (s.get(Dynamic.initStr("month")) orelse Dynamic.initInt(1)).toInt()));
-    const d: u32 = @intCast(@max(0, (s.get(Dynamic.initStr("day")) orelse Dynamic.initInt(1)).toInt()));
-    const h: u32 = @intCast(@max(0, (s.get(Dynamic.initStr("hour")) orelse Dynamic.initInt(0)).toInt()));
-    const min_v: u32 = @intCast(@max(0, (s.get(Dynamic.initStr("minute")) orelse Dynamic.initInt(0)).toInt()));
-    const sec: u32 = @intCast(@max(0, (s.get(Dynamic.initStr("second")) orelse Dynamic.initInt(0)).toInt()));
+    const y = clampU32((s.get(Dynamic.initStr("year")) orelse Dynamic.initInt(1970)).toInt());
+    const m = clampU32((s.get(Dynamic.initStr("month")) orelse Dynamic.initInt(1)).toInt());
+    const d = clampU32((s.get(Dynamic.initStr("day")) orelse Dynamic.initInt(1)).toInt());
+    const h = clampU32((s.get(Dynamic.initStr("hour")) orelse Dynamic.initInt(0)).toInt());
+    const min_v = clampU32((s.get(Dynamic.initStr("minute")) orelse Dynamic.initInt(0)).toInt());
+    const sec = clampU32((s.get(Dynamic.initStr("second")) orelse Dynamic.initInt(0)).toInt());
     return Dynamic.initStr(try std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}", .{ y, m, d, h, min_v, sec }));
 }
 
@@ -102,7 +110,8 @@ pub fn timedelta(days: anytype, seconds: anytype) Dynamic {
     var dict = Dynamic.initDict(alloc);
     _ = dict.setDynamicItem(Dynamic.initStr("days"), Dynamic.initInt(d)) catch {};
     _ = dict.setDynamicItem(Dynamic.initStr("seconds"), Dynamic.initInt(s)) catch {};
-    _ = dict.setDynamicItem(Dynamic.initStr("total_seconds"), Dynamic.initFloat(@floatFromInt(d * 86400 + s))) catch {};
+    const total_secs: f64 = @as(f64, @floatFromInt(d)) * 86400.0 + @as(f64, @floatFromInt(s));
+    _ = dict.setDynamicItem(Dynamic.initStr("total_seconds"), Dynamic.initFloat(total_secs)) catch {};
     return dict;
 }
 

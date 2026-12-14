@@ -10,7 +10,7 @@ fn toSlice(d: Dynamic) []const u8 {
 }
 
 fn getStatx(p: []const u8, sx: *std.os.linux.Statx) bool {
-    if (p.len == 0) return false;
+    if (p.len == 0 or std.mem.indexOfScalar(u8, p, 0) != null) return false;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     if (p.len >= buf.len) return false;
     @memcpy(buf[0..p.len], p);
@@ -39,7 +39,7 @@ pub fn isdir(path: anytype) bool {
 pub fn getsize(path: anytype) i64 {
     var sx: std.os.linux.Statx = undefined;
     if (!getStatx(toSlice(Dynamic.fromAny(path)), &sx)) return 0;
-    return @intCast(sx.size);
+    return @intCast(@min(sx.size, @as(u64, std.math.maxInt(i64))));
 }
 
 pub fn commonprefix(m: anytype) Dynamic {

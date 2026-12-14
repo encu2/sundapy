@@ -22,6 +22,15 @@ fn toSlice(d: Dynamic) []const u8 {
     };
 }
 
+const MAX_RE_DEPTH: usize = 256;
+const MAX_RE_BACKTRACKS: usize = 200_000;
+
+const MatchStep = union(enum) {
+    matched: usize,
+    no_match,
+    limit_exceeded,
+};
+
 const Matcher = struct {
     fn matchCharClass(c: u8, class_pat: []const u8) bool {
         if (std.mem.eql(u8, class_pat, "\\d")) return std.ascii.isDigit(c);
@@ -71,39 +80,57 @@ const Matcher = struct {
         return .{ .atom = pat[0..end], .quant = q, .rest = pat[rest_start..] };
     }
 
-    fn matchAt(pat: []const u8, str: []const u8) ?usize {
-        if (pat.len == 0) return 0;
-        if (pat[0] == '^') return matchHere(pat[1..], str);
-        return matchHere(pat, str);
+    fn matchAt(pat: []const u8, str: []const u8, backtracks: *usize) MatchStep {
+        if (pat.len == 0) return .{ .matched = 0 };
+        if (pat[0] == '^') return matchHere(pat[1..], str, 0, backtracks);
+        return matchHere(pat, str, 0, backtracks);
     }
 
-    fn matchHere(pat: []const u8, str: []const u8) ?usize {
-        if (pat.len == 0) return 0;
-        if (pat.len == 1 and pat[0] == '$') return if (str.len == 0) @as(usize, 0) else null;
+    fn matchHere(pat: []const u8, str: []const u8, depth: usize, backtracks: *usize) MatchStep {
+        if (pat.len == 0) return .{ .matched = 0 };
+        if (pat.len == 1 and pat[0] == '$') return if (str.len == 0) .{ .matched = 0 } else .no_match;
+        if (depth >= MAX_RE_DEPTH or backtracks.* >= MAX_RE_BACKTRACKS) return .limit_exceeded;
 
         const tok = nextAtom(pat);
         if (tok.quant == '*' or tok.quant == '+') {
             const min_rep: usize = if (tok.quant == '+') 1 else 0;
             var max_rep: usize = 0;
             while (max_rep < str.len and matchCharClass(str[max_rep], tok.atom)) : (max_rep += 1) {}
-            if (max_rep < min_rep) return null;
+            if (max_rep < min_rep) return .no_match;
             var k = max_rep;
             while (true) {
-                if (matchHere(tok.rest, str[k..])) |rem_len| return k + rem_len;
+                switch (matchHere(tok.rest, str[k..], depth + 1, backtracks)) {
+                    .matched => |rem_len| return .{ .matched = k + rem_len },
+                    .limit_exceeded => return .limit_exceeded,
+                    .no_match => {},
+                }
                 if (k == min_rep) break;
+                backtracks.* += 1;
+                if (backtracks.* >= MAX_RE_BACKTRACKS) return .limit_exceeded;
                 k -= 1;
             }
-            return null;
+            return .no_match;
         } else if (tok.quant == '?') {
             if (str.len > 0 and matchCharClass(str[0], tok.atom)) {
-                if (matchHere(tok.rest, str[1..])) |rem_len| return 1 + rem_len;
+                switch (matchHere(tok.rest, str[1..], depth + 1, backtracks)) {
+                    .matched => |rem_len| return .{ .matched = 1 + rem_len },
+                    .limit_exceeded => return .limit_exceeded,
+                    .no_match => {
+                        backtracks.* += 1;
+                        if (backtracks.* >= MAX_RE_BACKTRACKS) return .limit_exceeded;
+                    },
+                }
             }
-            return matchHere(tok.rest, str);
+            return matchHere(tok.rest, str, depth + 1, backtracks);
         } else {
             if (str.len > 0 and matchCharClass(str[0], tok.atom)) {
-                if (matchHere(tok.rest, str[1..])) |rem_len| return 1 + rem_len;
+                switch (matchHere(tok.rest, str[1..], depth + 1, backtracks)) {
+                    .matched => |rem_len| return .{ .matched = 1 + rem_len },
+                    .limit_exceeded => return .limit_exceeded,
+                    .no_match => return .no_match,
+                }
             }
-            return null;
+            return .no_match;
         }
     }
 };
@@ -121,23 +148,29 @@ pub fn makeMatch(str: []const u8, start_idx: usize, end_idx: usize) Dynamic {
 pub fn match(pattern_arg: anytype, string_arg: anytype) Dynamic {
     const pat = toSlice(Dynamic.fromAny(pattern_arg));
     const str = toSlice(Dynamic.fromAny(string_arg));
-    if (Matcher.matchAt(pat, str)) |len| {
-        return makeMatch(str, 0, len);
-    }
-    return Dynamic.initNone();
+    var backtracks: usize = 0;
+    return switch (Matcher.matchAt(pat, str, &backtracks)) {
+        .matched => |len| makeMatch(str, 0, len),
+        .no_match, .limit_exceeded => Dynamic.initNone(),
+    };
 }
 
 pub fn search(pattern_arg: anytype, string_arg: anytype) Dynamic {
     const pat = toSlice(Dynamic.fromAny(pattern_arg));
     const str = toSlice(Dynamic.fromAny(string_arg));
+    var backtracks: usize = 0;
     if (pat.len > 0 and pat[0] == '^') {
-        if (Matcher.matchHere(pat[1..], str)) |len| return makeMatch(str, 0, len);
-        return Dynamic.initNone();
+        return switch (Matcher.matchHere(pat[1..], str, 0, &backtracks)) {
+            .matched => |len| makeMatch(str, 0, len),
+            .no_match, .limit_exceeded => Dynamic.initNone(),
+        };
     }
     var idx: usize = 0;
     while (idx <= str.len) : (idx += 1) {
-        if (Matcher.matchAt(pat, str[idx..])) |len| {
-            return makeMatch(str, idx, idx + len);
+        switch (Matcher.matchAt(pat, str[idx..], &backtracks)) {
+            .matched => |len| return makeMatch(str, idx, idx + len),
+            .limit_exceeded => return Dynamic.initNone(),
+            .no_match => {},
         }
     }
     return Dynamic.initNone();
@@ -148,22 +181,35 @@ pub fn findall(pattern_arg: anytype, string_arg: anytype) Dynamic {
     const str = toSlice(Dynamic.fromAny(string_arg));
     const alloc = std.heap.c_allocator;
     var list = std.ArrayList(Dynamic).empty;
-    if (pat.len == 0 or str.len == 0) return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+    if (pat.len == 0 or str.len == 0) return Dynamic.initList(list);
+
+    var backtracks: usize = 0;
+    if (pat[0] == '^') {
+        switch (Matcher.matchHere(pat[1..], str, 0, &backtracks)) {
+            .matched => |m_len| if (m_len > 0) {
+                list.append(alloc, Dynamic.initStr(str[0..m_len])) catch return Dynamic.initList(list);
+            },
+            .no_match, .limit_exceeded => {},
+        }
+        return Dynamic.initList(list);
+    }
 
     var idx: usize = 0;
     while (idx < str.len) {
-        if (Matcher.matchAt(pat, str[idx..])) |m_len| {
-            if (m_len > 0) {
-                list.append(alloc, Dynamic.initStr(str[idx .. idx + m_len])) catch unreachable;
-                idx += m_len;
-            } else {
-                idx += 1;
-            }
-        } else {
-            idx += 1;
+        switch (Matcher.matchAt(pat, str[idx..], &backtracks)) {
+            .matched => |m_len| {
+                if (m_len > 0) {
+                    list.append(alloc, Dynamic.initStr(str[idx .. idx + m_len])) catch break;
+                    idx += m_len;
+                } else {
+                    idx += 1;
+                }
+            },
+            .limit_exceeded => break,
+            .no_match => idx += 1,
         }
     }
-    return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+    return Dynamic.initList(list);
 }
 
 pub fn sub(pattern_arg: anytype, repl_arg: anytype, string_arg: anytype) Dynamic {
@@ -172,23 +218,47 @@ pub fn sub(pattern_arg: anytype, repl_arg: anytype, string_arg: anytype) Dynamic
     const str = toSlice(Dynamic.fromAny(string_arg));
     const alloc = std.heap.c_allocator;
     var res = std.ArrayList(u8).empty;
-    res.ensureTotalCapacity(alloc, str.len) catch unreachable;
-    var idx: usize = 0;
-    while (idx < str.len) {
-        if (Matcher.matchAt(pat, str[idx..])) |m_len| {
-            if (m_len > 0) {
-                res.appendSlice(alloc, repl) catch unreachable;
-                idx += m_len;
-            } else {
-                res.append(alloc, str[idx]) catch unreachable;
-                idx += 1;
-            }
-        } else {
-            res.append(alloc, str[idx]) catch unreachable;
-            idx += 1;
+    res.ensureTotalCapacity(alloc, str.len) catch {
+        res.deinit(alloc);
+        return Dynamic.initStr(str);
+    };
+    errdefer res.deinit(alloc);
+
+    var backtracks: usize = 0;
+    if (pat.len > 0 and pat[0] == '^') {
+        switch (Matcher.matchHere(pat[1..], str, 0, &backtracks)) {
+            .matched => |m_len| {
+                res.appendSlice(alloc, repl) catch return Dynamic.initStr(str);
+                res.appendSlice(alloc, str[m_len..]) catch return Dynamic.initStr(str);
+                return Dynamic.initStr(res.toOwnedSlice(alloc) catch str);
+            },
+            .no_match, .limit_exceeded => return Dynamic.initStr(str),
         }
     }
-    return Dynamic.initStr(res.toOwnedSlice(alloc) catch unreachable);
+
+    var idx: usize = 0;
+    while (idx < str.len) {
+        switch (Matcher.matchAt(pat, str[idx..], &backtracks)) {
+            .matched => |m_len| {
+                if (m_len > 0) {
+                    res.appendSlice(alloc, repl) catch return Dynamic.initStr(str);
+                    idx += m_len;
+                } else {
+                    res.append(alloc, str[idx]) catch return Dynamic.initStr(str);
+                    idx += 1;
+                }
+            },
+            .limit_exceeded => {
+                res.appendSlice(alloc, str[idx..]) catch return Dynamic.initStr(str);
+                break;
+            },
+            .no_match => {
+                res.append(alloc, str[idx]) catch return Dynamic.initStr(str);
+                idx += 1;
+            },
+        }
+    }
+    return Dynamic.initStr(res.toOwnedSlice(alloc) catch str);
 }
 
 pub fn split(pattern_arg: anytype, string_arg: anytype) Dynamic {
@@ -196,33 +266,60 @@ pub fn split(pattern_arg: anytype, string_arg: anytype) Dynamic {
     const str = toSlice(Dynamic.fromAny(string_arg));
     const alloc = std.heap.c_allocator;
     var list = std.ArrayList(Dynamic).empty;
+    var backtracks: usize = 0;
     var idx: usize = 0;
     var last_idx: usize = 0;
+    if (pat.len > 0 and pat[0] == '^') {
+        switch (Matcher.matchHere(pat[1..], str, 0, &backtracks)) {
+            .matched => |m_len| if (m_len > 0) {
+                list.append(alloc, Dynamic.initStr("")) catch return Dynamic.initList(list);
+                last_idx = m_len;
+            },
+            .no_match, .limit_exceeded => {},
+        }
+        list.append(alloc, Dynamic.initStr(str[last_idx..])) catch {};
+        return Dynamic.initList(list);
+    }
     while (idx < str.len) {
-        if (Matcher.matchAt(pat, str[idx..])) |m_len| {
-            if (m_len > 0) {
-                list.append(alloc, Dynamic.initStr(str[last_idx..idx])) catch unreachable;
-                idx += m_len;
-                last_idx = idx;
-                continue;
-            }
+        switch (Matcher.matchAt(pat, str[idx..], &backtracks)) {
+            .matched => |m_len| {
+                if (m_len > 0) {
+                    list.append(alloc, Dynamic.initStr(str[last_idx..idx])) catch break;
+                    idx += m_len;
+                    last_idx = idx;
+                    continue;
+                }
+            },
+            .limit_exceeded => break,
+            .no_match => {},
         }
         idx += 1;
     }
-    list.append(alloc, Dynamic.initStr(str[last_idx..])) catch unreachable;
-    return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+    list.append(alloc, Dynamic.initStr(str[last_idx..])) catch {};
+    return Dynamic.initList(list);
 }
 
 pub fn escape(pattern_arg: anytype) Dynamic {
     const s = toSlice(Dynamic.fromAny(pattern_arg));
     const alloc = std.heap.c_allocator;
     var res = std.ArrayList(u8).empty;
-    res.ensureTotalCapacity(alloc, s.len * 2) catch unreachable;
+    if (std.math.mul(usize, s.len, 2)) |cap| {
+        res.ensureTotalCapacity(alloc, cap) catch {
+            res.deinit(alloc);
+            return Dynamic.initStr(s);
+        };
+    } else |_| {}
     for (s) |c| {
-        if (!std.ascii.isAlphanumeric(c) and c != '_') res.append(alloc, '\\') catch unreachable;
-        res.append(alloc, c) catch unreachable;
+        if (!std.ascii.isAlphanumeric(c) and c != '_') res.append(alloc, '\\') catch {
+            res.deinit(alloc);
+            return Dynamic.initStr(s);
+        };
+        res.append(alloc, c) catch {
+            res.deinit(alloc);
+            return Dynamic.initStr(s);
+        };
     }
-    return Dynamic.initStr(res.toOwnedSlice(alloc) catch unreachable);
+    return Dynamic.initStr(res.toOwnedSlice(alloc) catch s);
 }
 
 pub fn compile(pattern_arg: anytype) Dynamic {

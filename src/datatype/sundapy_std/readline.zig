@@ -1,9 +1,17 @@
 const std = @import("std");
 const Dynamic = @import("datatype/dynamic.zig").Dynamic;
 
-var history: std.ArrayList([]const u8) = std.ArrayList([]const u8).empty;
+const sync = @import("datatype/dynamic/sync.zig");
+var rl_mtx: sync.Mutex = .{};
+var history: std.ArrayList([]u8) = std.ArrayList([]u8).empty;
 var completer_fn: Dynamic = Dynamic.initNone();
 var completer_delims: []const u8 = " \t\n`~!@#$%^&*()-=+[{]}\\|;:'\",<>/?";
+var delims_owned: ?[]u8 = null;
+const MAX_HISTORY_ITEMS: usize = 100_000;
+
+inline fn lock() void {
+    rl_mtx.lock();
+}
 
 fn toSlice(d: Dynamic) []const u8 {
     return switch (d.value) {
@@ -14,23 +22,33 @@ fn toSlice(d: Dynamic) []const u8 {
 }
 
 pub fn get_completer() Dynamic {
+    lock();
+    defer rl_mtx.unlock();
     return completer_fn;
 }
 
 pub fn set_completer(f: anytype) void {
+    lock();
+    defer rl_mtx.unlock();
     completer_fn = Dynamic.fromAny(f);
 }
 
 pub fn get_history_item(index: anytype) Dynamic {
     const idx = Dynamic.fromAny(index).toInt();
-    if (idx < 1 or @as(usize, @intCast(idx)) > history.items.len) {
+    lock();
+    defer rl_mtx.unlock();
+    if (idx < 1 or idx > @as(i64, @intCast(history.items.len))) {
         return Dynamic.initNone();
     }
     const actual_idx: usize = @intCast(idx - 1);
-    return Dynamic.initStr(history.items[actual_idx]);
+    const alloc = std.heap.c_allocator;
+    const copy = alloc.dupe(u8, history.items[actual_idx]) catch return Dynamic.initNone();
+    return Dynamic.initStr(copy);
 }
 
 pub fn get_current_history_length() i64 {
+    lock();
+    defer rl_mtx.unlock();
     return @intCast(history.items.len);
 }
 
@@ -38,33 +56,56 @@ pub fn add_history(string_arg: anytype) void {
     const alloc = std.heap.c_allocator;
     const s = toSlice(Dynamic.fromAny(string_arg));
     const duped = alloc.dupe(u8, s) catch return;
-    history.append(alloc, duped) catch {};
+    lock();
+    defer rl_mtx.unlock();
+    if (history.items.len >= MAX_HISTORY_ITEMS) {
+        const oldest = history.orderedRemove(0);
+        alloc.free(oldest);
+    }
+    history.append(alloc, duped) catch {
+        alloc.free(duped);
+    };
 }
 
 pub fn clear_history() void {
+    const alloc = std.heap.c_allocator;
+    lock();
+    defer rl_mtx.unlock();
+    for (history.items) |item| alloc.free(item);
     history.clearRetainingCapacity();
 }
 
 pub fn remove_history_item(pos: anytype) void {
+    const alloc = std.heap.c_allocator;
     const idx = Dynamic.fromAny(pos).toInt();
-    if (idx >= 0 and @as(usize, @intCast(idx)) < history.items.len) {
-        _ = history.orderedRemove(@intCast(idx));
+    lock();
+    defer rl_mtx.unlock();
+    if (idx >= 0 and idx < @as(i64, @intCast(history.items.len))) {
+        const removed = history.orderedRemove(@intCast(idx));
+        alloc.free(removed);
     }
 }
 
 pub fn replace_history_item(pos: anytype, line: anytype) void {
     const alloc = std.heap.c_allocator;
     const idx = Dynamic.fromAny(pos).toInt();
-    if (idx >= 0 and @as(usize, @intCast(idx)) < history.items.len) {
-        const s = toSlice(Dynamic.fromAny(line));
-        const duped = alloc.dupe(u8, s) catch return;
-        history.items[@intCast(idx)] = duped;
+    const s = toSlice(Dynamic.fromAny(line));
+    const duped = alloc.dupe(u8, s) catch return;
+    lock();
+    defer rl_mtx.unlock();
+    if (idx >= 0 and idx < @as(i64, @intCast(history.items.len))) {
+        const u_idx: usize = @intCast(idx);
+        alloc.free(history.items[u_idx]);
+        history.items[u_idx] = duped;
+    } else {
+        alloc.free(duped);
     }
 }
 
 pub fn read_history_file(filename_arg: anytype) void {
     const alloc = std.heap.c_allocator;
     const fn_str = toSlice(Dynamic.fromAny(filename_arg));
+    if (fn_str.len == 0 or std.mem.indexOfScalar(u8, fn_str, 0) != null) return;
     var threaded = std.Io.Threaded.init(alloc, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -83,12 +124,17 @@ pub fn read_history_file(filename_arg: anytype) void {
 pub fn write_history_file(filename_arg: anytype) void {
     const alloc = std.heap.c_allocator;
     const fn_str = toSlice(Dynamic.fromAny(filename_arg));
+    if (fn_str.len == 0 or std.mem.indexOfScalar(u8, fn_str, 0) != null) return;
     var out = std.ArrayList(u8).empty;
     defer out.deinit(alloc);
 
-    for (history.items) |item| {
-        out.appendSlice(alloc, item) catch break;
-        out.append(alloc, '\n') catch break;
+    {
+        lock();
+        defer rl_mtx.unlock();
+        for (history.items) |item| {
+            out.appendSlice(alloc, item) catch break;
+            out.append(alloc, '\n') catch break;
+        }
     }
 
     var threaded = std.Io.Threaded.init(alloc, .{});
@@ -103,13 +149,21 @@ pub fn parse_and_bind(s: anytype) void {
 }
 
 pub fn get_completer_delims() Dynamic {
-    return Dynamic.initStr(completer_delims);
+    const alloc = std.heap.c_allocator;
+    lock();
+    defer rl_mtx.unlock();
+    return Dynamic.initStr(alloc.dupe(u8, completer_delims) catch completer_delims);
 }
 
 pub fn set_completer_delims(delims: anytype) void {
     const alloc = std.heap.c_allocator;
     const s = toSlice(Dynamic.fromAny(delims));
-    completer_delims = alloc.dupe(u8, s) catch completer_delims;
+    const duped = alloc.dupe(u8, s) catch return;
+    lock();
+    defer rl_mtx.unlock();
+    if (delims_owned) |old| alloc.free(old);
+    delims_owned = duped;
+    completer_delims = duped;
 }
 
 fn dyn_get_completer(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
@@ -155,6 +209,16 @@ fn dyn_write_history_file(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynam
     return Dynamic.initNone();
 }
 
+fn dyn_remove_history_item(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+    if (args.len > 0) remove_history_item(args[0]);
+    return Dynamic.initNone();
+}
+
+fn dyn_replace_history_item(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+    if (args.len >= 2) replace_history_item(args[0], args[1]);
+    return Dynamic.initNone();
+}
+
 pub fn builtin_getattr(attr: []const u8) Dynamic {
     if (std.mem.eql(u8, attr, "get_completer")) return Dynamic{ .value = .{ .func_type_slice = dyn_get_completer } };
     if (std.mem.eql(u8, attr, "set_completer")) return Dynamic{ .value = .{ .func_type_slice = dyn_set_completer } };
@@ -162,6 +226,8 @@ pub fn builtin_getattr(attr: []const u8) Dynamic {
     if (std.mem.eql(u8, attr, "get_current_history_length")) return Dynamic{ .value = .{ .func_type_slice = dyn_get_current_history_length } };
     if (std.mem.eql(u8, attr, "add_history")) return Dynamic{ .value = .{ .func_type_slice = dyn_add_history } };
     if (std.mem.eql(u8, attr, "clear_history")) return Dynamic{ .value = .{ .func_type_slice = dyn_clear_history } };
+    if (std.mem.eql(u8, attr, "remove_history_item")) return Dynamic{ .value = .{ .func_type_slice = dyn_remove_history_item } };
+    if (std.mem.eql(u8, attr, "replace_history_item")) return Dynamic{ .value = .{ .func_type_slice = dyn_replace_history_item } };
     if (std.mem.eql(u8, attr, "parse_and_bind")) return Dynamic{ .value = .{ .func_type_slice = dyn_parse_and_bind } };
     if (std.mem.eql(u8, attr, "read_history_file")) return Dynamic{ .value = .{ .func_type_slice = dyn_read_history_file } };
     if (std.mem.eql(u8, attr, "write_history_file")) return Dynamic{ .value = .{ .func_type_slice = dyn_write_history_file } };

@@ -41,8 +41,16 @@ inline fn asI64(d: Dynamic) !i64 {
 }
 
 inline fn checkFd(v: i64) !i32 {
-    if (v < 0) return error.ValueError;
+    if (v < 0 or v > std.math.maxInt(i32)) return error.ValueError;
     return @intCast(v);
+}
+
+inline fn secsToMs(val: f64, scale: f64, neg_is_err: bool) !i32 {
+    if (std.math.isNan(val)) return error.ValueError;
+    if (val < 0.0) return if (neg_is_err) error.ValueError else -1;
+    const ms = @ceil(val * scale);
+    if (!std.math.isFinite(ms) or ms >= @as(f64, @floatFromInt(std.math.maxInt(i32)))) return std.math.maxInt(i32);
+    return @intFromFloat(ms);
 }
 
 pub fn extractFd(alloc: std.mem.Allocator, obj: Dynamic) !i32 {
@@ -90,13 +98,7 @@ fn fn_select(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) 
     const xlist = args[2];
     const t_dyn = if (args.len > 3) args[3] else kwGet(kwargs, "timeout") orelse Dynamic.initNone();
 
-    const timeout_ms: i32 = if (t_dyn.isNone()) -1 else blk: {
-        const secs = try asF64(t_dyn);
-        if (secs < 0.0) return error.ValueError;
-        const ms = @ceil(secs * 1000.0);
-        if (ms > @as(f64, @floatFromInt(std.math.maxInt(i32)))) break :blk std.math.maxInt(i32);
-        break :blk @intFromFloat(ms);
-    };
+    const timeout_ms: i32 = if (t_dyn.isNone()) -1 else try secsToMs(try asF64(t_dyn), 1000.0, true);
 
     const rn = rlist.len();
     const wn = wlist.len();
@@ -104,6 +106,8 @@ fn fn_select(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) 
     var pfds = std.ArrayList(linux.pollfd).empty;
     defer pfds.deinit(alloc);
     try pfds.ensureTotalCapacity(alloc, rn + wn + xn);
+    var fd_map = std.AutoHashMap(i32, usize).init(alloc);
+    defer fd_map.deinit();
 
     var r_idx = try alloc.alloc(usize, rn);
     defer alloc.free(r_idx);
@@ -113,22 +117,22 @@ fn fn_select(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) 
     defer alloc.free(x_idx);
 
     const addFd = struct {
-        fn add(a: std.mem.Allocator, list: *std.ArrayList(linux.pollfd), fd: i32, ev: i16) !usize {
-            for (list.items, 0..) |*item, k| {
-                if (item.fd == fd) {
-                    item.events |= ev;
-                    return k;
-                }
+        fn add(a: std.mem.Allocator, list: *std.ArrayList(linux.pollfd), map: *std.AutoHashMap(i32, usize), fd: i32, ev: i16) !usize {
+            const gop = try map.getOrPut(fd);
+            if (gop.found_existing) {
+                list.items[gop.value_ptr.*].events |= ev;
+                return gop.value_ptr.*;
             }
             const pos = list.items.len;
             try list.append(a, .{ .fd = fd, .events = ev, .revents = 0 });
+            gop.value_ptr.* = pos;
             return pos;
         }
     }.add;
 
-    for (0..rn) |i| r_idx[i] = try addFd(alloc, &pfds, try extractFd(alloc, rlist.getItem(i)), linux.POLL.IN);
-    for (0..wn) |i| w_idx[i] = try addFd(alloc, &pfds, try extractFd(alloc, wlist.getItem(i)), linux.POLL.OUT);
-    for (0..xn) |i| x_idx[i] = try addFd(alloc, &pfds, try extractFd(alloc, xlist.getItem(i)), linux.POLL.PRI);
+    for (0..rn) |i| r_idx[i] = try addFd(alloc, &pfds, &fd_map, try extractFd(alloc, rlist.getItem(i)), linux.POLL.IN);
+    for (0..wn) |i| w_idx[i] = try addFd(alloc, &pfds, &fd_map, try extractFd(alloc, wlist.getItem(i)), linux.POLL.OUT);
+    for (0..xn) |i| x_idx[i] = try addFd(alloc, &pfds, &fd_map, try extractFd(alloc, xlist.getItem(i)), linux.POLL.PRI);
 
     _ = try doPoll(pfds.items, timeout_ms);
 
@@ -169,9 +173,8 @@ const PollState = struct {
 fn getPollState(self: Dynamic) !*PollState {
     if (self.value != .dict_type) return error.TypeError;
     const raw = self.value.dict_type.get(Dynamic.initStr("_pstate")) orelse return error.ValueError;
-    const ptr: usize = @bitCast(try asI64(raw));
-    if (ptr == 0) return error.ValueError;
-    return @ptrFromInt(ptr);
+    if (raw.value != .py_obj_type or raw.value.py_obj_type == null) return error.ValueError;
+    return @ptrCast(@alignCast(raw.value.py_obj_type.?));
 }
 
 fn p_register(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) anyerror!Dynamic {
@@ -206,10 +209,7 @@ fn p_poll(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) any
     if (args.len < 1) return error.TypeError;
     const st = try getPollState(args[0]);
     const t_dyn = if (args.len > 1) args[1] else kwGet(kwargs, "timeout") orelse Dynamic.initNone();
-    const timeout_ms: i32 = if (t_dyn.isNone()) -1 else blk: {
-        const v = try asF64(t_dyn);
-        break :blk if (v < 0) -1 else @intFromFloat(@ceil(v));
-    };
+    const timeout_ms: i32 = if (t_dyn.isNone()) -1 else try secsToMs(try asF64(t_dyn), 1.0, false);
 
     var pfds = std.ArrayList(linux.pollfd).empty;
     defer pfds.deinit(alloc);
@@ -236,7 +236,7 @@ fn fn_poll(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynam
     st.* = .{ .map = std.AutoHashMap(i32, i16).init(heap) };
     const d = Dynamic.initDict(heap);
     putRaw(d, "__bind_methods__", Dynamic.initBool(true));
-    putRaw(d, "_pstate", Dynamic.initInt(@bitCast(@intFromPtr(st))));
+    putRaw(d, "_pstate", Dynamic.initObject(st));
     putFn(d, "register", p_register);
     putFn(d, "modify", p_modify);
     putFn(d, "unregister", p_unregister);
@@ -247,9 +247,7 @@ fn fn_poll(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynam
 fn getEpFd(self: Dynamic) !i32 {
     if (self.value != .dict_type) return error.TypeError;
     const fd_d = self.value.dict_type.get(Dynamic.initStr("_epfd")) orelse return error.ValueError;
-    const fd: i32 = @intCast(try asI64(fd_d));
-    if (fd < 0) return error.ValueError;
-    return fd;
+    return try checkFd(try asI64(fd_d));
 }
 
 fn ep_fileno(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
@@ -260,8 +258,8 @@ fn ep_fileno(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!
 fn ep_close(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
     if (args.len < 1 or args[0].value != .dict_type) return error.TypeError;
     if (args[0].value.dict_type.get(Dynamic.initStr("_epfd"))) |fd_d| {
-        const fd: i32 = @intCast(asI64(fd_d) catch -1);
-        if (fd >= 0) _ = linux.close(fd);
+        const fd_i = asI64(fd_d) catch -1;
+        if (fd_i >= 0 and fd_i <= std.math.maxInt(i32)) _ = linux.close(@intCast(fd_i));
     }
     putRaw(args[0], "_epfd", Dynamic.initInt(-1));
     putRaw(args[0], "closed", Dynamic.initBool(true));
@@ -302,10 +300,7 @@ fn ep_poll(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) an
     const epfd = try getEpFd(args[0]);
     const t_dyn = if (args.len > 1) args[1] else kwGet(kwargs, "timeout") orelse Dynamic.initNone();
     const max_d = if (args.len > 2) args[2] else kwGet(kwargs, "maxevents") orelse Dynamic.initInt(-1);
-    const timeout_ms: i32 = if (t_dyn.isNone()) -1 else blk: {
-        const secs = try asF64(t_dyn);
-        break :blk if (secs < 0.0) -1 else @intFromFloat(@ceil(secs * 1000.0));
-    };
+    const timeout_ms: i32 = if (t_dyn.isNone()) -1 else try secsToMs(try asF64(t_dyn), 1000.0, false);
     const max_i = try asI64(max_d);
     const max_ev: usize = if (max_i <= 0) 256 else @intCast(@min(max_i, 4096));
     const evs = try alloc.alloc(linux.epoll_event, max_ev);
@@ -345,8 +340,9 @@ fn ep_exit(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerro
 
 fn fn_epoll(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
     const rc = linux.epoll_create1(0x80000);
-    if (@as(isize, @bitCast(rc)) < 0) return error.OSError;
-    const epfd: i32 = @intCast(rc);
+    const rc_i: isize = @bitCast(rc);
+    if (rc_i < 0 or rc_i > std.math.maxInt(i32)) return error.OSError;
+    const epfd: i32 = @intCast(rc_i);
     const heap = std.heap.c_allocator;
     const d = Dynamic.initDict(heap);
     putRaw(d, "__bind_methods__", Dynamic.initBool(true));

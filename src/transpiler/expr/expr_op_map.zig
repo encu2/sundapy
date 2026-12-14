@@ -3,7 +3,9 @@ const std = @import("std");
 pub fn mapOpToMethod(op: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, op, "+")) return "add";
     if (std.mem.eql(u8, op, "-")) return "sub";
-    if (std.mem.eql(u8, op, "*")) return "mul";
+    if (std.mem.eql(u8, op, "*") or std.mem.eql(u8, op, "mul")) return "mul";
+    if (std.mem.eql(u8, op, "@")) return "matmul";
+    if (std.mem.eql(u8, op, "@=")) return "imatmul";
     if (std.mem.eql(u8, op, "/")) return "div";
     if (std.mem.eql(u8, op, "//")) return "floorDiv";
     if (std.mem.eql(u8, op, "%")) return "mod";

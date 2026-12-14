@@ -36,7 +36,8 @@ const RU_FIELDS = [16][]const u8{
 inline fn asI64(d: Dynamic) !i64 {
     return switch (d.value) {
         .i64_type => |v| v, .i32_type => |v| v, .i16_type => |v| v, .i8_type => |v| v,
-        .u64_type => |v| @intCast(v), .u32_type => |v| v, .u16_type => |v| v, .u8_type => |v| v,
+        .u64_type => |v| if (v <= std.math.maxInt(i64)) @intCast(v) else error.Overflow,
+        .u32_type => |v| v, .u16_type => |v| v, .u8_type => |v| v,
         .bool_type => |v| if (v) 1 else 0,
         else => error.TypeError,
     };
@@ -46,7 +47,8 @@ inline fn putRaw(d: Dynamic, key: []const u8, val: Dynamic) void {
     d.value.dict_type.put(Dynamic.initStr(key), val) catch {};
 }
 
-fn ru_len(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+fn ru_len(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+    if (args.len < 1 or args[0].value != .dict_type) return error.TypeError;
     return Dynamic.initInt(16);
 }
 
@@ -144,6 +146,7 @@ fn fn_setrlimit(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerr
 fn fn_prlimit(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) anyerror!Dynamic {
     if (args.len < 2) return error.TypeError;
     const pid = try asI64(args[0]);
+    if (pid < 0 or pid > std.math.maxInt(i32)) return error.ValueError;
     const res = try asI64(args[1]);
     if (res < 0 or res > 15) return error.ValueError;
     const lim_opt: ?Dynamic = if (args.len > 2) args[2] else if (kwargs) |kw| (if (kw.value == .dict_type) kw.value.dict_type.get(Dynamic.initStr("limits")) else null) else null;
@@ -159,6 +162,7 @@ fn fn_prlimit(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic)
     const s_rc = @as(isize, @bitCast(rc));
     if (s_rc < 0) {
         if (-s_rc == 22) return error.ValueError;
+        if (-s_rc == 1) return error.PermissionError;
         return error.OSError;
     }
     const items = [_]Dynamic{ Dynamic.initInt(fromRlim(old.cur)), Dynamic.initInt(fromRlim(old.max)) };
@@ -166,7 +170,7 @@ fn fn_prlimit(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic)
 }
 
 fn fn_getpagesize(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    return Dynamic.initInt(4096);
+    return Dynamic.initInt(@intCast(std.heap.pageSize()));
 }
 
 pub fn builtin_getattr(attr: []const u8) Dynamic {

@@ -1,4 +1,6 @@
 const std = @import("std");
+const arena_rt = @import("datatype/arena.zig");
+const sync = @import("gpu_sync.zig");
 
 // ============================================================================
 // High-Performance Persistent Worker Pool with Cache-Line Alignment
@@ -7,25 +9,19 @@ const std = @import("std");
 pub const MAX_WORKERS: usize = 32;
 pub const TaskFn = *const fn (?*anyopaque) void;
 
-// 64-byte aligned slot to eliminate false sharing between CPU cores
+// Cache-line aligned slot to eliminate false sharing between CPU cores
 pub const WorkerSlot = struct {
-    has_work: std.atomic.Value(u32) align(64) = std.atomic.Value(u32).init(0),
+    has_work: std.atomic.Value(u32) align(std.atomic.cache_line) = std.atomic.Value(u32).init(0),
     task_fn: ?TaskFn = null,
     task_arg: ?*anyopaque = null,
 };
 
-extern "c" fn syscall(number: c_long, ...) c_long;
-
-const SYS_futex: c_long = 202;
-const FUTEX_WAIT_PRIVATE: c_long = 0 | 128;
-const FUTEX_WAKE_PRIVATE: c_long = 1 | 128;
-
 fn futexWait(val_ptr: *const std.atomic.Value(u32), expected: u32) void {
-    _ = syscall(SYS_futex, @as(c_long, @intCast(@intFromPtr(val_ptr))), FUTEX_WAIT_PRIVATE, @as(c_long, @intCast(expected)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
+    sync.futexWait(val_ptr, expected);
 }
 
 fn futexWake(val_ptr: *const std.atomic.Value(u32)) void {
-    _ = syscall(SYS_futex, @as(c_long, @intCast(@intFromPtr(val_ptr))), FUTEX_WAKE_PRIVATE, @as(c_long, 1), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
+    sync.futexWakeOne(val_ptr);
 }
 
 const ZeroTask = struct {
@@ -41,14 +37,15 @@ fn zeroWorkerTask(arg: ?*anyopaque) void {
 }
 
 pub const WorkerPool = struct {
-    slots: [MAX_WORKERS]WorkerSlot = [_]WorkerSlot{.{}} ** MAX_WORKERS,
-    workers: [MAX_WORKERS]?std.Thread = [_]?std.Thread{null} ** MAX_WORKERS,
+    slots: [MAX_WORKERS]WorkerSlot = @splat(.{}),
+    workers: [MAX_WORKERS]?std.Thread = @splat(null),
     num_workers: usize = 0,
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     remaining_tasks: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     is_init: bool = false,
 
     fn workerLoop(self: *WorkerPool, id: usize) void {
+        defer arena_rt.deinitThreadArenas();
         while (self.running.load(.acquire)) {
             while (self.slots[id].has_work.load(.acquire) == 0) {
                 if (!self.running.load(.acquire)) return;
@@ -62,7 +59,7 @@ pub const WorkerPool = struct {
             self.slots[id].task_fn = null;
             self.slots[id].task_arg = null;
             self.slots[id].has_work.store(0, .release);
-            const prev = self.remaining_tasks.fetchSub(1, .release);
+            const prev = self.remaining_tasks.fetchSub(1, .acq_rel);
             if (prev <= 1) {
                 futexWake(&self.remaining_tasks);
             }
@@ -76,11 +73,28 @@ pub const WorkerPool = struct {
         self.running.store(true, .release);
         self.remaining_tasks.store(0, .release);
 
+        // Background threads only handle tasks 0..num_workers-2; calling thread runs the last task
+        const bg_count = self.num_workers - 1;
         for (0..self.num_workers) |i| {
             self.slots[i].has_work = std.atomic.Value(u32).init(0);
+            self.workers[i] = null;
         }
 
-        for (0..self.num_workers) |i| {
+        errdefer {
+            self.running.store(false, .release);
+            for (0..bg_count) |j| {
+                self.slots[j].has_work.store(1, .release);
+                futexWake(&self.slots[j].has_work);
+            }
+            for (0..bg_count) |j| {
+                if (self.workers[j]) |t| {
+                    t.join();
+                    self.workers[j] = null;
+                }
+            }
+        }
+
+        for (0..bg_count) |i| {
             self.workers[i] = try std.Thread.spawn(.{}, workerLoop, .{ self, i });
         }
         self.is_init = true;
@@ -109,15 +123,11 @@ pub const WorkerPool = struct {
         // Main thread executes the last task immediately, avoiding idle spinning
         funcs[bg_tasks](args[bg_tasks]);
 
-        // Wait for background worker threads
-        var spins: usize = 0;
-        while (self.remaining_tasks.load(.acquire) > 0) {
-            if (spins < 64) {
-                std.atomic.spinLoopHint();
-                spins += 1;
-            } else {
-                futexWait(&self.remaining_tasks, self.remaining_tasks.load(.acquire));
-            }
+        // Wait for background worker threads via kernel futex (zero busy-spin)
+        while (true) {
+            const rem = self.remaining_tasks.load(.acquire);
+            if (rem == 0) break;
+            futexWait(&self.remaining_tasks, rem);
         }
     }
 
@@ -131,6 +141,7 @@ pub const WorkerPool = struct {
         for (0..self.num_workers) |i| {
             if (self.workers[i]) |t| {
                 t.join();
+                self.workers[i] = null;
             }
         }
         self.is_init = false;
@@ -145,6 +156,10 @@ pub const WorkerPool = struct {
 
         const n = self.num_workers;
         const chunk_size = (byte_count / n) & ~@as(usize, 63); // 64-byte cache-line aligned chunks
+        if (chunk_size == 0) {
+            @memset(ptr[0..byte_count], 0);
+            return;
+        }
         var tasks: [MAX_WORKERS]ZeroTask = undefined;
         var funcs: [MAX_WORKERS]TaskFn = undefined;
         var args: [MAX_WORKERS]?*anyopaque = undefined;
@@ -162,11 +177,18 @@ pub const WorkerPool = struct {
 
 var global_pool: WorkerPool = .{};
 var global_pool_initialized: bool = false;
+var global_pool_mtx: sync.FutexMutex = .{};
 
 pub fn getGlobalPool() *WorkerPool {
-    if (!global_pool_initialized) {
-        global_pool.init() catch {};
-        global_pool_initialized = true;
+    if (!@atomicLoad(bool, &global_pool_initialized, .acquire)) {
+        global_pool_mtx.lock();
+        defer global_pool_mtx.unlock();
+        if (!global_pool_initialized) {
+            global_pool.init() catch {
+                global_pool.num_workers = 1;
+            };
+            @atomicStore(bool, &global_pool_initialized, true, .release);
+        }
     }
     return &global_pool;
 }
@@ -185,8 +207,9 @@ pub fn pool_parallel_zero(buf_dyn: @import("datatype/dynamic.zig").Dynamic) anye
     const gpu_types = @import("datatype/gpu_types.zig");
     const buf: *gpu_types.GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
     const pool = getGlobalPool();
+    const byte_len = std.math.mul(usize, buf.data.len, @sizeOf(f32)) catch return error.Overflow;
     const raw_ptr: [*]u8 = @ptrCast(buf.data.ptr);
-    pool.parallelZero(raw_ptr, buf.size * buf.dtype.sizeOf());
+    pool.parallelZero(raw_ptr, byte_len);
     return @import("datatype/dynamic.zig").Dynamic.initNone();
 }
 

@@ -94,8 +94,9 @@ pub fn launchInternal(allocator_mem: std.mem.Allocator, kernel_fn: Dynamic, gx: 
         }
     }
 
-    const total_blocks = gx * gy * gz;
-    if (total_blocks == 0) return Dynamic.initNone();
+    const total_xy = std.math.mul(usize, gx, gy) catch return error.Overflow;
+    const total_blocks = std.math.mul(usize, total_xy, gz) catch return error.Overflow;
+    if (total_blocks == 0 or bx == 0 or by == 0 or bz == 0) return Dynamic.initNone();
 
     const global_pool = pool.getGlobalPool();
     const num_workers = global_pool.num_workers;
@@ -217,7 +218,8 @@ pub fn parallel_for(start_dyn: Dynamic, end_dyn: Dynamic, func: Dynamic) anyerro
     const end: i64 = end_dyn.value.i64_type;
     if (start >= end) return Dynamic.initNone();
 
-    const total: usize = @intCast(end - start);
+    const span_u64: u64 = @as(u64, @intCast(end -% start));
+    const total: usize = std.math.cast(usize, span_u64) orelse return error.Overflow;
     const global_pool = pool.getGlobalPool();
     const num_workers = global_pool.num_workers;
     const num_threads = @min(total, @max(1, num_workers));
@@ -231,12 +233,14 @@ pub fn parallel_for(start_dyn: Dynamic, end_dyn: Dynamic, func: Dynamic) anyerro
         var args_ptr: [pool.MAX_WORKERS]?*anyopaque = undefined;
 
         const chunk = (total + num_threads - 1) / num_threads;
+        const chunk_i64: i64 = std.math.cast(i64, chunk) orelse std.math.maxInt(i64);
         var s: i64 = start;
         var count: usize = 0;
 
         for (0..num_threads) |i| {
             if (s >= end) break;
-            const e = @min(end, s + @as(i64, @intCast(chunk)));
+            const e_cand = std.math.add(i64, s, chunk_i64) catch std.math.maxInt(i64);
+            const e = @min(end, e_cand);
             payloads[i] = ParForPayload{ .func = func, .start_idx = s, .end_idx = e };
             funcs[i] = parForTaskWrapper;
             args_ptr[i] = &payloads[i];

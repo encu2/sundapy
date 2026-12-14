@@ -2,9 +2,11 @@ const std = @import("std");
 const Dynamic = @import("datatype/dynamic.zig").Dynamic;
 
 pub fn default_timer() f64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) / 1e9;
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const io = threaded.io();
+    const ts = std.Io.Clock.Timestamp.now(io, .awake);
+    const ns = ts.raw.nanoseconds;
+    return @as(f64, @floatFromInt(ns)) / 1e9;
 }
 
 pub const Timer = struct {
@@ -39,7 +41,7 @@ pub const Timer = struct {
         }
 
         const is_callable = self.stmt.isFunction() or self.stmt.value == .py_obj_type;
-        const count = if (number > 0) @as(usize, @intCast(number)) else 1;
+        const count: usize = if (number > 0) (std.math.cast(usize, number) orelse std.math.maxInt(usize)) else 1;
 
         const t0 = self.getNow();
         var i: usize = 0;
@@ -58,14 +60,14 @@ pub const Timer = struct {
     }
 
     pub fn repeat(self: *Timer, rep_count: i64, number: i64) Dynamic {
-        const reps = if (rep_count > 0) @as(usize, @intCast(rep_count)) else 5;
+        const reps: usize = if (rep_count > 0) (std.math.cast(usize, rep_count) orelse std.math.maxInt(usize)) else 5;
         var list = std.ArrayList(Dynamic).empty;
         var i: usize = 0;
         while (i < reps) : (i += 1) {
             const val = self.timeit(number);
             list.append(self.alloc, Dynamic.initFloat(val)) catch {};
         }
-        return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+        return Dynamic.initList(list);
     }
 
     pub fn autorange(self: *Timer) Dynamic {
@@ -85,7 +87,7 @@ pub const Timer = struct {
     }
 };
 
-var last_timer: ?*Timer = null;
+var last_timer: std.atomic.Value(?*Timer) = .init(null);
 
 fn resolveTimer(args: []const Dynamic) ?*Timer {
     if (args.len > 0 and args[0].value == .dict_type) {
@@ -95,7 +97,7 @@ fn resolveTimer(args: []const Dynamic) ?*Timer {
             }
         }
     }
-    return last_timer;
+    return last_timer.load(.acquire);
 }
 
 fn dyn_timer_timeit(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
@@ -120,9 +122,9 @@ fn dyn_timer_autorange(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic)
 
 pub fn createTimer(stmt: Dynamic, setup: Dynamic, timer: ?Dynamic) Dynamic {
     const alloc = std.heap.c_allocator;
-    const t = alloc.create(Timer) catch unreachable;
+    const t = alloc.create(Timer) catch return Dynamic.initNone();
     t.* = Timer.init(alloc, stmt, setup, timer);
-    last_timer = t;
+    last_timer.store(t, .release);
 
     var d = Dynamic.initDict(alloc);
     _ = d.dictSet(Dynamic.initStr("timeit"), Dynamic{ .value = .{ .func_type_slice = dyn_timer_timeit } }) catch {};
@@ -177,6 +179,8 @@ pub fn builtin_getattr(attr: []const u8) Dynamic {
     if (std.mem.eql(u8, attr, "timeit")) return Dynamic{ .value = .{ .func_type_slice = dyn_timeit } };
     if (std.mem.eql(u8, attr, "repeat")) return Dynamic{ .value = .{ .func_type_slice = dyn_repeat } };
     if (std.mem.eql(u8, attr, "Timer")) return Dynamic{ .value = .{ .func_type_slice = dyn_Timer_class } };
+    if (std.mem.eql(u8, attr, "pmc_measure")) return @import("profiling.zig").builtin_getattr("pmc_measure");
+    if (std.mem.eql(u8, attr, "pmc_cycles")) return @import("profiling.zig").builtin_getattr("read_cycles");
     return Dynamic.initNone();
 }
 

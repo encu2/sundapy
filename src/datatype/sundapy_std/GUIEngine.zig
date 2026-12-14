@@ -12,6 +12,10 @@ pub const pool = @import("gui_pool.zig");
 pub const primitives = @import("gui_primitives.zig");
 pub const surface = @import("gui_surface.zig");
 pub const compress = @import("gui_compress.zig");
+pub const sdf = @import("gui_sdf.zig");
+pub const text_msdf = @import("gui_text_msdf.zig");
+pub const layout = @import("gui_layout.zig");
+pub const input_events = @import("gui_input.zig");
 
 pub const name = Dynamic.initStr("GUIEngine");
 
@@ -76,6 +80,16 @@ pub fn scene_clear(r_dyn: Dynamic, g_dyn: Dynamic, b_dyn: Dynamic) anyerror!Dyna
     return Dynamic.initNone();
 }
 
+inline fn clampI16(v: i64) i16 {
+    return @intCast(std.math.clamp(v, std.math.minInt(i16), std.math.maxInt(i16)));
+}
+inline fn clampU16(v: i64) u16 {
+    return @intCast(std.math.clamp(v, 0, std.math.maxInt(u16)));
+}
+inline fn clampI32(v: i64) i32 {
+    return @intCast(std.math.clamp(v, std.math.minInt(i32), std.math.maxInt(i32)));
+}
+
 pub fn scene_draw_rect(
     x_dyn: Dynamic,
     y_dyn: Dynamic,
@@ -86,10 +100,10 @@ pub fn scene_draw_rect(
     b_dyn: Dynamic,
     fill_dyn: Dynamic,
 ) anyerror!Dynamic {
-    const x: i16 = if (x_dyn.value == .i64_type) @intCast(x_dyn.value.i64_type) else 0;
-    const y: i16 = if (y_dyn.value == .i64_type) @intCast(y_dyn.value.i64_type) else 0;
-    const w: u16 = if (w_dyn.value == .i64_type) @intCast(@max(0, w_dyn.value.i64_type)) else 10;
-    const h: u16 = if (h_dyn.value == .i64_type) @intCast(@max(0, h_dyn.value.i64_type)) else 10;
+    const x: i16 = if (x_dyn.value == .i64_type) clampI16(x_dyn.value.i64_type) else 0;
+    const y: i16 = if (y_dyn.value == .i64_type) clampI16(y_dyn.value.i64_type) else 0;
+    const w: u16 = if (w_dyn.value == .i64_type) clampU16(w_dyn.value.i64_type) else 10;
+    const h: u16 = if (h_dyn.value == .i64_type) clampU16(h_dyn.value.i64_type) else 10;
     const r: u8 = if (r_dyn.value == .i64_type) @intCast(@max(0, @min(255, r_dyn.value.i64_type))) else 255;
     const g: u8 = if (g_dyn.value == .i64_type) @intCast(@max(0, @min(255, g_dyn.value.i64_type))) else 255;
     const b: u8 = if (b_dyn.value == .i64_type) @intCast(@max(0, @min(255, b_dyn.value.i64_type))) else 255;
@@ -116,10 +130,10 @@ pub fn scene_draw_line(
     g_dyn: Dynamic,
     b_dyn: Dynamic,
 ) anyerror!Dynamic {
-    const x0: i16 = if (x0_dyn.value == .i64_type) @intCast(x0_dyn.value.i64_type) else 0;
-    const y0: i16 = if (y0_dyn.value == .i64_type) @intCast(y0_dyn.value.i64_type) else 0;
-    const x1: i16 = if (x1_dyn.value == .i64_type) @intCast(x1_dyn.value.i64_type) else 0;
-    const y1: i16 = if (y1_dyn.value == .i64_type) @intCast(y1_dyn.value.i64_type) else 0;
+    const x0: i16 = if (x0_dyn.value == .i64_type) clampI16(x0_dyn.value.i64_type) else 0;
+    const y0: i16 = if (y0_dyn.value == .i64_type) clampI16(y0_dyn.value.i64_type) else 0;
+    const x1: i16 = if (x1_dyn.value == .i64_type) clampI16(x1_dyn.value.i64_type) else 0;
+    const y1: i16 = if (y1_dyn.value == .i64_type) clampI16(y1_dyn.value.i64_type) else 0;
     const r: u8 = if (r_dyn.value == .i64_type) @intCast(@max(0, @min(255, r_dyn.value.i64_type))) else 255;
     const g: u8 = if (g_dyn.value == .i64_type) @intCast(@max(0, @min(255, g_dyn.value.i64_type))) else 255;
     const b: u8 = if (b_dyn.value == .i64_type) @intCast(@max(0, @min(255, b_dyn.value.i64_type))) else 255;
@@ -144,10 +158,10 @@ pub fn scene_draw_text(
     g_dyn: Dynamic,
     b_dyn: Dynamic,
 ) anyerror!Dynamic {
-    const x: i16 = if (x_dyn.value == .i64_type) @intCast(x_dyn.value.i64_type) else 0;
-    const y: i16 = if (y_dyn.value == .i64_type) @intCast(y_dyn.value.i64_type) else 0;
+    const x: i16 = if (x_dyn.value == .i64_type) clampI16(x_dyn.value.i64_type) else 0;
+    const y: i16 = if (y_dyn.value == .i64_type) clampI16(y_dyn.value.i64_type) else 0;
     const text = if (text_dyn.value == .str_type) text_dyn.value.str_type else "";
-    const scale: u8 = if (scale_dyn.value == .i64_type) @intCast(@max(1, scale_dyn.value.i64_type)) else 1;
+    const scale: u8 = if (scale_dyn.value == .i64_type) @intCast(std.math.clamp(scale_dyn.value.i64_type, 1, 255)) else 1;
     const r: u8 = if (r_dyn.value == .i64_type) @intCast(@max(0, @min(255, r_dyn.value.i64_type))) else 255;
     const g: u8 = if (g_dyn.value == .i64_type) @intCast(@max(0, @min(255, g_dyn.value.i64_type))) else 255;
     const b: u8 = if (b_dyn.value == .i64_type) @intCast(@max(0, @min(255, b_dyn.value.i64_type))) else 255;
@@ -165,10 +179,10 @@ pub fn scene_draw_text_slice(alloc: std.mem.Allocator, args: []const Dynamic, kw
 }
 
 pub fn scene_set_clip(x_dyn: Dynamic, y_dyn: Dynamic, w_dyn: Dynamic, h_dyn: Dynamic) anyerror!Dynamic {
-    const x: i32 = if (x_dyn.value == .i64_type) @intCast(x_dyn.value.i64_type) else 0;
-    const y: i32 = if (y_dyn.value == .i64_type) @intCast(y_dyn.value.i64_type) else 0;
-    const w: i32 = if (w_dyn.value == .i64_type) @intCast(w_dyn.value.i64_type) else 0;
-    const h: i32 = if (h_dyn.value == .i64_type) @intCast(h_dyn.value.i64_type) else 0;
+    const x: i32 = if (x_dyn.value == .i64_type) clampI32(x_dyn.value.i64_type) else 0;
+    const y: i32 = if (y_dyn.value == .i64_type) clampI32(y_dyn.value.i64_type) else 0;
+    const w: i32 = if (w_dyn.value == .i64_type) clampI32(w_dyn.value.i64_type) else 0;
+    const h: i32 = if (h_dyn.value == .i64_type) clampI32(h_dyn.value.i64_type) else 0;
     pool.getGlobalScene().setClipRect(x, y, w, h);
     return Dynamic.initNone();
 }
@@ -181,8 +195,8 @@ pub fn scene_reset_clip() anyerror!Dynamic {
 pub fn render_scene(buf_dyn: Dynamic, w_dyn: Dynamic, h_dyn: Dynamic) anyerror!Dynamic {
     if (buf_dyn.value != .gpu_buffer_type) return Dynamic.initNone();
     const buf: *primitives.GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
-    const w: usize = if (w_dyn.value == .i64_type) @intCast(w_dyn.value.i64_type) else 256;
-    const h: usize = if (h_dyn.value == .i64_type) @intCast(h_dyn.value.i64_type) else 240;
+    const w: usize = if (w_dyn.value == .i64_type) @intCast(std.math.clamp(w_dyn.value.i64_type, 1, 16384)) else 256;
+    const h: usize = if (h_dyn.value == .i64_type) @intCast(std.math.clamp(h_dyn.value.i64_type, 1, 16384)) else 240;
 
     pool.getGlobalScene().render(buf, w, h);
     return Dynamic.initNone();
@@ -191,7 +205,7 @@ pub fn render_scene(buf_dyn: Dynamic, w_dyn: Dynamic, h_dyn: Dynamic) anyerror!D
 pub fn get_memory_stats() anyerror!Dynamic {
     const sc = pool.getGlobalScene();
     const rep = sc.pool.getMemoryReport();
-    var d = Dynamic.initDict(std.heap.c_allocator);
+    var d = try Dynamic.tryInitDict(@import("datatype/arena.zig").alloc);
     try d.value.dict_type.put(Dynamic.initStr("pool_capacity"), Dynamic.initInt(@intCast(rep.capacity)));
     try d.value.dict_type.put(Dynamic.initStr("pool_used"), Dynamic.initInt(@intCast(rep.used)));
     try d.value.dict_type.put(Dynamic.initStr("pool_peak"), Dynamic.initInt(@intCast(rep.peak)));
@@ -248,7 +262,7 @@ pub fn compress_ratio_slice(alloc: std.mem.Allocator, args: []const Dynamic, kwa
 pub fn get_surface_stats(surf_dyn: Dynamic) anyerror!Dynamic {
     if (surf_dyn.value != .gpu_buffer_type) return error.TypeError;
     const buf: *GpuBuffer = @ptrCast(@alignCast(surf_dyn.value.gpu_buffer_type));
-    var d = Dynamic.initDict(std.heap.c_allocator);
+    var d = try Dynamic.tryInitDict(@import("datatype/arena.zig").alloc);
     const bytes = buf.size * buf.dtype.sizeOf();
     const mb: f32 = @as(f32, @floatFromInt(bytes)) / (1024.0 * 1024.0);
     try d.value.dict_type.put(Dynamic.initStr("size"), Dynamic.initInt(@intCast(buf.size)));
@@ -314,6 +328,16 @@ pub fn builtin_getattr(attr: []const u8) anyerror!Dynamic {
     if (std.mem.eql(u8, attr, "get_memory_stats")) return Dynamic{ .value = .{ .func_type_slice = get_memory_stats_slice } };
     if (std.mem.eql(u8, attr, "render_game_scene")) return Dynamic{ .value = .{ .func_type_slice = render_game_scene } };
     if (std.mem.eql(u8, attr, "render_mario_frame")) return Dynamic{ .value = .{ .func_type_slice = render_mario_frame } };
+    if (std.mem.eql(u8, attr, "sdf_begin")) return dynamic.toDynamicFunc(sdf.sdf_begin);
+    if (std.mem.eql(u8, attr, "sdf_render_to_buffer")) return dynamic.toDynamicFunc(sdf.sdf_render_to_buffer);
+    if (std.mem.eql(u8, attr, "layout_reset")) return dynamic.toDynamicFunc(layout.layout_reset);
+    if (std.mem.eql(u8, attr, "layout_add_box")) return dynamic.toDynamicFunc(layout.layout_add_box);
+    if (std.mem.eql(u8, attr, "layout_compute")) return dynamic.toDynamicFunc(layout.layout_compute);
+    if (std.mem.eql(u8, attr, "layout_get_rect")) return dynamic.toDynamicFunc(layout.layout_get_rect);
+    if (std.mem.eql(u8, attr, "measure_utf8_text")) return dynamic.toDynamicFunc(text_msdf.measure_utf8_text);
+    if (std.mem.eql(u8, attr, "get_mouse_state")) return dynamic.toDynamicFunc(input_events.get_mouse_state);
+    if (std.mem.eql(u8, attr, "set_clipboard")) return dynamic.toDynamicFunc(input_events.set_clipboard);
+    if (std.mem.eql(u8, attr, "get_clipboard")) return dynamic.toDynamicFunc(input_events.get_clipboard);
     return error.AttributeError;
 }
 

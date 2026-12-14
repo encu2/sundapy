@@ -2,61 +2,91 @@ const std = @import("std");
 const dynamic = @import("datatype/dynamic.zig");
 const Dynamic = dynamic.Dynamic;
 
-pub fn getEntropy(buf: []u8) void {
+pub fn tryGetEntropy(buf: []u8) anyerror!void {
     if (buf.len == 0) return;
     var written: usize = 0;
     while (written < buf.len) {
         const rc = std.os.linux.getrandom(buf.ptr + written, buf.len - written, 0);
-        const signed_rc = @as(isize, @bitCast(rc));
-        if (signed_rc > 0) {
-            written += @intCast(signed_rc);
-        } else {
-            // Fallback to /dev/urandom
-            const fd = std.os.linux.open("/dev/urandom", .{}, 0);
-            if (@as(isize, @bitCast(fd)) >= 0) {
-                const ifd: i32 = @intCast(fd);
-                defer _ = std.os.linux.close(ifd);
-                const r = std.os.linux.read(ifd, buf.ptr + written, buf.len - written);
-                const signed_r = @as(isize, @bitCast(r));
-                if (signed_r > 0) {
-                    written += @intCast(signed_r);
-                    continue;
-                }
-            }
-            // In worst-case fallback, mix clock nanoseconds
-            var ts: std.os.linux.timespec = undefined;
-            _ = std.os.linux.clock_gettime(.REALTIME, &ts);
-            var seed = @as(u64, @bitCast(@as(i64, ts.sec) * 1000000000 + @as(i64, ts.nsec)));
-            for (buf[written..]) |*b| {
-                seed ^= (seed << 13);
-                seed ^= (seed >> 7);
-                seed ^= (seed << 17);
-                b.* = @truncate(seed);
-            }
-            break;
+        const err = std.os.linux.errno(rc);
+        if (err == .SUCCESS) {
+            if (rc == 0) break;
+            written += rc;
+            continue;
         }
+        if (err == .INTR or err == .AGAIN) continue;
+        break;
+    }
+    if (written == buf.len) return;
+
+    const fd: i32 = blk: {
+        while (true) {
+            const rc = std.os.linux.open("/dev/urandom", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+            const err = std.os.linux.errno(rc);
+            if (err == .INTR) continue;
+            if (err == .SUCCESS) break :blk @intCast(rc);
+            return error.OSError;
+        }
+    };
+    defer _ = std.os.linux.close(fd);
+
+    while (written < buf.len) {
+        const rc = std.os.linux.read(fd, buf.ptr + written, buf.len - written);
+        const err = std.os.linux.errno(rc);
+        if (err == .SUCCESS) {
+            if (rc == 0) return error.OSError;
+            written += rc;
+            continue;
+        }
+        if (err == .INTR or err == .AGAIN) continue;
+        return error.OSError;
     }
 }
 
-fn internal_token_bytes(nbytes_arg: anytype) Dynamic {
+pub fn getEntropy(buf: []u8) void {
+    tryGetEntropy(buf) catch {
+        var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        var state: u64 = @as(u64, @bitCast(@as(i64, @intCast(ts.sec)))) ^
+            (@as(u64, @bitCast(@as(i64, @intCast(ts.nsec)))) << 17) ^
+            @intFromPtr(buf.ptr);
+        for (buf) |*b| {
+            state = state *% 6364136223846793005 +% 1442695040888963407;
+            b.* = @truncate(state >> 33);
+        }
+    };
+}
+
+fn parseTokenCount(nbytes_arg: anytype) !usize {
     const dyn = Dynamic.fromAny(nbytes_arg);
-    const count: usize = if (dyn.value == .i64_type) @intCast(@max(0, dyn.value.i64_type)) else 32;
+    if (dyn.value == .none_type) return 32;
+    if (dyn.value != .i64_type) return error.TypeError;
+    const n = dyn.value.i64_type;
+    if (n < 0) return error.ValueError;
+    return std.math.cast(usize, n) orelse error.OverflowError;
+}
+
+fn internal_token_bytes(nbytes_arg: anytype) !Dynamic {
+    const count = try parseTokenCount(nbytes_arg);
     const alloc = std.heap.c_allocator;
-    const buf = alloc.alloc(u8, count) catch unreachable;
+    const buf = try alloc.alloc(u8, count);
+    errdefer alloc.free(buf);
     getEntropy(buf);
     return Dynamic{ .value = .{ .bytes_type = buf } };
 }
 
-fn internal_token_hex(nbytes_arg: anytype) Dynamic {
-    const dyn = Dynamic.fromAny(nbytes_arg);
-    const count: usize = if (dyn.value == .i64_type) @intCast(@max(0, dyn.value.i64_type)) else 32;
+fn internal_token_hex(nbytes_arg: anytype) !Dynamic {
+    const count = try parseTokenCount(nbytes_arg);
+    const hex_len = std.math.mul(usize, count, 2) catch return error.OverflowError;
     const alloc = std.heap.c_allocator;
-    const raw = alloc.alloc(u8, count) catch unreachable;
-    defer alloc.free(raw);
+    const raw = try alloc.alloc(u8, count);
+    defer {
+        std.crypto.secureZero(u8, raw);
+        alloc.free(raw);
+    }
     getEntropy(raw);
 
     const hex_chars = "0123456789abcdef";
-    const hex_str = alloc.alloc(u8, count * 2) catch unreachable;
+    const hex_str = try alloc.alloc(u8, hex_len);
     for (raw, 0..) |byte, i| {
         hex_str[i * 2] = hex_chars[byte >> 4];
         hex_str[i * 2 + 1] = hex_chars[byte & 0x0f];
@@ -64,17 +94,23 @@ fn internal_token_hex(nbytes_arg: anytype) Dynamic {
     return Dynamic.initStr(hex_str);
 }
 
-fn internal_token_urlsafe(nbytes_arg: anytype) Dynamic {
-    const dyn = Dynamic.fromAny(nbytes_arg);
-    const count: usize = if (dyn.value == .i64_type) @intCast(@max(0, dyn.value.i64_type)) else 32;
+fn internal_token_urlsafe(nbytes_arg: anytype) !Dynamic {
+    const count = try parseTokenCount(nbytes_arg);
+    const rem_mod = count % 3;
+    const rem_out: usize = if (rem_mod == 0) 0 else rem_mod + 1;
+    const groups_out = std.math.mul(usize, count / 3, 4) catch return error.OverflowError;
+    const out_len = std.math.add(usize, groups_out, rem_out) catch return error.OverflowError;
+
     const alloc = std.heap.c_allocator;
-    const raw = alloc.alloc(u8, count) catch unreachable;
-    defer alloc.free(raw);
+    const raw = try alloc.alloc(u8, count);
+    defer {
+        std.crypto.secureZero(u8, raw);
+        alloc.free(raw);
+    }
     getEntropy(raw);
 
     const b64_table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    const out_len = (count * 4 + 2) / 3;
-    const out = alloc.alloc(u8, out_len) catch unreachable;
+    const out = try alloc.alloc(u8, out_len);
 
     var in_idx: usize = 0;
     var out_idx: usize = 0;
@@ -112,8 +148,9 @@ pub fn randbelow(n_arg: anytype) anyerror!Dynamic {
     const un = @as(u64, @intCast(n));
     // Rejection sampling for uniform distribution without modulo bias
     const threshold = (0 -% un) % un;
+    var raw_bytes: [8]u8 = undefined;
+    defer std.crypto.secureZero(u8, &raw_bytes);
     while (true) {
-        var raw_bytes: [8]u8 = undefined;
         getEntropy(&raw_bytes);
         const r = std.mem.readInt(u64, &raw_bytes, .little);
         if (r >= threshold) {
@@ -140,6 +177,7 @@ pub fn randbits(k_arg: anytype) anyerror!Dynamic {
     if (k > 64) return error.ValueError; // Standard 64-bit clamp in native mode
 
     var raw_bytes: [8]u8 = undefined;
+    defer std.crypto.secureZero(u8, &raw_bytes);
     getEntropy(&raw_bytes);
     var v = std.mem.readInt(u64, &raw_bytes, .little);
     if (k < 64) {
@@ -157,19 +195,19 @@ pub fn compare_digest(a: anytype, b: anytype) bool {
 fn dyn_token_bytes(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) anyerror!Dynamic {
     _ = alloc; _ = kwargs;
     const a = if (args.len > 0) args[0] else Dynamic.initNone();
-    return internal_token_bytes(a);
+    return try internal_token_bytes(a);
 }
 
 fn dyn_token_hex(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) anyerror!Dynamic {
     _ = alloc; _ = kwargs;
     const a = if (args.len > 0) args[0] else Dynamic.initNone();
-    return internal_token_hex(a);
+    return try internal_token_hex(a);
 }
 
 fn dyn_token_urlsafe(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) anyerror!Dynamic {
     _ = alloc; _ = kwargs;
     const a = if (args.len > 0) args[0] else Dynamic.initNone();
-    return internal_token_urlsafe(a);
+    return try internal_token_urlsafe(a);
 }
 
 fn dyn_randbelow(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) anyerror!Dynamic {

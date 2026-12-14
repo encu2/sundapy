@@ -24,12 +24,17 @@ pub fn getdefaultlocale() Dynamic {
     return getlocale(Dynamic.initInt(LC_ALL));
 }
 
+pub fn getpreferredencoding(do_setlocale: anytype) Dynamic {
+    _ = do_setlocale;
+    return Dynamic.initStr("UTF-8");
+}
+
 pub fn localeconv() Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
     d.setSubscript(Dynamic.initStr("decimal_point"), Dynamic.initStr("."));
     d.setSubscript(Dynamic.initStr("thousands_sep"), Dynamic.initStr(""));
-    d.setSubscript(Dynamic.initStr("grouping"), Dynamic{ .value = .{ .list_type = .{ .items = std.ArrayList(Dynamic).empty } } });
+    d.setSubscript(Dynamic.initStr("grouping"), Dynamic.initList(std.ArrayList(Dynamic).empty));
     d.setSubscript(Dynamic.initStr("int_curr_symbol"), Dynamic.initStr(""));
     d.setSubscript(Dynamic.initStr("currency_symbol"), Dynamic.initStr(""));
     d.setSubscript(Dynamic.initStr("mon_decimal_point"), Dynamic.initStr("."));
@@ -46,9 +51,13 @@ pub fn builtin_getattr(attr: []const u8) Dynamic {
     if (std.mem.eql(u8, attr, "LC_MONETARY")) return Dynamic.initInt(LC_MONETARY);
     if (std.mem.eql(u8, attr, "LC_MESSAGES")) return Dynamic.initInt(LC_MESSAGES);
     if (std.mem.eql(u8, attr, "localeconv")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return localeconv(); } }.f } };
-    if (std.mem.eql(u8, attr, "setlocale")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return setlocale(a[0], if (a.len > 1) a[1] else Dynamic.initNone()); } }.f } };
+    if (std.mem.eql(u8, attr, "setlocale")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+        if (a.len < 1) return error.TypeError;
+        return setlocale(a[0], if (a.len > 1) a[1] else Dynamic.initNone());
+    } }.f } };
     if (std.mem.eql(u8, attr, "getlocale")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return getlocale(if (a.len > 0) a[0] else Dynamic.initInt(LC_ALL)); } }.f } };
     if (std.mem.eql(u8, attr, "getdefaultlocale")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return getdefaultlocale(); } }.f } };
+    if (std.mem.eql(u8, attr, "getpreferredencoding")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return getpreferredencoding(if (a.len > 0) a[0] else Dynamic.initBool(true)); } }.f } };
     return Dynamic.initNone();
 }
 

@@ -8,6 +8,7 @@ pub const cuda = @import("gpu_driver_cuda.zig");
 pub const vmm = @import("gpu_driver_vmm.zig");
 pub const vulkan = @import("gpu_vulkan.zig");
 pub const opencl = @import("gpu_opencl.zig");
+const sync = @import("gpu_sync.zig");
 
 // Re-exports from core
 pub const dlopen = core.dlopen_fn;
@@ -32,7 +33,7 @@ pub var active_backend: BackendType = .none;
 pub var is_driver_initialized: bool = false;
 pub var cuda_device: CUdevice = 0;
 pub var cuda_context: CUcontext = null;
-pub var cuda_device_name: [256]u8 = [_]u8{0} ** 256;
+pub var cuda_device_name: [256]u8 = @splat(0);
 pub var cuda_device_name_len: usize = 0;
 pub var detected_lib_path: []const u8 = "";
 
@@ -64,7 +65,12 @@ pub const setVirtualPageAccess = vmm.setVirtualPageAccess;
 
 pub const copyBuffer = cuda.copyBuffer;
 
+var driver_init_mtx: sync.FutexMutex = .{};
+
 pub fn initGpuDriver(launch_fn_ptr: ?gpu_types.LaunchFn) void {
+    driver_init_mtx.lock();
+    defer driver_init_mtx.unlock();
+
     if (is_driver_initialized) return;
     is_driver_initialized = true;
 
@@ -90,6 +96,8 @@ pub fn initGpuDriver(launch_fn_ptr: ?gpu_types.LaunchFn) void {
         cuda_device_name = core.cuda_device_name;
         cuda_device_name_len = core.cuda_device_name_len;
         detected_lib_path = core.detected_lib_path;
+        @import("gpu_multi.zig").initMultiGpu();
+        _ = @import("gpu_tier.zig").detectAndApplyTier();
         return;
     }
 
@@ -99,6 +107,7 @@ pub fn initGpuDriver(launch_fn_ptr: ?gpu_types.LaunchFn) void {
         detected_lib_path = "libvulkan.so.1";
         core.active_backend = .vulkan;
         core.detected_lib_path = detected_lib_path;
+        _ = @import("gpu_tier.zig").detectAndApplyTier();
         return;
     }
 

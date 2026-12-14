@@ -38,15 +38,23 @@ pub fn load(path: Dynamic) anyerror!Dynamic {
     return open(path);
 }
 
+fn ptrToDynInt(p: ?*const anyopaque) i64 {
+    return @as(i64, @bitCast(@as(u64, @intFromPtr(p))));
+}
+
+fn dynIntToAddr(v: i64) usize {
+    return @as(usize, @truncate(@as(u64, @bitCast(v))));
+}
+
 pub fn alloc(size: Dynamic) anyerror!Dynamic {
-    const sz: usize = @intCast(size.asInt());
+    const sz = std.math.cast(usize, size.asInt()) orelse return error.ValueError;
     const mem = raw_mem.rawAlloc(sz);
     if (mem == null) return Dynamic.initInt(0);
-    return Dynamic.initInt(@as(i64, @bitCast(@intFromPtr(mem.?))));
+    return Dynamic.initInt(ptrToDynInt(mem.?));
 }
 
 pub fn free(ptr_val: Dynamic) anyerror!Dynamic {
-    const p: usize = @as(usize, @bitCast(ptr_val.asInt()));
+    const p = dynIntToAddr(ptr_val.asInt());
     if (p != 0) {
         raw_mem.rawFree(@ptrFromInt(p));
     }
@@ -54,18 +62,24 @@ pub fn free(ptr_val: Dynamic) anyerror!Dynamic {
 }
 
 pub fn memcpy(dst: Dynamic, src: Dynamic, size: Dynamic) anyerror!Dynamic {
-    raw_mem.rawMemcpy(@ptrFromInt(@as(usize, @bitCast(dst.asInt()))), @ptrFromInt(@as(usize, @bitCast(src.asInt()))), @intCast(size.asInt()));
+    const sz = std.math.cast(usize, size.asInt()) orelse return error.ValueError;
+    if (sz == 0) return Dynamic.initNone();
+    const dst_addr = dynIntToAddr(dst.asInt());
+    const src_addr = dynIntToAddr(src.asInt());
+    if (dst_addr == 0 or src_addr == 0) return error.ValueError;
+    raw_mem.rawMemcpy(@ptrFromInt(dst_addr), @ptrFromInt(src_addr), sz);
     return Dynamic.initNone();
 }
 
 pub fn c_str(val: Dynamic) anyerror!Dynamic {
     const s = val.builtin_str(std.heap.c_allocator).value.str_type;
     const p = try raw_mem.makeCString(std.heap.c_allocator, s);
-    return Dynamic.initInt(@as(i64, @bitCast(@intFromPtr(p))));
+    return Dynamic.initInt(ptrToDynInt(p));
 }
 
 pub fn cast(addr_val: Dynamic, type_val: Dynamic) anyerror!Dynamic {
-    const addr: usize = @as(usize, @bitCast(addr_val.asInt()));
+    const addr = dynIntToAddr(addr_val.asInt());
+    if (addr == 0) return error.ValueError;
     const tid = types.parseTypeId(type_val);
     return raw_mem.readMemory(@ptrFromInt(addr), tid);
 }
@@ -87,7 +101,7 @@ pub fn addressof(val: Dynamic) anyerror!Dynamic {
     if (val.value == .ffi_obj_type) {
         const obj: *ffi_disp.FfiObj = @ptrCast(@alignCast(val.value.ffi_obj_type));
         switch (obj.*) {
-            .struct_inst => |inst| return Dynamic.initInt(@as(i64, @bitCast(@intFromPtr(inst.data)))),
+            .struct_inst => |inst| return Dynamic.initInt(ptrToDynInt(inst.data)),
             else => {},
         }
     }
@@ -98,9 +112,11 @@ pub fn create_struct_slice(al: std.mem.Allocator, args: []const Dynamic, kwargs:
     _ = kwargs;
     if (args.len < 2) return error.MissingArgument;
     const name = try al.dupe(u8, args[0].builtin_str(al).value.str_type);
+    errdefer al.free(name);
 
     var field_defs = std.ArrayList(struct { []const u8, u8 }).empty;
     defer field_defs.deinit(al);
+    errdefer for (field_defs.items) |fd| al.free(fd[0]);
 
     const f_list = args[1];
     switch (f_list.value) {
@@ -108,10 +124,12 @@ pub fn create_struct_slice(al: std.mem.Allocator, args: []const Dynamic, kwargs:
             for (l.items.items) |item| {
                 if (item.value == .tuple_type and item.value.tuple_type.items.len >= 2) {
                     const fname = try al.dupe(u8, item.value.tuple_type.items[0].builtin_str(al).value.str_type);
+                    errdefer al.free(fname);
                     const ftid = types.parseTypeId(item.value.tuple_type.items[1]);
                     try field_defs.append(al, .{ fname, ftid });
                 } else if (item.value == .list_type and item.value.list_type.items.items.len >= 2) {
                     const fname = try al.dupe(u8, item.value.list_type.items.items[0].builtin_str(al).value.str_type);
+                    errdefer al.free(fname);
                     const ftid = types.parseTypeId(item.value.list_type.items.items[1]);
                     try field_defs.append(al, .{ fname, ftid });
                 }

@@ -28,9 +28,10 @@ pub fn to_raw_handle(buf_dyn: Dynamic) anyerror!Dynamic {
     if (buf_dyn.value != .gpu_buffer_type) return error.TypeError;
     const buf: *GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
 
-    var dict = Dynamic.initDict(std.heap.c_allocator);
-    try dict.value.dict_type.put(Dynamic.initStr("dev_ptr"), Dynamic.initInt(@intCast(buf.dev_ptr)));
-    try dict.value.dict_type.put(Dynamic.initStr("byte_size"), Dynamic.initInt(@intCast(buf.size * @sizeOf(f32))));
+    var dict = try Dynamic.tryInitDict(@import("datatype/arena.zig").alloc);
+    try dict.value.dict_type.put(Dynamic.initStr("dev_ptr"), Dynamic.initInt(@bitCast(buf.dev_ptr)));
+    const byte_sz = std.math.mul(usize, buf.size, @sizeOf(f32)) catch return error.Overflow;
+    try dict.value.dict_type.put(Dynamic.initStr("byte_size"), Dynamic.initInt(std.math.cast(i64, byte_sz) orelse std.math.maxInt(i64)));
     try dict.value.dict_type.put(Dynamic.initStr("stride"), Dynamic.initInt(@sizeOf(f32)));
     try dict.value.dict_type.put(Dynamic.initStr("is_managed"), Dynamic.initBool(buf.is_managed));
     try dict.value.dict_type.put(Dynamic.initStr("is_device"), Dynamic.initBool(buf.is_device_allocated));
@@ -60,6 +61,7 @@ pub fn from_raw_handle(dev_ptr_dyn: Dynamic, size_dyn: Dynamic) anyerror!Dynamic
     const size: usize = @intCast(@max(0, size_dyn.value.i64_type));
 
     const host_mem = try std.heap.c_allocator.alloc(f32, size);
+    errdefer std.heap.c_allocator.free(host_mem);
     @memset(host_mem, 0.0);
 
     const buf = try std.heap.c_allocator.create(GpuBuffer);
@@ -77,7 +79,7 @@ pub fn from_raw_handle(dev_ptr_dyn: Dynamic, size_dyn: Dynamic) anyerror!Dynamic
 pub fn get_raw_pointer(buf_dyn: Dynamic) anyerror!Dynamic {
     if (buf_dyn.value != .gpu_buffer_type) return error.TypeError;
     const buf: *GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
-    return Dynamic.initInt(@intCast(buf.dev_ptr));
+    return Dynamic.initInt(@bitCast(buf.dev_ptr));
 }
 
 pub fn sparse_page_map(buf_dyn: Dynamic) anyerror!Dynamic {
@@ -91,4 +93,65 @@ pub fn sparse_page_map(buf_dyn: Dynamic) anyerror!Dynamic {
 
 pub fn commit_virtual_range(buf_dyn: Dynamic, start_dyn: Dynamic, count_dyn: Dynamic) anyerror!Dynamic {
     return sparse_vm.sparse_commit(buf_dyn, start_dyn, count_dyn);
+}
+
+/// PEP 688 + PEP 3118 zero-copy GPU buffer handoff: export host-mapped byte view as `bytes`/`memoryview`
+/// without copying, and ingest contiguous Python buffers (`py_obj_type` PEP 3118 or `bytes_type`) directly.
+pub fn as_buffer_view(buf_dyn: Dynamic) anyerror!Dynamic {
+    if (buf_dyn.value != .gpu_buffer_type) return error.TypeError;
+    const buf: *GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
+    const view = buf.acquireBufferProtocol();
+    return Dynamic{ .value = .{ .bytes_type = view.buf[0..view.len] } };
+}
+
+pub fn release_buffer_view(buf_dyn: Dynamic) anyerror!Dynamic {
+    if (buf_dyn.value != .gpu_buffer_type) return error.TypeError;
+    const buf: *GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
+    buf.releaseBufferProtocol();
+    return Dynamic.initNone();
+}
+
+pub fn from_buffer(src_dyn: Dynamic) anyerror!Dynamic {
+    const py_abi = @import("datatype/python_abi.zig").sundapyBridge;
+    switch (src_dyn.value) {
+        .bytes_type => |bytes| {
+            const count = bytes.len / @sizeOf(f32);
+            const buf = try GpuBuffer.init(std.heap.c_allocator, count);
+            if (count > 0) @memcpy(std.mem.sliceAsBytes(buf.data), bytes[0 .. count * @sizeOf(f32)]);
+            buf.toDevice();
+            return buf.asDynamic();
+        },
+        .py_obj_type => {
+            var view = try py_abi.acquireContiguousView(src_dyn, false);
+            defer view.release();
+            const raw = view.asBytes() orelse return error.NonContiguousBuffer;
+            const count = raw.len / @sizeOf(f32);
+            const buf = try GpuBuffer.init(std.heap.c_allocator, count);
+            if (count > 0) @memcpy(std.mem.sliceAsBytes(buf.data), raw[0 .. count * @sizeOf(f32)]);
+            buf.toDevice();
+            return buf.asDynamic();
+        },
+        .gpu_buffer_type => return src_dyn,
+        else => return error.TypeError,
+    }
+}
+
+test "PEP 688 / PEP 3118 zero-copy GpuBuffer hostByteSlice and acquire/release" {
+    const alloc = std.testing.allocator;
+    var buf = try GpuBuffer.init(alloc, 4);
+    defer buf.deinit();
+    buf.data[0] = 1.5;
+    buf.data[3] = -4.25;
+
+    var view = buf.acquireBufferProtocol();
+    try std.testing.expectEqual(@as(u32, 1), buf.buffer_export_count);
+    try std.testing.expectEqual(@as(usize, 16), view.len);
+    try std.testing.expectEqual(@as(usize, 4), view.itemsize);
+    try std.testing.expectEqual(@intFromPtr(buf.data.ptr), @intFromPtr(view.buf));
+    // Zero-copy write-through via byte slice mutates GpuBuffer directly
+    const f_ptr: [*]f32 = @ptrCast(@alignCast(view.buf));
+    f_ptr[1] = 7.75;
+    try std.testing.expectEqual(@as(f32, 7.75), buf.data[1]);
+    view.release();
+    try std.testing.expectEqual(@as(u32, 0), buf.buffer_export_count);
 }

@@ -24,6 +24,7 @@ pub const SoftwarePageTable = struct {
     committed_pages: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, pages: usize, page_bytes: usize) !*SoftwarePageTable {
+        if (page_bytes < @sizeOf(f32)) return error.InvalidPageSize;
         const self = try allocator.create(SoftwarePageTable);
         errdefer allocator.destroy(self);
 

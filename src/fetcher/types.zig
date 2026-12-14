@@ -33,5 +33,13 @@ pub const TargetEnv = struct {
     is_free_threaded: bool,
     arch: []const u8,
     os: []const u8,
+    is_musl: bool = false,
+    py_exec: []const u8 = "python3",
+    lib_dir: []const u8 = "",
+    py_full_ver: []const u8 = "",
+    plat_release: []const u8 = "",
+    plat_version: []const u8 = "",
+    impl_name: []const u8 = "cpython",
+    plat_py_impl: []const u8 = "CPython",
     environ_map: ?*const std.process.Environ.Map = null,
 };

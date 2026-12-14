@@ -6,6 +6,9 @@ const t = @import("screen_x11_types.zig");
 // ============================================================================
 
 pub fn initX11Window(width: usize, height: usize, title: []const u8) bool {
+    if (t.getenv("SUNDAPY_GUI_BACKEND")) |be| {
+        if (std.mem.eql(u8, std.mem.span(be), "ansi")) return false;
+    }
     var disp_num: usize = 0;
     var has_display = false;
 
@@ -83,7 +86,10 @@ pub fn initX11Window(width: usize, height: usize, title: []const u8) bool {
         p_idx += 16;
     }
 
-    _ = std.os.linux.write(fd, &packet, p_idx);
+    if (!t.writeFull(fd, packet[0..p_idx])) {
+        _ = std.os.linux.close(fd);
+        return false;
+    }
 
     var rep_hdr: [8]u8 = undefined;
     if (!t.readFull(fd, &rep_hdr) or rep_hdr[0] != 1) {
@@ -91,7 +97,11 @@ pub fn initX11Window(width: usize, height: usize, title: []const u8) bool {
         return false;
     }
 
-    const extra_len = std.mem.readInt(u16, rep_hdr[6..8], .little) * 4;
+    const extra_len: usize = @as(usize, std.mem.readInt(u16, rep_hdr[6..8], .little)) * 4;
+    if (extra_len < 32) {
+        _ = std.os.linux.close(fd);
+        return false;
+    }
     const extra = std.heap.c_allocator.alloc(u8, extra_len) catch {
         _ = std.os.linux.close(fd);
         return false;
@@ -115,6 +125,8 @@ pub fn initX11Window(width: usize, height: usize, title: []const u8) bool {
         return false;
     }
     const root_win = std.mem.readInt(u32, extra[screens_offset..][0..4], .little);
+    const root_mon_w: usize = if (screens_offset + 24 <= extra.len) std.mem.readInt(u16, extra[screens_offset + 20 ..][0..2], .little) else 0;
+    const root_mon_h: usize = if (screens_offset + 24 <= extra.len) std.mem.readInt(u16, extra[screens_offset + 22 ..][0..2], .little) else 0;
 
     t.wm_protocols = t.internAtom(fd, "WM_PROTOCOLS") orelse 0;
     t.wm_delete_window = t.internAtom(fd, "WM_DELETE_WINDOW") orelse 0;
@@ -127,7 +139,10 @@ pub fn initX11Window(width: usize, height: usize, title: []const u8) bool {
     std.mem.writeInt(u16, q_buf[6..8], 0, .little);
     @memcpy(q_buf[8..15], "MIT-SHM");
     q_buf[15] = 0;
-    _ = std.os.linux.write(fd, &q_buf, 16);
+    if (!t.writeFull(fd, &q_buf)) {
+        _ = std.os.linux.close(fd);
+        return false;
+    }
 
     var q_rep: [32]u8 = undefined;
     if (t.readFull(fd, &q_rep) and q_rep[0] == 1 and q_rep[8] != 0) {
@@ -137,16 +152,15 @@ pub fn initX11Window(width: usize, height: usize, title: []const u8) bool {
         t.x11_shm_supported = false;
     }
 
+    @import("screen_x11_present.zig").probeX11PresentAndClipboard(fd);
+
     t.x11_win_id = id_base + 1;
     t.x11_gc_id = id_base + 2;
 
-    var scale: usize = 1;
-    while (width * (scale + 1) <= 960 and height * (scale + 1) <= 720) {
-        scale += 1;
-    }
-    t.x11_scale = @max(1, scale);
-    t.x11_win_w = @intCast(width * t.x11_scale);
-    t.x11_win_h = @intCast(height * t.x11_scale);
+    const ds = @import("screen_scale.zig").computeDisplaySize(width, height, root_mon_w, root_mon_h);
+    t.x11_scale = ds.scale;
+    t.x11_win_w = ds.w;
+    t.x11_win_h = ds.h;
 
     var create_win_buf: [40]u8 = undefined;
     create_win_buf[0] = 1;
@@ -163,10 +177,15 @@ pub fn initX11Window(width: usize, height: usize, title: []const u8) bool {
     std.mem.writeInt(u32, create_win_buf[24..28], 0, .little);
     std.mem.writeInt(u32, create_win_buf[28..32], 0x802, .little);
     std.mem.writeInt(u32, create_win_buf[32..36], 0x00000000, .little);
-    std.mem.writeInt(u32, create_win_buf[36..40], 0x208007, .little);
-    _ = std.os.linux.write(fd, &create_win_buf, 40);
+    // KeyPress|KeyRelease|ButtonPress|ButtonRelease|PointerMotion|Exposure|StructureNotify|FocusChange
+    std.mem.writeInt(u32, create_win_buf[36..40], 0x22804F, .little);
+    if (!t.writeFull(fd, &create_win_buf)) {
+        _ = std.os.linux.close(fd);
+        return false;
+    }
 
-    const title_pad: usize = (title.len + 3) & ~@as(usize, 3);
+    const safe_title = title[0..@min(title.len, 1024)];
+    const title_pad: usize = (safe_title.len + 3) & ~@as(usize, 3);
     const cp_len: u16 = @intCast((24 + title_pad) / 4);
     const cp_buf = std.heap.c_allocator.alloc(u8, @as(usize, cp_len) * 4) catch null;
     if (cp_buf) |cp| {
@@ -179,16 +198,16 @@ pub fn initX11Window(width: usize, height: usize, title: []const u8) bool {
         std.mem.writeInt(u32, cp[8..12], 39, .little); // WM_NAME
         std.mem.writeInt(u32, cp[12..16], 31, .little); // STRING
         cp[16] = 8;
-        std.mem.writeInt(u32, cp[20..24], @intCast(title.len), .little);
-        @memcpy(cp[24 .. 24 + title.len], title);
-        _ = std.os.linux.write(fd, cp.ptr, cp.len);
+        std.mem.writeInt(u32, cp[20..24], @intCast(safe_title.len), .little);
+        @memcpy(cp[24 .. 24 + safe_title.len], safe_title);
+        _ = t.writeFull(fd, cp);
 
         const net_wm_name = t.internAtom(fd, "_NET_WM_NAME");
         const utf8_string = t.internAtom(fd, "UTF8_STRING");
         if (net_wm_name != null and utf8_string != null) {
             std.mem.writeInt(u32, cp[8..12], net_wm_name.?, .little);
             std.mem.writeInt(u32, cp[12..16], utf8_string.?, .little);
-            _ = std.os.linux.write(fd, cp.ptr, cp.len);
+            _ = t.writeFull(fd, cp);
         }
 
         const net_wm_pid = t.internAtom(fd, "_NET_WM_PID");
@@ -204,7 +223,7 @@ pub fn initX11Window(width: usize, height: usize, title: []const u8) bool {
             pid_buf[16] = 32;
             std.mem.writeInt(u32, pid_buf[20..24], 1, .little);
             std.mem.writeInt(u32, pid_buf[24..28], @intCast(std.os.linux.getpid()), .little);
-            _ = std.os.linux.write(fd, &pid_buf, 28);
+            _ = t.writeFull(fd, &pid_buf);
         }
     }
 
@@ -220,7 +239,7 @@ pub fn initX11Window(width: usize, height: usize, title: []const u8) bool {
         proto_buf[16] = 32;
         std.mem.writeInt(u32, proto_buf[20..24], 1, .little);
         std.mem.writeInt(u32, proto_buf[24..28], t.wm_delete_window, .little);
-        _ = std.os.linux.write(fd, &proto_buf, 28);
+        _ = t.writeFull(fd, &proto_buf);
     }
 
     var hints_buf: [60]u8 = undefined;
@@ -236,7 +255,7 @@ pub fn initX11Window(width: usize, height: usize, title: []const u8) bool {
     std.mem.writeInt(u32, hints_buf[24..28], 3, .little);
     std.mem.writeInt(u32, hints_buf[28..32], 1, .little);
     std.mem.writeInt(u32, hints_buf[32..36], 1, .little);
-    _ = std.os.linux.write(fd, &hints_buf, 60);
+    _ = t.writeFull(fd, &hints_buf);
 
     const wm_class_str = "sundapy\x00sundapy\x00";
     const wm_class_len: u16 = @intCast((24 + wm_class_str.len) / 4);
@@ -251,7 +270,7 @@ pub fn initX11Window(width: usize, height: usize, title: []const u8) bool {
     class_buf[16] = 8;
     std.mem.writeInt(u32, class_buf[20..24], @intCast(wm_class_str.len), .little);
     @memcpy(class_buf[24 .. 24 + wm_class_str.len], wm_class_str);
-    _ = std.os.linux.write(fd, &class_buf, @as(usize, wm_class_len) * 4);
+    _ = t.writeFull(fd, class_buf[0 .. @as(usize, wm_class_len) * 4]);
 
     const net_wm_win_type = t.internAtom(fd, "_NET_WM_WINDOW_TYPE");
     const net_wm_type_normal = t.internAtom(fd, "_NET_WM_WINDOW_TYPE_NORMAL");
@@ -267,7 +286,7 @@ pub fn initX11Window(width: usize, height: usize, title: []const u8) bool {
         wt_buf[16] = 32;
         std.mem.writeInt(u32, wt_buf[20..24], 1, .little);
         std.mem.writeInt(u32, wt_buf[24..28], net_wm_type_normal.?, .little);
-        _ = std.os.linux.write(fd, &wt_buf, 28);
+        _ = t.writeFull(fd, &wt_buf);
     }
 
     var create_gc_buf: [16]u8 = undefined;
@@ -277,67 +296,72 @@ pub fn initX11Window(width: usize, height: usize, title: []const u8) bool {
     std.mem.writeInt(u32, create_gc_buf[4..8], t.x11_gc_id, .little);
     std.mem.writeInt(u32, create_gc_buf[8..12], t.x11_win_id, .little);
     std.mem.writeInt(u32, create_gc_buf[12..16], 0, .little);
-    _ = std.os.linux.write(fd, &create_gc_buf, 16);
+    if (!t.writeFull(fd, &create_gc_buf)) {
+        _ = std.os.linux.close(fd);
+        return false;
+    }
 
     var map_buf: [8]u8 = undefined;
     map_buf[0] = 8;
     map_buf[1] = 0;
     std.mem.writeInt(u16, map_buf[2..4], 2, .little);
     std.mem.writeInt(u32, map_buf[4..8], t.x11_win_id, .little);
-    _ = std.os.linux.write(fd, &map_buf, 8);
+    if (!t.writeFull(fd, &map_buf)) {
+        _ = std.os.linux.close(fd);
+        return false;
+    }
 
-    const img_bytes = @as(usize, t.x11_win_w) * t.x11_win_h * 4;
+    const img_bytes = std.math.mul(usize, @as(usize, t.x11_win_w) * @as(usize, t.x11_win_h), 4) catch {
+        _ = std.os.linux.close(fd);
+        return false;
+    };
     t.x11_shmseg_id = id_base + 3;
     t.x11_shm_active = false;
 
     if (t.x11_shm_supported) {
-        const shm_alloc_bytes = img_bytes * 2;
-        const shmid = t.shmget(t.IPC_PRIVATE, shm_alloc_bytes, t.IPC_CREAT | 0o777);
-        if (shmid >= 0) {
-            const shmaddr = t.shmat(shmid, null, 0);
-            if (@intFromPtr(shmaddr) != @as(usize, @bitCast(@as(isize, -1)))) {
-                _ = t.shmctl(shmid, t.IPC_RMID, null);
-                t.x11_shm_id = shmid;
-                t.x11_shm_addr = shmaddr;
+        if (std.math.mul(usize, img_bytes, 2)) |shm_alloc_bytes| {
+            const shmid = t.shmget(t.IPC_PRIVATE, shm_alloc_bytes, t.IPC_CREAT | 0o777);
+            if (shmid >= 0) {
+                const shmaddr = t.shmat(shmid, null, 0);
+                if (@intFromPtr(shmaddr) != @as(usize, @bitCast(@as(isize, -1)))) {
+                    _ = t.shmctl(shmid, t.IPC_RMID, null);
+                    if (std.math.cast(u32, shmid)) |shmid_u32| {
+                        t.x11_shm_id = shmid;
+                        t.x11_shm_addr = shmaddr;
 
-                var attach_buf: [16]u8 = undefined;
-                attach_buf[0] = t.x11_shm_opcode;
-                attach_buf[1] = 1;
-                std.mem.writeInt(u16, attach_buf[2..4], 4, .little);
-                std.mem.writeInt(u32, attach_buf[4..8], t.x11_shmseg_id, .little);
-                std.mem.writeInt(u32, attach_buf[8..12], @intCast(shmid), .little);
-                attach_buf[12] = 0;
-                attach_buf[13] = 0;
-                attach_buf[14] = 0;
-                attach_buf[15] = 0;
-                _ = std.os.linux.write(fd, &attach_buf, 16);
+                        var attach_buf: [16]u8 = undefined;
+                        attach_buf[0] = t.x11_shm_opcode;
+                        attach_buf[1] = 1;
+                        std.mem.writeInt(u16, attach_buf[2..4], 4, .little);
+                        std.mem.writeInt(u32, attach_buf[4..8], t.x11_shmseg_id, .little);
+                        std.mem.writeInt(u32, attach_buf[8..12], shmid_u32, .little);
+                        attach_buf[12] = 0;
+                        attach_buf[13] = 0;
+                        attach_buf[14] = 0;
+                        attach_buf[15] = 0;
+                        const attach_ok = t.writeFull(fd, &attach_buf);
 
-                var gif_buf: [4]u8 = undefined;
-                gif_buf[0] = 43;
-                gif_buf[1] = 0;
-                std.mem.writeInt(u16, gif_buf[2..4], 1, .little);
-                _ = std.os.linux.write(fd, &gif_buf, 4);
+                        var gif_buf: [4]u8 = undefined;
+                        gif_buf[0] = 43;
+                        gif_buf[1] = 0;
+                        std.mem.writeInt(u16, gif_buf[2..4], 1, .little);
+                        const gif_ok = attach_ok and t.writeFull(fd, &gif_buf);
 
-                var gif_rep: [32]u8 = undefined;
-                if (t.readFull(fd, &gif_rep) and gif_rep[0] == 1) {
-                    const ptr: [*]u8 = @ptrCast(shmaddr.?);
-                    t.x11_img_buf = ptr[0..img_bytes];
-                    t.x11_shm_active = true;
-                } else {
-                    _ = t.shmdt(shmaddr);
-                    t.x11_shm_addr = null;
+                        var gif_rep: [32]u8 = undefined;
+                        if (gif_ok and t.readFull(fd, &gif_rep) and gif_rep[0] == 1) {
+                            const ptr: [*]u8 = @ptrCast(shmaddr.?);
+                            t.x11_img_buf = ptr[0..img_bytes];
+                            t.x11_shm_active = true;
+                        } else {
+                            _ = t.shmdt(shmaddr);
+                            t.x11_shm_addr = null;
+                        }
+                    } else {
+                        _ = t.shmdt(shmaddr);
+                    }
                 }
             }
-        }
-    }
-
-    if (!t.x11_shm_active) {
-        t.x11_heap_buf = std.heap.c_allocator.alloc(u8, img_bytes) catch null;
-        if (t.x11_heap_buf == null) {
-            _ = std.os.linux.close(fd);
-            return false;
-        }
-        t.x11_img_buf = t.x11_heap_buf;
+        } else |_| {}
     }
 
     const pool = @import("screen_buffer_pool.zig");
@@ -346,9 +370,17 @@ pub fn initX11Window(width: usize, height: usize, title: []const u8) bool {
     _ = pool.initPool(std.heap.c_allocator, t.x11_win_w, t.x11_win_h, t.x11_shm_active, if (t.x11_shm_addr) |a| @ptrCast(a) else null) catch {};
     if (pool.isInitialized()) {
         t.x11_img_buf = pool.getBackBuffer();
+    } else if (!t.x11_shm_active) {
+        t.x11_heap_buf = std.heap.c_allocator.alloc(u8, img_bytes) catch null;
+        if (t.x11_heap_buf == null) {
+            _ = std.os.linux.close(fd);
+            return false;
+        }
+        t.x11_img_buf = t.x11_heap_buf;
     }
 
     t.x11_fd = fd;
     t.x11_connected = true;
+    @import("gui_input.zig").global_input.onResize(t.x11_win_w, t.x11_win_h, 1.0);
     return true;
 }

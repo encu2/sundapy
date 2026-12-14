@@ -28,8 +28,9 @@ fn quoteWithSafe(s: []const u8, safe: []const u8, plus_spaces: bool) Dynamic {
     if (need_quote_count == 0 and !has_space) return Dynamic.initStr(s);
 
     const alloc = std.heap.c_allocator;
-    const out_len = s.len + need_quote_count * 2;
-    const out = alloc.alloc(u8, out_len) catch return Dynamic.initStr(s);
+    const mul_extra = std.math.mul(usize, need_quote_count, 2) catch return Dynamic.initStr("");
+    const out_len = std.math.add(usize, s.len, mul_extra) catch return Dynamic.initStr("");
+    const out = alloc.alloc(u8, out_len) catch return Dynamic.initStr("");
     var idx: usize = 0;
     for (s) |c| {
         if (plus_spaces and c == ' ') {
@@ -143,7 +144,7 @@ pub fn urlparse(url_arg: anytype) Dynamic {
 }
 
 fn removeDotSegments(alloc: std.mem.Allocator, path: []const u8) []const u8 {
-    if (std.mem.indexOf(u8, path, "/.") == null) return path;
+    if (std.mem.indexOfScalar(u8, path, '.') == null) return path;
     var segs = std.ArrayList([]const u8).empty;
     defer segs.deinit(alloc);
     var it = std.mem.splitScalar(u8, path, '/');
@@ -168,9 +169,31 @@ pub fn urljoin(base_arg: anytype, url_arg: anytype) Dynamic {
     const base = toSlice(Dynamic.fromAny(base_arg));
     const url = toSlice(Dynamic.fromAny(url_arg));
     if (url.len == 0) return Dynamic.initStr(base);
-    if (std.mem.indexOf(u8, url, "://") != null or std.mem.startsWith(u8, url, "//")) return Dynamic.initStr(url);
-    if (base.len == 0) return Dynamic.initStr(url);
     const alloc = std.heap.c_allocator;
+    if (std.mem.indexOf(u8, url, "://")) |scheme_idx| {
+        const after_scheme = scheme_idx + 3;
+        const tail = url[after_scheme..];
+        const q_frag = std.mem.indexOfAny(u8, tail, "?#") orelse tail.len;
+        const auth_path = tail[0..q_frag];
+        const suffix = tail[q_frag..];
+        if (std.mem.indexOfScalar(u8, auth_path, '/')) |slash| {
+            const norm = removeDotSegments(alloc, auth_path[slash..]);
+            return Dynamic.initStr(std.fmt.allocPrint(alloc, "{s}{s}{s}{s}", .{ url[0..after_scheme], auth_path[0..slash], norm, suffix }) catch url);
+        }
+        return Dynamic.initStr(url);
+    }
+    if (std.mem.startsWith(u8, url, "//")) {
+        const tail = url[2..];
+        const q_frag = std.mem.indexOfAny(u8, tail, "?#") orelse tail.len;
+        const auth_path = tail[0..q_frag];
+        const suffix = tail[q_frag..];
+        if (std.mem.indexOfScalar(u8, auth_path, '/')) |slash| {
+            const norm = removeDotSegments(alloc, auth_path[slash..]);
+            return Dynamic.initStr(std.fmt.allocPrint(alloc, "//{s}{s}{s}", .{ auth_path[0..slash], norm, suffix }) catch url);
+        }
+        return Dynamic.initStr(url);
+    }
+    if (base.len == 0) return Dynamic.initStr(url);
     var scheme_host: []const u8 = "";
     var path: []const u8 = "";
     if (std.mem.indexOf(u8, base, "://")) |scheme_end| {
@@ -191,12 +214,14 @@ pub fn urljoin(base_arg: anytype, url_arg: anytype) Dynamic {
         full_path = std.fmt.allocPrint(alloc, "{s}{s}", .{ dir, url }) catch url;
     }
 
-    const norm_path = removeDotSegments(alloc, full_path);
+    const q_frag = std.mem.indexOfAny(u8, full_path, "?#") orelse full_path.len;
+    const norm_path = removeDotSegments(alloc, full_path[0..q_frag]);
+    const suffix = full_path[q_frag..];
     if (scheme_host.len > 0) {
-        const res = std.fmt.allocPrint(alloc, "{s}{s}", .{ scheme_host, norm_path }) catch return Dynamic.initStr(url);
+        const res = std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ scheme_host, norm_path, suffix }) catch return Dynamic.initStr(url);
         return Dynamic.initStr(res);
     }
-    return Dynamic.initStr(norm_path);
+    return Dynamic.initStr(std.fmt.allocPrint(alloc, "{s}{s}", .{ norm_path, suffix }) catch norm_path);
 }
 
 pub fn urlencode(query_arg: anytype) Dynamic {
@@ -278,16 +303,49 @@ pub fn parse_qs(qs_arg: anytype) Dynamic {
     return dict;
 }
 
+pub fn urlunparse(parts_arg: anytype) Dynamic {
+    const p = Dynamic.fromAny(parts_arg);
+    const alloc = std.heap.c_allocator;
+    const len_p = p.len();
+    const scheme = if (len_p > 0) toSlice(p.getItem(0)) else "";
+    const netloc = if (len_p > 1) toSlice(p.getItem(1)) else "";
+    const path = if (len_p > 2) toSlice(p.getItem(2)) else "";
+    const params = if (len_p > 3) toSlice(p.getItem(3)) else "";
+    const query = if (len_p > 4) toSlice(p.getItem(4)) else "";
+    const frag = if (len_p > 5) toSlice(p.getItem(5)) else "";
+    var out = std.ArrayList(u8).empty;
+    if (scheme.len > 0) {
+        out.appendSlice(alloc, scheme) catch return Dynamic.initStr("");
+        out.appendSlice(alloc, "://") catch return Dynamic.initStr("");
+    }
+    out.appendSlice(alloc, netloc) catch return Dynamic.initStr("");
+    out.appendSlice(alloc, path) catch return Dynamic.initStr("");
+    if (params.len > 0) {
+        out.append(alloc, ';') catch {};
+        out.appendSlice(alloc, params) catch {};
+    }
+    if (query.len > 0) {
+        out.append(alloc, '?') catch {};
+        out.appendSlice(alloc, query) catch {};
+    }
+    if (frag.len > 0) {
+        out.append(alloc, '#') catch {};
+        out.appendSlice(alloc, frag) catch {};
+    }
+    return Dynamic.initStr(out.toOwnedSlice(alloc) catch "");
+}
+
 pub fn builtin_getattr(attr: []const u8) Dynamic {
     if (std.mem.eql(u8, attr, "quote")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; const safe = if (a.len > 1) toSlice(a[1]) else "/"; return quoteWithSafe(toSlice(a[0]), safe, false); } }.f } };
     if (std.mem.eql(u8, attr, "quote_plus")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; const safe = if (a.len > 1) toSlice(a[1]) else ""; return quoteWithSafe(toSlice(a[0]), safe, true); } }.f } };
-    if (std.mem.eql(u8, attr, "unquote")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return unquote(a[0]); } }.f } };
-    if (std.mem.eql(u8, attr, "unquote_plus")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return unquote_plus(a[0]); } }.f } };
-    if (std.mem.eql(u8, attr, "urlparse")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return urlparse(a[0]); } }.f } };
-    if (std.mem.eql(u8, attr, "urljoin")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return urljoin(a[0], a[1]); } }.f } };
-    if (std.mem.eql(u8, attr, "urlencode")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return urlencode(a[0]); } }.f } };
-    if (std.mem.eql(u8, attr, "parse_qs")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return parse_qs(a[0]); } }.f } };
-    if (std.mem.eql(u8, attr, "parse_qsl")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return parse_qsl(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "unquote")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return unquote(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "unquote_plus")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return unquote_plus(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "urlparse") or std.mem.eql(u8, attr, "urlsplit")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return urlparse(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "urlunparse")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return urlunparse(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "urljoin")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 2) return error.TypeError; return urljoin(a[0], a[1]); } }.f } };
+    if (std.mem.eql(u8, attr, "urlencode")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return urlencode(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "parse_qs")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return parse_qs(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "parse_qsl")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return parse_qsl(a[0]); } }.f } };
     return Dynamic.initNone();
 }
 

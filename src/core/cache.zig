@@ -22,6 +22,36 @@ pub const CacheManager = struct {
         return std.hash.Wyhash.hash(0, content);
     }
 
+    /// Bump when the embedded runtime/stdlib Zig sources change incompatibly so stale
+    /// `.cache/src` copies (written by an older SundaPy) are discarded.
+    pub const runtime_stamp = "sundapy-runtime-3;zig-" ++ @import("compiler_check.zig").required_series;
+    const stamp_path = ".cache/src/.sundapy_runtime_stamp";
+
+    /// `.cache/src` holds generated Zig plus stdlib modules that are provisioned once (by
+    /// sundafetch, which embeds them) and never refreshed. After a Zig upgrade (e.g. 0.16 -> 0.17)
+    /// or a rebuilt sundafetch those copies are stale and may not compile, so wipe the directory
+    /// when the stamp differs. Everything in it is regenerated on the next compile.
+    pub fn invalidateStaleRuntime(self: CacheManager, io: std.Io) !void {
+        const cwd = std.Io.Dir.cwd();
+        const fetch_path = @import("../cli/builder.zig").getSundafetchPath(self.allocator, io);
+        // Fingerprint the stdlib provider binary; a rebuilt/updated sundafetch means new stdlib sources.
+        const fp: [2]u64 = if (cwd.statFile(io, fetch_path, .{})) |st|
+            .{ st.size, @truncate(@as(u96, @bitCast(st.mtime.nanoseconds))) }
+        else |_|
+            .{ 0, 0 };
+        const stamp = try std.fmt.allocPrint(self.allocator, "{s};fetch={d}:{d}", .{ runtime_stamp, fp[0], fp[1] });
+        defer self.allocator.free(stamp);
+
+        if (cwd.readFileAlloc(io, stamp_path, self.allocator, @enumFromInt(4096))) |content| {
+            defer self.allocator.free(content);
+            if (std.mem.eql(u8, std.mem.trim(u8, content, " \t\r\n"), stamp)) return;
+        } else |_| {}
+
+        cwd.deleteTree(io, ".cache/src") catch {};
+        try cwd.createDirPath(io, ".cache/src");
+        try cwd.writeFile(io, .{ .sub_path = stamp_path, .data = stamp });
+    }
+
     /// Checks if the hash matches the one stored in .cache/hashes.txt
     pub fn isCacheValid(self: CacheManager, io: std.Io, file_path: []const u8, current_hash: u64) !bool {
         const cwd = std.Io.Dir.cwd();

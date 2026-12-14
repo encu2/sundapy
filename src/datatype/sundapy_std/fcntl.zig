@@ -36,7 +36,8 @@ const KernelFlock = extern struct {
 inline fn asI64(d: Dynamic) !i64 {
     return switch (d.value) {
         .i64_type => |v| v, .i32_type => |v| v, .i16_type => |v| v, .i8_type => |v| v,
-        .u64_type => |v| @intCast(v), .u32_type => |v| v, .u16_type => |v| v, .u8_type => |v| v,
+        .u64_type => |v| if (v <= std.math.maxInt(i64)) @intCast(v) else error.Overflow,
+        .u32_type => |v| v, .u16_type => |v| v, .u8_type => |v| v,
         .bool_type => |v| if (v) 1 else 0,
         else => error.TypeError,
     };
@@ -44,19 +45,19 @@ inline fn asI64(d: Dynamic) !i64 {
 
 fn extractFd(alloc: std.mem.Allocator, obj: Dynamic) !i32 {
     if (asI64(obj)) |v| {
-        if (v < 0) return error.ValueError;
+        if (v < 0 or v > std.math.maxInt(i32)) return error.ValueError;
         return @intCast(v);
     } else |_| {}
     const f_attr = obj.builtin_getattr("fileno");
     if (!f_attr.isNone() and f_attr.isFunction()) {
         const v = try asI64(try f_attr.builtin_call(alloc, &.{}, null));
-        if (v < 0) return error.ValueError;
+        if (v < 0 or v > std.math.maxInt(i32)) return error.ValueError;
         return @intCast(v);
     }
     const fd_attr = obj.builtin_getattr("fd");
     if (!fd_attr.isNone()) {
         const v = try asI64(fd_attr);
-        if (v < 0) return error.ValueError;
+        if (v < 0 or v > std.math.maxInt(i32)) return error.ValueError;
         return @intCast(v);
     }
     return error.TypeError;
@@ -65,25 +66,33 @@ fn extractFd(alloc: std.mem.Allocator, obj: Dynamic) !i32 {
 fn fn_fcntl(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
     if (args.len < 2) return error.TypeError;
     const fd = try extractFd(alloc, args[0]);
-    const cmd: i32 = @intCast(try asI64(args[1]));
+    const cmd_i = try asI64(args[1]);
+    if (cmd_i < std.math.minInt(i32) or cmd_i > std.math.maxInt(i32)) return error.ValueError;
+    const cmd: i32 = @intCast(cmd_i);
     const arg_d = if (args.len > 2) args[2] else Dynamic.initInt(0);
 
     if (arg_d.value == .bytes_type or arg_d.value == .str_type) {
         const raw = if (arg_d.value == .bytes_type) arg_d.value.bytes_type else arg_d.value.str_type;
         if (raw.len > 1024) return error.ValueError;
-        var buf: [1024]u8 align(8) = [_]u8{0} ** 1024;
+        var buf: [1024]u8 align(8) = @splat(0);
         @memcpy(buf[0..raw.len], raw);
-        const rc = linux.fcntl(fd, cmd, @intFromPtr(&buf));
-        if (@as(isize, @bitCast(rc)) < 0) return error.OSError;
+        while (true) {
+            const rc = @as(isize, @bitCast(linux.fcntl(fd, cmd, @intFromPtr(&buf))));
+            if (rc < 0) { if (-rc == 4) continue; return error.OSError; }
+            break;
+        }
         const out = try alloc.dupe(u8, buf[0..raw.len]);
         return Dynamic{ .value = .{ .bytes_type = out } };
     }
 
-    const arg_val: usize = @bitCast(@as(isize, @intCast(try asI64(arg_d))));
-    const rc = linux.fcntl(fd, cmd, arg_val);
-    const s_rc = @as(isize, @bitCast(rc));
-    if (s_rc < 0) return error.OSError;
-    return Dynamic.initInt(@intCast(s_rc));
+    const arg_i = try asI64(arg_d);
+    if (arg_i < std.math.minInt(isize) or arg_i > std.math.maxInt(isize)) return error.ValueError;
+    const arg_val: usize = @bitCast(@as(isize, @intCast(arg_i)));
+    while (true) {
+        const s_rc = @as(isize, @bitCast(linux.fcntl(fd, cmd, arg_val)));
+        if (s_rc < 0) { if (-s_rc == 4) continue; return error.OSError; }
+        return Dynamic.initInt(@intCast(s_rc));
+    }
 }
 
 fn fn_ioctl(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
@@ -95,6 +104,7 @@ fn fn_ioctl(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerr
 
     if (arg_d.value == .bytearray_type and mutate) {
         const items = arg_d.value.bytearray_type.list.items;
+        if (items.len == 0) return error.ValueError;
         const rc = linux.ioctl(fd, req, @intFromPtr(items.ptr));
         const s_rc = @as(isize, @bitCast(rc));
         if (s_rc < 0) return error.OSError;
@@ -109,7 +119,7 @@ fn fn_ioctl(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerr
             else => unreachable,
         };
         if (raw.len > 1024) return error.ValueError;
-        var buf: [1024]u8 align(8) = [_]u8{0} ** 1024;
+        var buf: [1024]u8 align(8) = @splat(0);
         @memcpy(buf[0..raw.len], raw);
         const rc = linux.ioctl(fd, req, @intFromPtr(&buf));
         if (@as(isize, @bitCast(rc)) < 0) return error.OSError;
@@ -117,7 +127,9 @@ fn fn_ioctl(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerr
         return Dynamic{ .value = .{ .bytes_type = out } };
     }
 
-    const arg_val: usize = @bitCast(@as(isize, @intCast(try asI64(arg_d))));
+    const arg_i = try asI64(arg_d);
+    if (arg_i < std.math.minInt(isize) or arg_i > std.math.maxInt(isize)) return error.ValueError;
+    const arg_val: usize = @bitCast(@as(isize, @intCast(arg_i)));
     const rc = linux.ioctl(fd, req, arg_val);
     const s_rc = @as(isize, @bitCast(rc));
     if (s_rc < 0) return error.OSError;
@@ -127,10 +139,17 @@ fn fn_ioctl(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerr
 fn fn_flock(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
     if (args.len < 2) return error.TypeError;
     const fd = try extractFd(alloc, args[0]);
-    const op: i32 = @intCast(try asI64(args[1]));
-    const rc = linux.flock(fd, op);
-    if (@as(isize, @bitCast(rc)) < 0) return error.OSError;
-    return Dynamic.initNone();
+    const op_i = try asI64(args[1]);
+    if (op_i < std.math.minInt(i32) or op_i > std.math.maxInt(i32)) return error.ValueError;
+    const op: i32 = @intCast(op_i);
+    while (true) {
+        const rc = @as(isize, @bitCast(linux.flock(fd, op)));
+        if (rc < 0) {
+            if (-rc == 4) continue;
+            return error.OSError;
+        }
+        return Dynamic.initNone();
+    }
 }
 
 fn fn_lockf(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
@@ -139,7 +158,9 @@ fn fn_lockf(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerr
     const cmd = try asI64(args[1]);
     const len_v = if (args.len > 2) try asI64(args[2]) else 0;
     const start_v = if (args.len > 3) try asI64(args[3]) else 0;
-    const whence_v: i16 = if (args.len > 4) @intCast(try asI64(args[4])) else 0;
+    const w_i = if (args.len > 4) try asI64(args[4]) else 0;
+    if (w_i < 0 or w_i > 2) return error.ValueError;
+    const whence_v: i16 = @intCast(w_i);
 
     const base_op = cmd & ~LOCK_NB;
     const l_type: i16 = switch (base_op) {
@@ -156,9 +177,14 @@ fn fn_lockf(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerr
         .l_start = start_v,
         .l_len = len_v,
     };
-    const rc = linux.fcntl(fd, fcntl_cmd, @intFromPtr(&fl));
-    if (@as(isize, @bitCast(rc)) < 0) return error.OSError;
-    return Dynamic.initNone();
+    while (true) {
+        const rc = @as(isize, @bitCast(linux.fcntl(fd, fcntl_cmd, @intFromPtr(&fl))));
+        if (rc < 0) {
+            if (-rc == 4 and fcntl_cmd == @as(i32, @intCast(F_SETLKW))) continue;
+            return error.OSError;
+        }
+        return Dynamic.initNone();
+    }
 }
 
 pub fn builtin_getattr(attr: []const u8) Dynamic {

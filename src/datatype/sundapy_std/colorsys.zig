@@ -139,6 +139,7 @@ pub fn hsv_to_rgb(h_arg: anytype, s_arg: anytype, v_arg: anytype) Dynamic {
 
     var h_scaled = @mod(h * 6.0, 6.0);
     if (h_scaled < 0.0) h_scaled += 6.0;
+    if (!std.math.isFinite(h_scaled)) return makeTuple3(std.heap.c_allocator, v, v, v);
     const i = @as(i64, @intFromFloat(h_scaled));
     const f = h_scaled - @as(f64, @floatFromInt(i));
     const p = v * (1.0 - s);

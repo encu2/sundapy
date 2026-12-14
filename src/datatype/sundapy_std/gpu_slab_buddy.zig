@@ -1,4 +1,5 @@
 const std = @import("std");
+const sync = @import("gpu_sync.zig");
 
 // ============================================================================
 // Binary Buddy Sub-Allocator for Medium/Large VRAM Blocks (64KB - 64MB)
@@ -10,7 +11,7 @@ pub const MAX_BUDDY_ORDER: usize = 26; // 64 MB = 2^26
 pub const NUM_ORDERS: usize = MAX_BUDDY_ORDER - MIN_BUDDY_ORDER + 1; // 11 orders
 
 inline fn orderToBytes(order: usize) usize {
-    return @as(usize, 1) << @as(u6, @intCast(order));
+    return @as(usize, 1) << @as(std.math.Log2Int(usize), @intCast(order));
 }
 
 pub const BuddyBlock = struct {
@@ -19,24 +20,12 @@ pub const BuddyBlock = struct {
     is_free: bool = true,
 };
 
-pub const SpinLock = struct {
-    state: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-
-    pub fn lock(self: *SpinLock) void {
-        while (self.state.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-    }
-
-    pub fn unlock(self: *SpinLock) void {
-        self.state.store(false, .release);
-    }
-};
+pub const SpinLock = sync.FutexMutex;
 
 pub const BuddyAllocator = struct {
-    total_bytes: usize,
-    free_lists: [NUM_ORDERS]std.ArrayList(usize),
-    block_orders: std.AutoHashMap(usize, usize),
+    total_bytes: usize = 0,
+    free_lists: [NUM_ORDERS]std.ArrayList(usize) = @splat(.empty),
+    block_orders: std.AutoHashMap(usize, usize) = undefined,
     lock: SpinLock = .{},
     is_init: bool = false,
 
@@ -52,25 +41,33 @@ pub const BuddyAllocator = struct {
         }
         self.block_orders = std.AutoHashMap(usize, usize).init(std.heap.c_allocator);
 
-        // Seed with root block(s) of MAX_BUDDY_ORDER
-        const max_block_size = orderToBytes(MAX_BUDDY_ORDER);
+        // Seed greedily from largest fitting order down so arbitrary pool capacities work on SBCs
         var offset: usize = 0;
-        while (offset + max_block_size <= total_capacity) : (offset += max_block_size) {
-            const order_idx = MAX_BUDDY_ORDER - MIN_BUDDY_ORDER;
-            try self.free_lists[order_idx].append(std.heap.c_allocator, offset);
-            try self.block_orders.put(offset, MAX_BUDDY_ORDER);
+        var order: usize = MAX_BUDDY_ORDER;
+        while (true) {
+            const block_size = orderToBytes(order);
+            while (offset + block_size <= total_capacity) : (offset += block_size) {
+                const order_idx = order - MIN_BUDDY_ORDER;
+                try self.free_lists[order_idx].append(std.heap.c_allocator, offset);
+                try self.block_orders.put(offset, order);
+            }
+            if (order == MIN_BUDDY_ORDER) break;
+            order -= 1;
         }
         self.is_init = true;
     }
 
     pub fn alloc(self: *BuddyAllocator, req_bytes: usize) ?struct { offset: usize, allocated_bytes: usize } {
+        if (req_bytes == 0 or req_bytes > orderToBytes(MAX_BUDDY_ORDER)) return null;
         self.lock.lock();
         defer self.lock.unlock();
+        if (!self.is_init) return null;
 
         var target_order = MIN_BUDDY_ORDER;
         while (orderToBytes(target_order) < req_bytes and target_order < MAX_BUDDY_ORDER) {
             target_order += 1;
         }
+        if (orderToBytes(target_order) < req_bytes) return null;
 
         const start_idx = target_order - MIN_BUDDY_ORDER;
         var found_idx: ?usize = null;
@@ -102,8 +99,10 @@ pub const BuddyAllocator = struct {
     pub fn free(self: *BuddyAllocator, offset: usize) usize {
         self.lock.lock();
         defer self.lock.unlock();
+        if (!self.is_init) return 0;
 
-        var current_order = self.block_orders.get(offset) orelse MIN_BUDDY_ORDER;
+        const removed = self.block_orders.fetchRemove(offset) orelse return 0;
+        var current_order = removed.value;
         var current_offset = offset;
         var coalesced_count: usize = 0;
 

@@ -63,9 +63,9 @@ pub const Writer = struct {
         return Dynamic.initNone();
     }
 
-    pub fn get_value(self: *Writer) Dynamic {
-        const alloc = std.heap.c_allocator;
-        const out = alloc.dupe(u8, self.writer_engine.getOutput()) catch unreachable;
+    pub fn get_value(self: *Writer) anyerror!Dynamic {
+        const alloc = @import("datatype/arena.zig").alloc;
+        const out = try alloc.dupe(u8, self.writer_engine.getOutput());
         return Dynamic.initStr(out);
     }
 };
@@ -140,7 +140,7 @@ pub const DictWriter = struct {
         return Dynamic.initNone();
     }
 
-    pub fn get_value(self: *DictWriter) Dynamic {
+    pub fn get_value(self: *DictWriter) anyerror!Dynamic {
         return self.writer_inst.get_value();
     }
 };

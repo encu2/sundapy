@@ -1,5 +1,6 @@
 const std = @import("std");
 const Dynamic = @import("datatype/dynamic.zig").Dynamic;
+pub const abc = @import("collections_abc.zig");
 
 inline fn toSlice(d: Dynamic) []const u8 {
     return switch (d.value) {
@@ -12,16 +13,21 @@ inline fn toSlice(d: Dynamic) []const u8 {
 // ---------------------------------------------------------------------------
 // deque
 // ---------------------------------------------------------------------------
+fn clampCap(v: i64) usize {
+    return @intCast(@min(@as(u64, std.math.maxInt(usize)), @as(u64, @intCast(@max(0, v)))));
+}
+
 fn dq_append(alloc: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (a.len < 2) return error.TypeError;
+    if (a.len < 2 or a[0].value != .dict_type) return error.TypeError;
     const s = a[0].value.dict_type;
-    const items_dyn = s.get(Dynamic.initStr("_items")).?;
+    const items_dyn = s.get(Dynamic.initStr("_items")) orelse return error.TypeError;
+    if (items_dyn.value != .list_type) return error.TypeError;
     var l = items_dyn.value.list_type;
     const maxlen_dyn = s.get(Dynamic.initStr("_maxlen")) orelse Dynamic.initNone();
     if (!maxlen_dyn.isNone()) {
         const ml = maxlen_dyn.toInt();
         if (ml <= 0) return Dynamic.initNone();
-        if (l.items.items.len >= @as(usize, @intCast(ml))) _ = l.items.orderedRemove(0);
+        if (l.items.items.len >= clampCap(ml)) _ = l.items.orderedRemove(0);
     }
     try l.items.append(alloc, a[1]);
     try s.put(Dynamic.initStr("_items"), Dynamic{ .value = .{ .list_type = l } });
@@ -29,15 +35,16 @@ fn dq_append(alloc: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror
 }
 
 fn dq_appendleft(alloc: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (a.len < 2) return error.TypeError;
+    if (a.len < 2 or a[0].value != .dict_type) return error.TypeError;
     const s = a[0].value.dict_type;
-    const items_dyn = s.get(Dynamic.initStr("_items")).?;
+    const items_dyn = s.get(Dynamic.initStr("_items")) orelse return error.TypeError;
+    if (items_dyn.value != .list_type) return error.TypeError;
     var l = items_dyn.value.list_type;
     const maxlen_dyn = s.get(Dynamic.initStr("_maxlen")) orelse Dynamic.initNone();
     if (!maxlen_dyn.isNone()) {
         const ml = maxlen_dyn.toInt();
         if (ml <= 0) return Dynamic.initNone();
-        if (l.items.items.len >= @as(usize, @intCast(ml))) _ = l.items.pop();
+        if (l.items.items.len >= clampCap(ml)) _ = l.items.pop();
     }
     try l.items.insert(alloc, 0, a[1]);
     try s.put(Dynamic.initStr("_items"), Dynamic{ .value = .{ .list_type = l } });
@@ -45,8 +52,10 @@ fn dq_appendleft(alloc: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anye
 }
 
 fn dq_pop(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+    if (a.len < 1 or a[0].value != .dict_type) return error.TypeError;
     const s = a[0].value.dict_type;
-    const items_dyn = s.get(Dynamic.initStr("_items")).?;
+    const items_dyn = s.get(Dynamic.initStr("_items")) orelse return error.TypeError;
+    if (items_dyn.value != .list_type) return error.TypeError;
     var l = items_dyn.value.list_type;
     if (l.items.items.len == 0) return error.IndexError;
     const res = l.items.pop().?;
@@ -55,8 +64,10 @@ fn dq_pop(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynami
 }
 
 fn dq_popleft(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+    if (a.len < 1 or a[0].value != .dict_type) return error.TypeError;
     const s = a[0].value.dict_type;
-    const items_dyn = s.get(Dynamic.initStr("_items")).?;
+    const items_dyn = s.get(Dynamic.initStr("_items")) orelse return error.TypeError;
+    if (items_dyn.value != .list_type) return error.TypeError;
     var l = items_dyn.value.list_type;
     if (l.items.items.len == 0) return error.IndexError;
     const res = l.items.orderedRemove(0);
@@ -65,12 +76,17 @@ fn dq_popleft(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dy
 }
 
 fn dq_len(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    return Dynamic.initInt(@intCast(a[0].value.dict_type.get(Dynamic.initStr("_items")).?.value.list_type.items.items.len));
+    if (a.len < 1 or a[0].value != .dict_type) return error.TypeError;
+    const id = a[0].value.dict_type.get(Dynamic.initStr("_items")) orelse return error.TypeError;
+    if (id.value != .list_type) return error.TypeError;
+    return Dynamic.initInt(@intCast(id.value.list_type.items.items.len));
 }
 
 fn dq_getitem(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (a.len < 2) return error.TypeError;
-    const list = a[0].value.dict_type.get(Dynamic.initStr("_items")).?.value.list_type.items;
+    if (a.len < 2 or a[0].value != .dict_type) return error.TypeError;
+    const id = a[0].value.dict_type.get(Dynamic.initStr("_items")) orelse return error.TypeError;
+    if (id.value != .list_type) return error.TypeError;
+    const list = id.value.list_type.items;
     var idx = a[1].toInt();
     const n = @as(i64, @intCast(list.items.len));
     if (idx < 0) idx += n;
@@ -79,7 +95,10 @@ fn dq_getitem(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dy
 }
 
 fn dq_str(alloc: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    const list = a[0].value.dict_type.get(Dynamic.initStr("_items")).?.value.list_type.items;
+    if (a.len < 1 or a[0].value != .dict_type) return error.TypeError;
+    const id = a[0].value.dict_type.get(Dynamic.initStr("_items")) orelse return error.TypeError;
+    if (id.value != .list_type) return error.TypeError;
+    const list = id.value.list_type.items;
     var buf = std.ArrayList(u8).empty;
     try buf.appendSlice(alloc, "deque([");
     for (list.items, 0..) |it, i| {
@@ -103,8 +122,8 @@ fn deque_impl(iter_arg: anytype, maxlen_arg: anytype) Dynamic {
     }
     if (!ml_dyn.isNone()) {
         const ml = ml_dyn.toInt();
-        if (ml >= 0 and list.items.len > @as(usize, @intCast(ml))) {
-            const start = list.items.len - @as(usize, @intCast(ml));
+        if (ml >= 0 and list.items.len > clampCap(ml)) {
+            const start = list.items.len - clampCap(ml);
             var trimmed = std.ArrayList(Dynamic).empty;
             for (list.items[start..]) |it| trimmed.append(alloc, it) catch {};
             list = trimmed;
@@ -113,7 +132,7 @@ fn deque_impl(iter_arg: anytype, maxlen_arg: anytype) Dynamic {
 
     var d = Dynamic.initDict(alloc);
     d.setSubscript(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true));
-    d.setSubscript(Dynamic.initStr("_items"), Dynamic{ .value = .{ .list_type = .{ .items = list } } });
+    d.setSubscript(Dynamic.initStr("_items"), Dynamic.initList(list));
     d.setSubscript(Dynamic.initStr("_maxlen"), ml_dyn);
     d.setSubscript(Dynamic.initStr("append"), Dynamic{ .value = .{ .func_type_slice = dq_append } });
     d.setSubscript(Dynamic.initStr("appendleft"), Dynamic{ .value = .{ .func_type_slice = dq_appendleft } });
@@ -262,9 +281,10 @@ fn nt_inst_str(alloc: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerr
 }
 
 fn nt_factory_call(alloc: std.mem.Allocator, a: []const Dynamic, kw: ?Dynamic) anyerror!Dynamic {
+    if (a.len < 1 or a[0].value != .dict_type) return error.TypeError;
     const self = a[0].value.dict_type;
     const name = self.get(Dynamic.initStr("_name")) orelse Dynamic.initStr("namedtuple");
-    const fields = self.get(Dynamic.initStr("_fields")).?;
+    const fields = self.get(Dynamic.initStr("_fields")) orelse return error.TypeError;
     const n_fields = fields.len();
     const args = if (a.len > 1) a[1..] else &[_]Dynamic{};
 
@@ -357,6 +377,7 @@ pub fn builtin_getattr(attr: []const u8) Dynamic {
             return ChainMap_impl(if (a.len > 0) a[0] else Dynamic.initNone());
         }
     }.f } };
+    if (std.mem.eql(u8, attr, "abc")) return abc.asDict();
     return Dynamic.initNone();
 }
 

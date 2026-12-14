@@ -52,7 +52,9 @@ pub const get_raw_pointer = gateway.get_raw_pointer;
 
 // Driver exports
 pub const BackendType = driver.BackendType;
-pub const active_backend = driver.active_backend;
+/// Live view of the selected backend (a `const` cannot copy a runtime `var`; reading
+/// `driver.active_backend` by value here was a latent compile error whenever referenced).
+pub const active_backend = &driver.active_backend;
 pub const initGpuDriver = driver.initGpuDriver;
 pub const get_backend = driver.get_backend;
 pub const get_device_name = driver.get_device_name;
@@ -165,34 +167,39 @@ pub fn alloc(size: Dynamic) anyerror!Dynamic {
         return error.TypeError;
     }
 
-    const byte_len = s * @sizeOf(f32);
+    const byte_len = std.math.mul(usize, s, @sizeOf(f32)) catch return error.Overflow;
     _ = @import("gpu_budget.zig").autoCompactIfNeeded(byte_len);
 
-    if (driver.active_backend == .cuda and driver.cuda_api != null and driver.cuda_api.?.cuMemAllocManaged != null) {
+    if (s > 0 and driver.active_backend == .cuda and driver.cuda_api != null and driver.cuda_api.?.cuMemAllocManaged != null) {
         var cu_ptr: driver.CUdeviceptr = 0;
         // CU_MEM_ATTACH_GLOBAL = 1
-        if (driver.cuda_api.?.cuMemAllocManaged.?(&cu_ptr, byte_len, 1) == driver.CUDA_SUCCESS) {
-            const host_slice: [*]f32 = @ptrFromInt(cu_ptr);
-            @memset(host_slice[0..s], 0.0);
-
-            const buf = try std.heap.c_allocator.create(GpuBuffer);
-            buf.* = GpuBuffer{
-                .allocator = std.heap.c_allocator,
-                .size = s,
-                .data = host_slice[0..s],
-                .dev_ptr = cu_ptr,
-                .is_device_allocated = true,
-                .is_managed = true,
-            };
-            @import("gpu_budget.zig").registerBuffer(buf);
-            return buf.asDynamic();
+        if (driver.cuda_api.?.cuMemAllocManaged.?(&cu_ptr, byte_len, 1) == driver.CUDA_SUCCESS and cu_ptr != 0) {
+            if (std.math.cast(usize, cu_ptr)) |addr| {
+                const buf = std.heap.c_allocator.create(GpuBuffer) catch |err| {
+                    driver.freeCudaDevicePtr(cu_ptr);
+                    return err;
+                };
+                const host_slice: [*]f32 = @ptrFromInt(addr);
+                @memset(host_slice[0..s], 0.0);
+                buf.* = GpuBuffer{
+                    .allocator = std.heap.c_allocator,
+                    .size = s,
+                    .data = host_slice[0..s],
+                    .dev_ptr = cu_ptr,
+                    .is_device_allocated = true,
+                    .is_managed = true,
+                };
+                @import("gpu_budget.zig").registerBuffer(buf);
+                return buf.asDynamic();
+            }
+            driver.freeCudaDevicePtr(cu_ptr);
         }
     }
 
     const buf = try GpuBuffer.init(std.heap.c_allocator, s);
-    if (driver.active_backend == .cuda and driver.cuda_api != null) {
+    if (byte_len > 0 and driver.active_backend == .cuda and driver.cuda_api != null) {
         var cu_ptr: driver.CUdeviceptr = 0;
-        if (driver.cuda_api.?.cuMemAlloc(&cu_ptr, byte_len) == driver.CUDA_SUCCESS) {
+        if (driver.cuda_api.?.cuMemAlloc(&cu_ptr, byte_len) == driver.CUDA_SUCCESS and cu_ptr != 0) {
             buf.dev_ptr = cu_ptr;
             buf.is_device_allocated = true;
             _ = driver.cuda_api.?.cuMemcpyHtoD(cu_ptr, buf.data.ptr, byte_len);
@@ -239,7 +246,8 @@ pub fn allocDtype(size: Dynamic, dtype_dyn: Dynamic) anyerror!Dynamic {
     if (dtype_dyn.value == .str_type) {
         dt = gpu_types.GpuDtype.fromString(dtype_dyn.value.str_type);
     }
-    _ = @import("gpu_budget.zig").autoCompactIfNeeded(s * dt.sizeOf());
+    const dtype_bytes = std.math.mul(usize, s, dt.sizeOf()) catch return error.Overflow;
+    _ = @import("gpu_budget.zig").autoCompactIfNeeded(dtype_bytes);
     const buf = try GpuBuffer.initWithDtype(std.heap.c_allocator, s, dt);
     @import("gpu_budget.zig").registerBuffer(buf);
     return buf.asDynamic();
@@ -247,6 +255,7 @@ pub fn allocDtype(size: Dynamic, dtype_dyn: Dynamic) anyerror!Dynamic {
 
 pub const alloc_dtype = allocDtype;
 pub const alloc_typed = allocDtype;
+pub const free = extra_attrs.free_buf;
 
 fn alloc_slice(allocator_mem: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) anyerror!Dynamic {
     _ = allocator_mem;

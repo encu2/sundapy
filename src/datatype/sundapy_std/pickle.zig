@@ -13,6 +13,7 @@ const BININT1: u8 = 'K';
 const BININT2: u8 = 'M';
 const BININT: u8 = 'J';
 const BINFLOAT: u8 = 'G';
+const LONG1: u8 = 0x8a;
 const SHORT_BINBYTES: u8 = 'C';
 const BINBYTES: u8 = 'B';
 const SHORT_BINUNICODE: u8 = 0x8c;
@@ -25,6 +26,8 @@ const EMPTY_TUPLE: u8 = ')';
 const MARK: u8 = '(';
 const TUPLE: u8 = 't';
 
+const MAX_PICKLE_DEPTH: usize = 256;
+
 fn toSlice(d: Dynamic) []const u8 {
     return switch (d.value) {
         .bytes_type => |b| b,
@@ -34,22 +37,31 @@ fn toSlice(d: Dynamic) []const u8 {
     };
 }
 
-fn writePickleVal(d: Dynamic, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+fn appendIntLe(comptime T: type, out: *std.ArrayList(u8), alloc: std.mem.Allocator, val: T) !void {
+    var buf: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &buf, val, .little);
+    try out.appendSlice(alloc, &buf);
+}
+
+fn writePickleVal(d: Dynamic, out: *std.ArrayList(u8), alloc: std.mem.Allocator, depth: usize) !void {
+    if (depth >= MAX_PICKLE_DEPTH) return error.RecursionError;
     switch (d.value) {
         .none_type => try out.append(alloc, NONE),
         .bool_type => |b| try out.append(alloc, if (b) NEWTRUE else NEWFALSE),
         .i64_type => |i| {
             if (i >= 0 and i <= 255) {
                 try out.append(alloc, BININT1);
-                try out.append(alloc, @truncate(@as(u64, @bitCast(i))));
+                try out.append(alloc, @intCast(i));
             } else if (i >= 0 and i <= 65535) {
                 try out.append(alloc, BININT2);
-                const u16_val: u16 = @truncate(@as(u64, @bitCast(i)));
-                try out.appendSlice(alloc, std.mem.asBytes(&u16_val));
-            } else {
+                try appendIntLe(u16, out, alloc, @intCast(i));
+            } else if (i >= -2147483648 and i <= 2147483647) {
                 try out.append(alloc, BININT);
-                const i32_val: i32 = @truncate(i);
-                try out.appendSlice(alloc, std.mem.asBytes(&i32_val));
+                try appendIntLe(i32, out, alloc, @intCast(i));
+            } else {
+                try out.append(alloc, LONG1);
+                try out.append(alloc, 8);
+                try appendIntLe(i64, out, alloc, i);
             }
         },
         .float_type => |f| {
@@ -62,38 +74,38 @@ fn writePickleVal(d: Dynamic, out: *std.ArrayList(u8), alloc: std.mem.Allocator)
         .str_type => |s| {
             if (s.len <= 255) {
                 try out.append(alloc, SHORT_BINUNICODE);
-                try out.append(alloc, @truncate(s.len));
+                try out.append(alloc, @intCast(s.len));
                 try out.appendSlice(alloc, s);
             } else {
+                if (s.len > std.math.maxInt(u32)) return error.OverflowError;
                 try out.append(alloc, BINUNICODE);
-                const len: u32 = @truncate(s.len);
-                try out.appendSlice(alloc, std.mem.asBytes(&len));
+                try appendIntLe(u32, out, alloc, @intCast(s.len));
                 try out.appendSlice(alloc, s);
             }
         },
         .bytes_type => |b| {
             if (b.len <= 255) {
                 try out.append(alloc, SHORT_BINBYTES);
-                try out.append(alloc, @truncate(b.len));
+                try out.append(alloc, @intCast(b.len));
                 try out.appendSlice(alloc, b);
             } else {
+                if (b.len > std.math.maxInt(u32)) return error.OverflowError;
                 try out.append(alloc, BINBYTES);
-                const len: u32 = @truncate(b.len);
-                try out.appendSlice(alloc, std.mem.asBytes(&len));
+                try appendIntLe(u32, out, alloc, @intCast(b.len));
                 try out.appendSlice(alloc, b);
             }
         },
         .list_type => |l| {
             try out.append(alloc, EMPTY_LIST);
             for (l.items.items) |item| {
-                try writePickleVal(item, out, alloc);
+                try writePickleVal(item, out, alloc, depth + 1);
                 try out.append(alloc, APPEND);
             }
         },
         .tuple_type => |t| {
             try out.append(alloc, MARK);
             for (t.items) |item| {
-                try writePickleVal(item, out, alloc);
+                try writePickleVal(item, out, alloc, depth + 1);
             }
             try out.append(alloc, TUPLE);
         },
@@ -101,8 +113,8 @@ fn writePickleVal(d: Dynamic, out: *std.ArrayList(u8), alloc: std.mem.Allocator)
             try out.append(alloc, EMPTY_DICT);
             var iter = dt.map.iterator();
             while (iter.next()) |entry| {
-                try writePickleVal(entry.value_ptr.key, out, alloc);
-                try writePickleVal(entry.value_ptr.value, out, alloc);
+                try writePickleVal(entry.value_ptr.key, out, alloc, depth + 1);
+                try writePickleVal(entry.value_ptr.value, out, alloc, depth + 1);
                 try out.append(alloc, SETITEM);
             }
         },
@@ -119,8 +131,8 @@ pub fn dumps(obj_arg: anytype, proto_arg: anytype) anyerror!Dynamic {
     defer out.deinit(alloc);
 
     try out.append(alloc, PROTO);
-    try out.append(alloc, @truncate(@as(u64, @bitCast(proto))));
-    try writePickleVal(d, &out, alloc);
+    try out.append(alloc, @intCast(@min(@max(proto, 0), 5)));
+    try writePickleVal(d, &out, alloc, 0);
     try out.append(alloc, STOP);
 
     return Dynamic{ .value = .{ .bytes_type = try out.toOwnedSlice(alloc) } };
@@ -144,7 +156,8 @@ pub fn loads(data_arg: anytype) anyerror!Dynamic {
 
         switch (op) {
             PROTO => {
-                if (idx < src.len) idx += 1; // skip proto version byte
+                if (idx >= src.len) return error.UnpicklingError;
+                idx += 1; // skip proto version byte
             },
             STOP => {
                 if (stack.items.len > 0) return stack.pop().?;
@@ -159,19 +172,34 @@ pub fn loads(data_arg: anytype) anyerror!Dynamic {
                 idx += 1;
             },
             BININT2 => {
-                if (idx + 2 > src.len) return error.UnpicklingError;
+                if (src.len - idx < 2) return error.UnpicklingError;
                 const v = std.mem.readInt(u16, src[idx..][0..2], .little);
                 idx += 2;
                 try stack.append(alloc, Dynamic.initInt(v));
             },
             BININT => {
-                if (idx + 4 > src.len) return error.UnpicklingError;
+                if (src.len - idx < 4) return error.UnpicklingError;
                 const v = std.mem.readInt(i32, src[idx..][0..4], .little);
                 idx += 4;
                 try stack.append(alloc, Dynamic.initInt(v));
             },
+            LONG1 => {
+                if (idx >= src.len) return error.UnpicklingError;
+                const n: usize = src[idx];
+                idx += 1;
+                if (n > src.len - idx or n > 8) return error.UnpicklingError;
+                if (n == 0) {
+                    try stack.append(alloc, Dynamic.initInt(0));
+                } else {
+                    const fill: u8 = if ((src[idx + n - 1] & 0x80) != 0) 0xff else 0x00;
+                    var buf: [8]u8 = @splat(fill);
+                    @memcpy(buf[0..n], src[idx .. idx + n]);
+                    try stack.append(alloc, Dynamic.initInt(std.mem.readInt(i64, &buf, .little)));
+                }
+                idx += n;
+            },
             BINFLOAT => {
-                if (idx + 8 > src.len) return error.UnpicklingError;
+                if (src.len - idx < 8) return error.UnpicklingError;
                 const u64_v = std.mem.readInt(u64, src[idx..][0..8], .big);
                 idx += 8;
                 const f: f64 = @bitCast(u64_v);
@@ -179,36 +207,38 @@ pub fn loads(data_arg: anytype) anyerror!Dynamic {
             },
             SHORT_BINUNICODE => {
                 if (idx >= src.len) return error.UnpicklingError;
-                const len = src[idx];
+                const len: usize = src[idx];
                 idx += 1;
-                if (idx + len > src.len) return error.UnpicklingError;
+                if (len > src.len - idx) return error.UnpicklingError;
                 const s = src[idx .. idx + len];
                 idx += len;
                 try stack.append(alloc, Dynamic.initStr(try alloc.dupe(u8, s)));
             },
             BINUNICODE => {
-                if (idx + 4 > src.len) return error.UnpicklingError;
-                const len = std.mem.readInt(u32, src[idx..][0..4], .little);
+                if (src.len - idx < 4) return error.UnpicklingError;
+                const len_u32 = std.mem.readInt(u32, src[idx..][0..4], .little);
                 idx += 4;
-                if (idx + len > src.len) return error.UnpicklingError;
+                const len = std.math.cast(usize, len_u32) orelse return error.UnpicklingError;
+                if (len > src.len - idx) return error.UnpicklingError;
                 const s = src[idx .. idx + len];
                 idx += len;
                 try stack.append(alloc, Dynamic.initStr(try alloc.dupe(u8, s)));
             },
             SHORT_BINBYTES => {
                 if (idx >= src.len) return error.UnpicklingError;
-                const len = src[idx];
+                const len: usize = src[idx];
                 idx += 1;
-                if (idx + len > src.len) return error.UnpicklingError;
+                if (len > src.len - idx) return error.UnpicklingError;
                 const b = src[idx .. idx + len];
                 idx += len;
                 try stack.append(alloc, Dynamic{ .value = .{ .bytes_type = try alloc.dupe(u8, b) } });
             },
             BINBYTES => {
-                if (idx + 4 > src.len) return error.UnpicklingError;
-                const len = std.mem.readInt(u32, src[idx..][0..4], .little);
+                if (src.len - idx < 4) return error.UnpicklingError;
+                const len_u32 = std.mem.readInt(u32, src[idx..][0..4], .little);
                 idx += 4;
-                if (idx + len > src.len) return error.UnpicklingError;
+                const len = std.math.cast(usize, len_u32) orelse return error.UnpicklingError;
+                if (len > src.len - idx) return error.UnpicklingError;
                 const b = src[idx .. idx + len];
                 idx += len;
                 try stack.append(alloc, Dynamic{ .value = .{ .bytes_type = try alloc.dupe(u8, b) } });
@@ -218,11 +248,10 @@ pub fn loads(data_arg: anytype) anyerror!Dynamic {
             },
             APPEND => {
                 if (stack.items.len < 2) return error.UnpicklingError;
+                const list = &stack.items[stack.items.len - 2];
+                if (list.value != .list_type) return error.UnpicklingError;
                 const item = stack.pop().?;
-                var list = &stack.items[stack.items.len - 1];
-                if (list.value == .list_type) {
-                    try list.value.list_type.items.append(alloc, item);
-                }
+                try list.value.list_type.items.append(alloc, item);
             },
             EMPTY_DICT => {
                 const dict = Dynamic.initDict(alloc);
@@ -230,18 +259,21 @@ pub fn loads(data_arg: anytype) anyerror!Dynamic {
             },
             SETITEM => {
                 if (stack.items.len < 3) return error.UnpicklingError;
+                var dict = stack.items[stack.items.len - 3];
+                if (dict.value != .dict_type) return error.UnpicklingError;
                 const val = stack.pop().?;
                 const key = stack.pop().?;
-                var dict = stack.items[stack.items.len - 1];
                 _ = try dict.setDynamicItem(key, val);
             },
             MARK => {
                 try mark_stack.append(alloc, stack.items.len);
             },
             TUPLE => {
-                const m = if (mark_stack.items.len > 0) (mark_stack.pop() orelse 0) else 0;
+                const m = mark_stack.pop() orelse return error.UnpicklingError;
+                if (m > stack.items.len) return error.UnpicklingError;
                 const count = stack.items.len - m;
                 const items = try alloc.alloc(Dynamic, count);
+                errdefer alloc.free(items);
                 var i: usize = 0;
                 while (i < count) : (i += 1) {
                     items[i] = stack.items[m + i];
@@ -252,7 +284,7 @@ pub fn loads(data_arg: anytype) anyerror!Dynamic {
             EMPTY_TUPLE => {
                 try stack.append(alloc, Dynamic{ .value = .{ .tuple_type = .{ .items = &[_]Dynamic{}, .allocator = null } } });
             },
-            else => {},
+            else => return error.UnpicklingError,
         }
     }
 

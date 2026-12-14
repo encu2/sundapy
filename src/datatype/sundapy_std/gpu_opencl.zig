@@ -1,6 +1,7 @@
 const std = @import("std");
 const dynamic = @import("datatype/dynamic.zig");
 const Dynamic = dynamic.Dynamic;
+const sync = @import("gpu_sync.zig");
 
 extern "c" fn dlopen(filename: ?[*:0]const u8, flag: c_int) ?*anyopaque;
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
@@ -40,9 +41,9 @@ pub const CL_DEVICE_GLOBAL_MEM_SIZE: u32 = 0x101F;
 
 pub var cl_handle: ?*anyopaque = null;
 pub var is_opencl_initialized: bool = false;
-pub var cl_platform_name: [256]u8 = [_]u8{0} ** 256;
+pub var cl_platform_name: [256]u8 = @splat(0);
 pub var cl_platform_name_len: usize = 0;
-pub var cl_device_name: [256]u8 = [_]u8{0} ** 256;
+pub var cl_device_name: [256]u8 = @splat(0);
 pub var cl_device_name_len: usize = 0;
 pub var cl_compute_units: u32 = 0;
 pub var cl_device_count: u32 = 0;
@@ -51,10 +52,14 @@ var clGetPlatformIDsFn: ?*const fn (u32, ?[*]cl_platform_id, *u32) callconv(.c) 
 var clGetPlatformInfoFn: ?*const fn (cl_platform_id, u32, usize, ?*anyopaque, ?*usize) callconv(.c) cl_int = null;
 var clGetDeviceIDsFn: ?*const fn (cl_platform_id, cl_device_type, u32, ?[*]cl_device_id, *u32) callconv(.c) cl_int = null;
 var clGetDeviceInfoFn: ?*const fn (cl_device_id, u32, usize, ?*anyopaque, ?*usize) callconv(.c) cl_int = null;
+var cl_init_mtx: sync.FutexMutex = .{};
 
 const OPENCL_LIB_PATHS = [_][*:0]const u8{
     "/usr/lib/libOpenCL.so.1",
     "/usr/lib/libOpenCL.so",
+    "/usr/lib/aarch64-linux-gnu/libOpenCL.so.1",
+    "/usr/lib/aarch64-linux-gnu/libOpenCL.so",
+    "/usr/lib/arm-linux-gnueabihf/libOpenCL.so.1",
     "/usr/lib/x86_64-linux-gnu/libOpenCL.so.1",
     "/usr/lib/x86_64-linux-gnu/libOpenCL.so",
     "/usr/lib64/libOpenCL.so.1",
@@ -64,6 +69,9 @@ const OPENCL_LIB_PATHS = [_][*:0]const u8{
 };
 
 pub fn initOpenCLDriver() bool {
+    cl_init_mtx.lock();
+    defer cl_init_mtx.unlock();
+
     if (is_opencl_initialized) return cl_handle != null;
     is_opencl_initialized = true;
 
@@ -76,40 +84,43 @@ pub fn initOpenCLDriver() bool {
             const getDevInfo = dlsym(handle, "clGetDeviceInfo");
 
             if (getPlatforms != null and getPlatInfo != null and getDevices != null and getDevInfo != null) {
-                clGetPlatformIDsFn = @ptrCast(getPlatforms);
-                clGetPlatformInfoFn = @ptrCast(getPlatInfo);
-                clGetDeviceIDsFn = @ptrCast(getDevices);
-                clGetDeviceInfoFn = @ptrCast(getDevInfo);
+                clGetPlatformIDsFn = @ptrCast(@alignCast(getPlatforms));
+                clGetPlatformInfoFn = @ptrCast(@alignCast(getPlatInfo));
+                clGetDeviceIDsFn = @ptrCast(@alignCast(getDevices));
+                clGetDeviceInfoFn = @ptrCast(@alignCast(getDevInfo));
 
                 var num_platforms: u32 = 0;
                 if (clGetPlatformIDsFn.?(0, null, &num_platforms) == CL_SUCCESS and num_platforms > 0) {
                     var platforms: [8]cl_platform_id = undefined;
+                    var got_plat: u32 = 0;
                     const fetch_plat = @min(num_platforms, 8);
-                    if (clGetPlatformIDsFn.?(fetch_plat, &platforms, &num_platforms) == CL_SUCCESS) {
-                        cl_handle = handle;
-
-                        // Query primary platform info
-                        var size_ret: usize = 0;
-                        _ = clGetPlatformInfoFn.?(platforms[0], CL_PLATFORM_NAME, 255, &cl_platform_name, &size_ret);
-                        cl_platform_name_len = std.mem.indexOfScalar(u8, &cl_platform_name, 0) orelse @min(size_ret, 255);
-
-                        // Query devices on primary platform
+                    if (clGetPlatformIDsFn.?(fetch_plat, &platforms, &got_plat) == CL_SUCCESS and got_plat > 0) {
                         var num_devices: u32 = 0;
                         if (clGetDeviceIDsFn.?(platforms[0], CL_DEVICE_TYPE_ALL, 0, null, &num_devices) == CL_SUCCESS and num_devices > 0) {
-                            cl_device_count = num_devices;
                             var devices: [16]cl_device_id = undefined;
+                            var got_dev: u32 = 0;
                             const fetch_dev = @min(num_devices, 16);
-                            if (clGetDeviceIDsFn.?(platforms[0], CL_DEVICE_TYPE_ALL, fetch_dev, &devices, &num_devices) == CL_SUCCESS) {
-                                _ = clGetDeviceInfoFn.?(devices[0], CL_DEVICE_NAME, 255, &cl_device_name, &size_ret);
-                                cl_device_name_len = std.mem.indexOfScalar(u8, &cl_device_name, 0) orelse @min(size_ret, 255);
+                            if (clGetDeviceIDsFn.?(platforms[0], CL_DEVICE_TYPE_ALL, fetch_dev, &devices, &got_dev) == CL_SUCCESS and got_dev > 0) {
+                                cl_handle = handle;
+                                cl_device_count = num_devices;
+
+                                var size_ret: usize = 0;
+                                if (clGetPlatformInfoFn.?(platforms[0], CL_PLATFORM_NAME, 255, &cl_platform_name, &size_ret) == CL_SUCCESS) {
+                                    cl_platform_name_len = std.mem.indexOfScalar(u8, &cl_platform_name, 0) orelse @min(size_ret, 255);
+                                }
+
+                                size_ret = 0;
+                                if (clGetDeviceInfoFn.?(devices[0], CL_DEVICE_NAME, 255, &cl_device_name, &size_ret) == CL_SUCCESS) {
+                                    cl_device_name_len = std.mem.indexOfScalar(u8, &cl_device_name, 0) orelse @min(size_ret, 255);
+                                }
 
                                 var cus: u32 = 0;
                                 if (clGetDeviceInfoFn.?(devices[0], CL_DEVICE_MAX_COMPUTE_UNITS, @sizeOf(u32), &cus, null) == CL_SUCCESS) {
                                     cl_compute_units = cus;
                                 }
+                                return true;
                             }
                         }
-                        return true;
                     }
                 }
             }

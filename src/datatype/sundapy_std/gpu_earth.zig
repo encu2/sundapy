@@ -8,6 +8,7 @@ const math3d = @import("gpu_math3d.zig");
 const Vec3 = math3d.Vec3;
 const driver = @import("gpu_driver.zig");
 const earth_cuda = @import("gpu_earth_cuda.zig");
+const sync = @import("gpu_sync.zig");
 
 // ============================================================================
 // Photorealistic 3D Earth Engine: NASA Blue Marble, Black Marble & Clouds
@@ -23,27 +24,37 @@ const TOTAL_TEX_BYTES: usize = DAY_SIZE + NIGHT_SIZE + CLOUD_SIZE;
 
 var texture_data: [TOTAL_TEX_BYTES]u8 = undefined;
 var textures_loaded: bool = false;
+var tex_mtx: sync.FutexMutex = .{};
 
 fn loadTextures() bool {
+    if (@atomicLoad(bool, &textures_loaded, .acquire)) return true;
+    tex_mtx.lock();
+    defer tex_mtx.unlock();
     if (textures_loaded) return true;
     const paths = [_][*:0]const u8{
         "assets/earth/earth_packed_512x256.bin",
-        "/home/encu/myCode/zigCode/pythonZigZag/assets/earth/earth_packed_512x256.bin",
+        "../assets/earth/earth_packed_512x256.bin",
+        "../../assets/earth/earth_packed_512x256.bin",
     };
     for (paths) |p| {
         const rc = std.os.linux.open(p, .{ .ACCMODE = .RDONLY }, 0);
-        const fd: i32 = @bitCast(@as(u32, @truncate(rc)));
-        if (fd >= 0) {
+        const s_rc: isize = @bitCast(rc);
+        if (s_rc >= 0) {
+            const fd: i32 = @intCast(s_rc);
             defer _ = std.os.linux.close(fd);
             var total_read: usize = 0;
             while (total_read < TOTAL_TEX_BYTES) {
                 const n = std.os.linux.read(fd, texture_data[total_read..].ptr, TOTAL_TEX_BYTES - total_read);
                 const signed_n: isize = @bitCast(n);
-                if (signed_n <= 0) break;
+                if (signed_n < 0) {
+                    if (signed_n == -4 or signed_n == -11) continue;
+                    break;
+                }
+                if (signed_n == 0) break;
                 total_read += @intCast(signed_n);
             }
             if (total_read == TOTAL_TEX_BYTES) {
-                textures_loaded = true;
+                @atomicStore(bool, &textures_loaded, true, .release);
                 return true;
             }
         }
@@ -78,11 +89,14 @@ fn sampleNasaEarth(p: Vec3, earth_rot: f32, cloud_rot: f32) SampleResult {
     const u_c = (lon_c / two_pi) * @as(f32, @floatFromInt(TEXTURE_W));
     const v = (0.5 - lat / std.math.pi) * @as(f32, @floatFromInt(TEXTURE_H - 1));
 
-    const px: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(u_surf)), 0, @as(i32, @intCast(TEXTURE_W - 1))));
-    const px_c: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(u_c)), 0, @as(i32, @intCast(TEXTURE_W - 1))));
-    const py: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(v)), 0, @as(i32, @intCast(TEXTURE_H - 1))));
+    const safe_us = if (std.math.isFinite(u_surf)) u_surf else 0.0;
+    const safe_uc = if (std.math.isFinite(u_c)) u_c else 0.0;
+    const safe_v = if (std.math.isFinite(v)) v else 0.0;
+    const px: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(std.math.clamp(safe_us, 0.0, @as(f32, @floatFromInt(TEXTURE_W - 1))))), 0, @as(i32, @intCast(TEXTURE_W - 1))));
+    const px_c: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(std.math.clamp(safe_uc, 0.0, @as(f32, @floatFromInt(TEXTURE_W - 1))))), 0, @as(i32, @intCast(TEXTURE_W - 1))));
+    const py: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(std.math.clamp(safe_v, 0.0, @as(f32, @floatFromInt(TEXTURE_H - 1))))), 0, @as(i32, @intCast(TEXTURE_H - 1))));
 
-    if (!textures_loaded) {
+    if (!@atomicLoad(bool, &textures_loaded, .acquire)) {
         // Fallback procedural land/sea
         const n = @sin(lat * 8.0) * @cos(lon * 8.0);
         const is_w = (n < 0.1);
@@ -255,9 +269,12 @@ fn renderEarthRows(p: EarthRowPayload) void {
 
             const out_idx = y * p.w + x;
             if (out_idx < p.buf.data.len) {
-                const r32: u32 = @intFromFloat(@min(255.0, @max(0.0, out_r)));
-                const g32: u32 = @intFromFloat(@min(255.0, @max(0.0, out_g)));
-                const b32: u32 = @intFromFloat(@min(255.0, @max(0.0, out_b)));
+                const sr: f32 = if (std.math.isFinite(out_r)) @max(0.0, out_r) else 0.0;
+                const sg: f32 = if (std.math.isFinite(out_g)) @max(0.0, out_g) else 0.0;
+                const sb: f32 = if (std.math.isFinite(out_b)) @max(0.0, out_b) else 0.0;
+                const r32: u32 = @intFromFloat(@min(255.0, sr));
+                const g32: u32 = @intFromFloat(@min(255.0, sg));
+                const b32: u32 = @intFromFloat(@min(255.0, sb));
                 const dst_words: [*]u32 = @ptrCast(@alignCast(p.buf.data.ptr));
                 dst_words[out_idx] = b32 | (g32 << 8) | (r32 << 16) | 0xff000000;
             }
@@ -284,8 +301,9 @@ pub fn render_3d_earth(
 
     _ = loadTextures();
 
-    const w: usize = if (w_dyn.value == .i64_type) @intCast(@max(1, w_dyn.value.i64_type)) else 80;
-    const h: usize = if (h_dyn.value == .i64_type) @intCast(@max(1, h_dyn.value.i64_type)) else 40;
+    const w: usize = if (w_dyn.value == .i64_type) @intCast(@min(@as(i64, 16384), @max(1, w_dyn.value.i64_type))) else 80;
+    const h: usize = if (h_dyn.value == .i64_type) @intCast(@min(@as(i64, 16384), @max(1, h_dyn.value.i64_type))) else 40;
+    _ = std.math.mul(usize, w, h) catch return error.Overflow;
     const t: f32 = switch (time_dyn.value) {
         .float_type => |f| @floatCast(f),
         .i64_type => |i| @floatFromInt(i),

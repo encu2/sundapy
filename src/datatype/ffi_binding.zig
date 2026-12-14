@@ -10,6 +10,10 @@ pub const BoundFunction = struct {
     restype: u8,
     argtypes: []const u8,
 
+    inline fn intToUsize(v: i64) usize {
+        return @truncate(@as(u64, @bitCast(v)));
+    }
+
     pub fn call(self: *const BoundFunction, allocator: std.mem.Allocator, args: []const Dynamic) anyerror!Dynamic {
         if (args.len != self.argtypes.len) {
             return error.InvalidArgumentCount;
@@ -26,16 +30,17 @@ pub const BoundFunction = struct {
         if (has_float_arg) {
             return self.callWithFloats(args);
         }
+        if (args.len > 6) return error.TooManyArguments;
 
         // Standard integer / pointer registers
-        var uargs: [8]usize = [_]usize{0} ** 8;
+        var uargs: [6]usize = @splat(0);
         for (args, 0..) |arg, idx| {
-            if (idx >= 8) break;
             const tid = self.argtypes[idx];
             switch (tid) {
                 types.TYPE_I8, types.TYPE_I16, types.TYPE_I32, types.TYPE_I64,
-                types.TYPE_U8, types.TYPE_U16, types.TYPE_U32, types.TYPE_U64 => {
-                    uargs[idx] = @as(usize, @bitCast(arg.asInt()));
+                types.TYPE_U8, types.TYPE_U16, types.TYPE_U32, types.TYPE_U64,
+                types.TYPE_PTR => {
+                    uargs[idx] = intToUsize(arg.asInt());
                 },
                 types.TYPE_BOOL => {
                     uargs[idx] = if (arg.toBool()) 1 else 0;
@@ -43,20 +48,21 @@ pub const BoundFunction = struct {
                 types.TYPE_C_STR => {
                     switch (arg.value) {
                         .str_type => |s| {
+                            if (std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidCString;
                             const c_str = try raw_mem.makeCString(allocator, s);
                             uargs[idx] = @intFromPtr(c_str);
                         },
-                        .i64_type => |p| {
-                            uargs[idx] = @as(usize, @bitCast(p));
+                        .bytes_type => |b| {
+                            if (std.mem.indexOfScalar(u8, b, 0) != null) return error.InvalidCString;
+                            const c_str = try raw_mem.makeCString(allocator, b);
+                            uargs[idx] = @intFromPtr(c_str);
                         },
-                        else => uargs[idx] = 0,
+                        .none_type => uargs[idx] = 0,
+                        else => uargs[idx] = intToUsize(arg.asInt()),
                     }
                 },
-                types.TYPE_PTR => {
-                    uargs[idx] = @as(usize, @bitCast(arg.asInt()));
-                },
                 else => {
-                    uargs[idx] = @as(usize, @bitCast(arg.asInt()));
+                    uargs[idx] = intToUsize(arg.asInt());
                 },
             }
         }
@@ -64,81 +70,74 @@ pub const BoundFunction = struct {
         return self.dispatchIntRegisters(args.len, &uargs);
     }
 
-    fn dispatchIntRegisters(self: *const BoundFunction, argc: usize, uargs: *const [8]usize) anyerror!Dynamic {
-        if (self.restype == types.TYPE_VOID) {
-            switch (argc) {
-                0 => { const f: *const fn () callconv(.c) void = @ptrCast(self.fn_ptr); f(); },
-                1 => { const f: *const fn (usize) callconv(.c) void = @ptrCast(self.fn_ptr); f(uargs[0]); },
-                2 => { const f: *const fn (usize, usize) callconv(.c) void = @ptrCast(self.fn_ptr); f(uargs[0], uargs[1]); },
-                3 => { const f: *const fn (usize, usize, usize) callconv(.c) void = @ptrCast(self.fn_ptr); f(uargs[0], uargs[1], uargs[2]); },
-                4 => { const f: *const fn (usize, usize, usize, usize) callconv(.c) void = @ptrCast(self.fn_ptr); f(uargs[0], uargs[1], uargs[2], uargs[3]); },
-                5 => { const f: *const fn (usize, usize, usize, usize, usize) callconv(.c) void = @ptrCast(self.fn_ptr); f(uargs[0], uargs[1], uargs[2], uargs[3], uargs[4]); },
-                6 => { const f: *const fn (usize, usize, usize, usize, usize, usize) callconv(.c) void = @ptrCast(self.fn_ptr); f(uargs[0], uargs[1], uargs[2], uargs[3], uargs[4], uargs[5]); },
-                else => return error.TooManyArguments,
-            }
-            return Dynamic.initNone();
-        }
-
-        if (self.restype == types.TYPE_F64 or self.restype == types.TYPE_F32) {
-            const ret: f64 = switch (argc) {
-                0 => @as(*const fn () callconv(.c) f64, @ptrCast(self.fn_ptr))(),
-                1 => @as(*const fn (usize) callconv(.c) f64, @ptrCast(self.fn_ptr))(uargs[0]),
-                2 => @as(*const fn (usize, usize) callconv(.c) f64, @ptrCast(self.fn_ptr))(uargs[0], uargs[1]),
-                3 => @as(*const fn (usize, usize, usize) callconv(.c) f64, @ptrCast(self.fn_ptr))(uargs[0], uargs[1], uargs[2]),
-                4 => @as(*const fn (usize, usize, usize, usize) callconv(.c) f64, @ptrCast(self.fn_ptr))(uargs[0], uargs[1], uargs[2], uargs[3]),
-                else => return error.TooManyArguments,
-            };
-            return Dynamic.initFloat(ret);
-        }
-
-        const raw_ret: i64 = switch (argc) {
-            0 => @as(*const fn () callconv(.c) i64, @ptrCast(self.fn_ptr))(),
-            1 => @as(*const fn (usize) callconv(.c) i64, @ptrCast(self.fn_ptr))(uargs[0]),
-            2 => @as(*const fn (usize, usize) callconv(.c) i64, @ptrCast(self.fn_ptr))(uargs[0], uargs[1]),
-            3 => @as(*const fn (usize, usize, usize) callconv(.c) i64, @ptrCast(self.fn_ptr))(uargs[0], uargs[1], uargs[2]),
-            4 => @as(*const fn (usize, usize, usize, usize) callconv(.c) i64, @ptrCast(self.fn_ptr))(uargs[0], uargs[1], uargs[2], uargs[3]),
-            5 => @as(*const fn (usize, usize, usize, usize, usize) callconv(.c) i64, @ptrCast(self.fn_ptr))(uargs[0], uargs[1], uargs[2], uargs[3], uargs[4]),
-            6 => @as(*const fn (usize, usize, usize, usize, usize, usize) callconv(.c) i64, @ptrCast(self.fn_ptr))(uargs[0], uargs[1], uargs[2], uargs[3], uargs[4], uargs[5]),
-            else => return error.TooManyArguments,
+    fn invokeWithIntArgs(comptime R: type, fn_ptr: *anyopaque, argc: usize, uargs: *const [6]usize) !R {
+        return switch (argc) {
+            0 => @as(*const fn () callconv(.c) R, @ptrCast(@alignCast(fn_ptr)))(),
+            1 => @as(*const fn (usize) callconv(.c) R, @ptrCast(@alignCast(fn_ptr)))(uargs[0]),
+            2 => @as(*const fn (usize, usize) callconv(.c) R, @ptrCast(@alignCast(fn_ptr)))(uargs[0], uargs[1]),
+            3 => @as(*const fn (usize, usize, usize) callconv(.c) R, @ptrCast(@alignCast(fn_ptr)))(uargs[0], uargs[1], uargs[2]),
+            4 => @as(*const fn (usize, usize, usize, usize) callconv(.c) R, @ptrCast(@alignCast(fn_ptr)))(uargs[0], uargs[1], uargs[2], uargs[3]),
+            5 => @as(*const fn (usize, usize, usize, usize, usize) callconv(.c) R, @ptrCast(@alignCast(fn_ptr)))(uargs[0], uargs[1], uargs[2], uargs[3], uargs[4]),
+            6 => @as(*const fn (usize, usize, usize, usize, usize, usize) callconv(.c) R, @ptrCast(@alignCast(fn_ptr)))(uargs[0], uargs[1], uargs[2], uargs[3], uargs[4], uargs[5]),
+            else => error.TooManyArguments,
         };
+    }
 
+    fn dispatchIntRegisters(self: *const BoundFunction, argc: usize, uargs: *const [6]usize) anyerror!Dynamic {
         return switch (self.restype) {
-            types.TYPE_BOOL => Dynamic.initBool(raw_ret != 0),
+            types.TYPE_VOID => {
+                try invokeWithIntArgs(void, self.fn_ptr, argc, uargs);
+                return Dynamic.initNone();
+            },
+            types.TYPE_F32 => Dynamic.initFloat(@floatCast(try invokeWithIntArgs(f32, self.fn_ptr, argc, uargs))),
+            types.TYPE_F64 => Dynamic.initFloat(try invokeWithIntArgs(f64, self.fn_ptr, argc, uargs)),
+            types.TYPE_BOOL => Dynamic.initBool((try invokeWithIntArgs(c_int, self.fn_ptr, argc, uargs)) != 0),
+            types.TYPE_I8, types.TYPE_I16, types.TYPE_I32 => Dynamic.initInt(try invokeWithIntArgs(i32, self.fn_ptr, argc, uargs)),
+            types.TYPE_U8, types.TYPE_U16, types.TYPE_U32 => Dynamic.initInt(try invokeWithIntArgs(u32, self.fn_ptr, argc, uargs)),
             types.TYPE_C_STR => blk: {
-                if (raw_ret == 0) break :blk Dynamic.initNone();
-                const p: [*:0]const u8 = @ptrFromInt(@as(usize, @bitCast(raw_ret)));
+                const raw_addr = try invokeWithIntArgs(usize, self.fn_ptr, argc, uargs);
+                if (raw_addr == 0) break :blk Dynamic.initNone();
+                const p: [*:0]const u8 = @ptrFromInt(raw_addr);
                 break :blk Dynamic.initStr(std.mem.span(p));
             },
-            else => Dynamic.initInt(raw_ret),
+            types.TYPE_PTR => Dynamic.initInt(@intCast(try invokeWithIntArgs(usize, self.fn_ptr, argc, uargs))),
+            types.TYPE_U64 => Dynamic.initInt(@bitCast(try invokeWithIntArgs(u64, self.fn_ptr, argc, uargs))),
+            else => Dynamic.initInt(try invokeWithIntArgs(i64, self.fn_ptr, argc, uargs)),
         };
     }
 
     fn callWithFloats(self: *const BoundFunction, args: []const Dynamic) anyerror!Dynamic {
         if (args.len == 1) {
             const f0 = args[0].asFloat();
-            if (self.restype == types.TYPE_F64 or self.restype == types.TYPE_F32) {
-                const f: *const fn (f64) callconv(.c) f64 = @ptrCast(self.fn_ptr);
+            if (self.restype == types.TYPE_F64) {
+                const f: *const fn (f64) callconv(.c) f64 = @ptrCast(@alignCast(self.fn_ptr));
                 return Dynamic.initFloat(f(f0));
+            } else if (self.restype == types.TYPE_F32) {
+                const f: *const fn (f32) callconv(.c) f32 = @ptrCast(@alignCast(self.fn_ptr));
+                return Dynamic.initFloat(@floatCast(f(@floatCast(f0))));
             } else if (self.restype == types.TYPE_VOID) {
-                const f: *const fn (f64) callconv(.c) void = @ptrCast(self.fn_ptr);
+                const f: *const fn (f64) callconv(.c) void = @ptrCast(@alignCast(self.fn_ptr));
                 f(f0);
                 return Dynamic.initNone();
             } else {
-                const f: *const fn (f64) callconv(.c) i64 = @ptrCast(self.fn_ptr);
+                const f: *const fn (f64) callconv(.c) i64 = @ptrCast(@alignCast(self.fn_ptr));
                 return Dynamic.initInt(f(f0));
             }
         } else if (args.len == 2) {
             const f0 = args[0].asFloat();
             const f1 = args[1].asFloat();
-            if (self.restype == types.TYPE_F64 or self.restype == types.TYPE_F32) {
-                const f: *const fn (f64, f64) callconv(.c) f64 = @ptrCast(self.fn_ptr);
+            if (self.restype == types.TYPE_F64) {
+                const f: *const fn (f64, f64) callconv(.c) f64 = @ptrCast(@alignCast(self.fn_ptr));
                 return Dynamic.initFloat(f(f0, f1));
+            } else if (self.restype == types.TYPE_F32) {
+                const f: *const fn (f32, f32) callconv(.c) f32 = @ptrCast(@alignCast(self.fn_ptr));
+                return Dynamic.initFloat(@floatCast(f(@floatCast(f0), @floatCast(f1))));
             } else if (self.restype == types.TYPE_VOID) {
-                const f: *const fn (f64, f64) callconv(.c) void = @ptrCast(self.fn_ptr);
+                const f: *const fn (f64, f64) callconv(.c) void = @ptrCast(@alignCast(self.fn_ptr));
                 f(f0, f1);
                 return Dynamic.initNone();
             } else {
-                const f: *const fn (f64, f64) callconv(.c) i64 = @ptrCast(self.fn_ptr);
+                const f: *const fn (f64, f64) callconv(.c) i64 = @ptrCast(@alignCast(self.fn_ptr));
                 return Dynamic.initInt(f(f0, f1));
             }
         }
@@ -160,6 +159,7 @@ pub const FfiStructDesc = struct {
 
     pub fn init(allocator: std.mem.Allocator, name: []const u8, field_defs: []const struct { []const u8, u8 }) !*FfiStructDesc {
         var fields = try allocator.alloc(FfiStructField, field_defs.len);
+        errdefer allocator.free(fields);
         var current_offset: usize = 0;
         var max_align: usize = 1;
 
@@ -167,18 +167,18 @@ pub const FfiStructDesc = struct {
             const align_size = types.typeAlign(fd[1]);
             if (align_size > max_align) max_align = align_size;
             if (current_offset % align_size != 0) {
-                current_offset += (align_size - (current_offset % align_size));
+                current_offset = try std.math.add(usize, current_offset, align_size - (current_offset % align_size));
             }
             fields[i] = .{
                 .name = fd[0],
                 .type_id = fd[1],
                 .offset = current_offset,
             };
-            current_offset += types.typeSize(fd[1]);
+            current_offset = try std.math.add(usize, current_offset, types.typeSize(fd[1]));
         }
 
         if (current_offset % max_align != 0) {
-            current_offset += (max_align - (current_offset % max_align));
+            current_offset = try std.math.add(usize, current_offset, max_align - (current_offset % max_align));
         }
 
         const desc = try allocator.create(FfiStructDesc);

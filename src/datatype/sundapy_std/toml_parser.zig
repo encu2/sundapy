@@ -2,9 +2,12 @@ const std = @import("std");
 const dynamic = @import("datatype/dynamic.zig");
 const Dynamic = dynamic.Dynamic;
 
+const MAX_TOML_DEPTH: usize = 256;
+
 pub const TomlParser = struct {
     src: []const u8,
     pos: usize = 0,
+    depth: usize = 0,
     alloc: std.mem.Allocator,
     root: Dynamic,
     current_table: Dynamic,
@@ -256,6 +259,9 @@ pub const TomlParser = struct {
     }
 
     fn parseArray(self: *TomlParser) anyerror!Dynamic {
+        if (self.depth >= MAX_TOML_DEPTH) return error.TomlDecodeError;
+        self.depth += 1;
+        defer self.depth -= 1;
         self.pos += 1; // eat '['
         var list = std.ArrayList(Dynamic).empty;
         errdefer list.deinit(self.alloc);
@@ -285,6 +291,9 @@ pub const TomlParser = struct {
     }
 
     fn parseInlineTable(self: *TomlParser) anyerror!Dynamic {
+        if (self.depth >= MAX_TOML_DEPTH) return error.TomlDecodeError;
+        self.depth += 1;
+        defer self.depth -= 1;
         self.pos += 1; // eat '{'
         const table = Dynamic.initDict(self.alloc);
         while (true) {
@@ -332,16 +341,23 @@ pub const TomlParser = struct {
             return Dynamic.initFloat(-std.math.inf(f64));
         }
 
-        // Clean underscores in numbers
-        var clean_buf: [128]u8 = undefined;
+        // Clean underscores in numbers (heap fallback avoids silent >128B truncation)
+        var stack_buf: [128]u8 = undefined;
+        var heap_buf: ?[]u8 = null;
+        defer if (heap_buf) |hb| self.alloc.free(hb);
+        const dest: []u8 = if (raw.len <= stack_buf.len) &stack_buf else blk: {
+            const hb = try self.alloc.alloc(u8, raw.len);
+            heap_buf = hb;
+            break :blk hb;
+        };
         var clean_len: usize = 0;
         for (raw) |b| {
-            if (b != '_' and clean_len < clean_buf.len) {
-                clean_buf[clean_len] = b;
+            if (b != '_') {
+                dest[clean_len] = b;
                 clean_len += 1;
             }
         }
-        const clean_slice = clean_buf[0..clean_len];
+        const clean_slice = dest[0..clean_len];
 
         if (clean_slice.len > 2 and clean_slice[0] == '0') {
             if (clean_slice[1] == 'x' or clean_slice[1] == 'X') {

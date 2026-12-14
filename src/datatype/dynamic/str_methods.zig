@@ -8,7 +8,8 @@ pub fn str_split(self: Dynamic, allocator: std.mem.Allocator, sep: ?Dynamic) !Dy
 }
 
 pub fn str_split_max(self: Dynamic, allocator: std.mem.Allocator, sep: ?Dynamic, maxsplit: ?Dynamic) !Dynamic {
-    if (self.value != .str_type) {
+    const is_bytes = self.value == .bytes_type;
+    if (self.value != .str_type and !is_bytes) {
         const m = self.builtin_getattr("split");
         if (!m.isNone()) {
             if (sep != null and maxsplit != null) {
@@ -24,34 +25,40 @@ pub fn str_split_max(self: Dynamic, allocator: std.mem.Allocator, sep: ?Dynamic,
         return error.TypeError;
     }
 
+    const src = if (is_bytes) self.value.bytes_type else self.value.str_type;
     const max_s: isize = if (maxsplit) |ms| switch (ms.value) {
-        .i64_type => |i| @intCast(i),
-        .i32_type => |i| @intCast(i),
+        .i64_type => |i| std.math.cast(isize, i) orelse (if (i < 0) -1 else std.math.maxInt(isize)),
+        .i32_type => |i| std.math.cast(isize, i) orelse (if (i < 0) -1 else std.math.maxInt(isize)),
         else => -1,
     } else -1;
 
     if (sep) |s| {
-        if (s.value == .str_type) {
-            var slices = try methods_split.split(allocator, self.value.str_type, s.value.str_type, max_s);
+        const sep_slice: ?[]const u8 = switch (s.value) {
+            .str_type => |ss| ss,
+            .bytes_type => |bs| bs,
+            else => null,
+        };
+        if (sep_slice) |ss| {
+            var slices = try methods_split.split(allocator, src, ss, max_s);
             defer slices.deinit(allocator);
 
             var dynamic_list: std.ArrayList(Dynamic) = .empty;
             try dynamic_list.ensureTotalCapacity(allocator, slices.items.len);
             for (slices.items) |slice| {
-                dynamic_list.appendAssumeCapacity(Dynamic.initStr(slice));
+                dynamic_list.appendAssumeCapacity(if (is_bytes) Dynamic{ .value = .{ .bytes_type = slice } } else Dynamic.initStr(slice));
             }
 
             return Dynamic.initList(dynamic_list);
         }
     }
 
-    var slices = try methods_split.splitWhitespace(allocator, self.value.str_type, max_s);
+    var slices = try methods_split.splitWhitespace(allocator, src, max_s);
     defer slices.deinit(allocator);
 
     var dynamic_list: std.ArrayList(Dynamic) = .empty;
     try dynamic_list.ensureTotalCapacity(allocator, slices.items.len);
     for (slices.items) |slice| {
-        dynamic_list.appendAssumeCapacity(Dynamic.initStr(slice));
+        dynamic_list.appendAssumeCapacity(if (is_bytes) Dynamic{ .value = .{ .bytes_type = slice } } else Dynamic.initStr(slice));
     }
 
     return Dynamic.initList(dynamic_list);
@@ -80,10 +87,23 @@ pub fn str_join(self: Dynamic, allocator: std.mem.Allocator, iterable: Dynamic) 
         }
         return error.TypeError;
     }
+    var tmp_items = std.ArrayList(Dynamic).empty;
+    defer tmp_items.deinit(allocator);
     const items: []const Dynamic = switch (iterable.value) {
         .list_type => |l| l.items.items,
         .tuple_type => |t| t.items,
-        else => return error.TypeError,
+        else => blk: {
+            const pep = @import("pep_objects.zig");
+            const iter_obj = pep.builtin_iter(allocator, &[_]Dynamic{iterable});
+            while (true) {
+                const nxt = pep.builtin_next_try(allocator, &[_]Dynamic{iter_obj}) catch |e| {
+                    if (e == error.StopIteration) break;
+                    return e;
+                };
+                try tmp_items.append(allocator, nxt);
+            }
+            break :blk tmp_items.items;
+        },
     };
 
     if (items.len == 0) return Dynamic.initStr("");
@@ -93,10 +113,10 @@ pub fn str_join(self: Dynamic, allocator: std.mem.Allocator, iterable: Dynamic) 
     }
 
     const sep = self.value.str_type;
-    var total_len: usize = sep.len * (items.len - 1);
+    var total_len = std.math.mul(usize, sep.len, items.len - 1) catch return error.OverflowError;
     for (items) |item| {
         if (item.value != .str_type) return error.TypeError;
-        total_len += item.value.str_type.len;
+        total_len = std.math.add(usize, total_len, item.value.str_type.len) catch return error.OverflowError;
     }
 
     const buf = try allocator.alloc(u8, total_len);

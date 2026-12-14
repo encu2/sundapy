@@ -25,11 +25,11 @@ pub const ClipRect = extern struct {
     }
 
     pub inline fn right(self: ClipRect) i32 {
-        return self.x + self.w;
+        return self.x +| self.w;
     }
 
     pub inline fn bottom(self: ClipRect) i32 {
-        return self.y + self.h;
+        return self.y +| self.h;
     }
 
     pub inline fn contains(self: ClipRect, px: i32, py: i32) bool {
@@ -53,7 +53,7 @@ pub const ClipRect = extern struct {
 
     pub fn intersectsAABB(self: ClipRect, ox: i32, oy: i32, ow: i32, oh: i32) bool {
         if (ow <= 0 or oh <= 0 or self.isEmpty()) return false;
-        return self.x < (ox + ow) and self.right() > ox and self.y < (oy + oh) and self.bottom() > oy;
+        return self.x < (ox +| ow) and self.right() > ox and self.y < (oy +| oh) and self.bottom() > oy;
     }
 };
 
@@ -92,12 +92,16 @@ pub fn clipLine(rect: ClipRect, p0: anytype, p1: anytype) bool {
     var x1 = @as(f64, @floatFromInt(p1.x));
     var y1 = @as(f64, @floatFromInt(p1.y));
 
-    while (true) {
+    var iter: usize = 0;
+    while (iter < 16) : (iter += 1) {
         if ((code0 | code1) == 0) {
-            p0.x = @as(i32, @intFromFloat(@round(x0)));
-            p0.y = @as(i32, @intFromFloat(@round(y0)));
-            p1.x = @as(i32, @intFromFloat(@round(x1)));
-            p1.y = @as(i32, @intFromFloat(@round(y1)));
+            if (!std.math.isFinite(x0) or !std.math.isFinite(y0) or !std.math.isFinite(x1) or !std.math.isFinite(y1)) return false;
+            const lo: f64 = @floatFromInt(std.math.minInt(i32));
+            const hi: f64 = @floatFromInt(std.math.maxInt(i32));
+            p0.x = @as(i32, @intFromFloat(std.math.clamp(@round(x0), lo, hi)));
+            p0.y = @as(i32, @intFromFloat(std.math.clamp(@round(y0), lo, hi)));
+            p1.x = @as(i32, @intFromFloat(std.math.clamp(@round(x1), lo, hi)));
+            p1.y = @as(i32, @intFromFloat(std.math.clamp(@round(y1), lo, hi)));
             return true;
         } else if ((code0 & code1) != 0) {
             return false;
@@ -112,30 +116,44 @@ pub fn clipLine(rect: ClipRect, p0: anytype, p1: anytype) bool {
             const rb = @as(f64, @floatFromInt(rect.bottom() - 1));
 
             if ((outcode_out & OUTCODE_TOP) != 0) {
-                nx = x0 + (x1 - x0) * (ry - y0) / (y1 - y0);
+                const dy_line = y1 - y0;
+                if (dy_line == 0.0) return false;
+                nx = x0 + (x1 - x0) * (ry - y0) / dy_line;
                 ny = ry;
             } else if ((outcode_out & OUTCODE_BOTTOM) != 0) {
-                nx = x0 + (x1 - x0) * (rb - y0) / (y1 - y0);
+                const dy_line = y1 - y0;
+                if (dy_line == 0.0) return false;
+                nx = x0 + (x1 - x0) * (rb - y0) / dy_line;
                 ny = rb;
             } else if ((outcode_out & OUTCODE_RIGHT) != 0) {
-                ny = y0 + (y1 - y0) * (rr - x0) / (x1 - x0);
+                const dx_line = x1 - x0;
+                if (dx_line == 0.0) return false;
+                ny = y0 + (y1 - y0) * (rr - x0) / dx_line;
                 nx = rr;
             } else if ((outcode_out & OUTCODE_LEFT) != 0) {
-                ny = y0 + (y1 - y0) * (rx - x0) / (x1 - x0);
+                const dx_line = x1 - x0;
+                if (dx_line == 0.0) return false;
+                ny = y0 + (y1 - y0) * (rx - x0) / dx_line;
                 nx = rx;
             }
 
+            if (!std.math.isFinite(nx) or !std.math.isFinite(ny)) return false;
+            const lo: f64 = @floatFromInt(std.math.minInt(i32));
+            const hi: f64 = @floatFromInt(std.math.maxInt(i32));
+            const ix: i32 = @intFromFloat(std.math.clamp(nx, lo, hi));
+            const iy: i32 = @intFromFloat(std.math.clamp(ny, lo, hi));
             if (outcode_out == code0) {
                 x0 = nx;
                 y0 = ny;
-                code0 = computeOutCode(rect, @as(i32, @intFromFloat(x0)), @as(i32, @intFromFloat(y0)));
+                code0 = computeOutCode(rect, ix, iy);
             } else {
                 x1 = nx;
                 y1 = ny;
-                code1 = computeOutCode(rect, @as(i32, @intFromFloat(x1)), @as(i32, @intFromFloat(y1)));
+                code1 = computeOutCode(rect, ix, iy);
             }
         }
     }
+    return false;
 }
 
 pub fn clipAABB(rect: ClipRect, x: i32, y: i32, w: i32, h: i32) ?ClipRect {
@@ -152,11 +170,11 @@ pub const CircleClipResult = enum {
 
 pub fn clipCircle(rect: ClipRect, cx: i32, cy: i32, rad: i32) CircleClipResult {
     if (rad <= 0 or rect.isEmpty()) return .culled;
-    const aabb = ClipRect.init(cx - rad, cy - rad, rad * 2, rad * 2);
+    const aabb = ClipRect.init(cx -| rad, cy -| rad, rad *| 2, rad *| 2);
     if (!rect.intersectsAABB(aabb.x, aabb.y, aabb.w, aabb.h)) return .culled;
 
-    if (cx - rad >= rect.x and cx + rad < rect.right() and
-        cy - rad >= rect.y and cy + rad < rect.bottom())
+    if (cx -| rad >= rect.x and cx +| rad < rect.right() and
+        cy -| rad >= rect.y and cy +| rad < rect.bottom())
     {
         return .fully_inside;
     }
@@ -182,15 +200,17 @@ pub fn computeTileBounds(
     h: i32,
 ) ?TileBounds {
     if (w <= 0 or h <= 0) return null;
-    const right = x + w;
-    const bottom = y + h;
+    const right = x +| w;
+    const bottom = y +| h;
     if (right <= 0 or bottom <= 0) return null;
-    if (x >= @as(i32, @intCast(screen_w)) or y >= @as(i32, @intCast(screen_h))) return null;
+    const sw: i32 = @intCast(@min(screen_w, @as(usize, std.math.maxInt(i32))));
+    const sh: i32 = @intCast(@min(screen_h, @as(usize, std.math.maxInt(i32))));
+    if (x >= sw or y >= sh) return null;
 
     const clamped_x: usize = @intCast(@max(0, x));
     const clamped_y: usize = @intCast(@max(0, y));
-    const clamped_r: usize = @intCast(@min(@as(i32, @intCast(screen_w)), right));
-    const clamped_b: usize = @intCast(@min(@as(i32, @intCast(screen_h)), bottom));
+    const clamped_r: usize = @intCast(@min(sw, right));
+    const clamped_b: usize = @intCast(@min(sh, bottom));
 
     if (clamped_r <= clamped_x or clamped_b <= clamped_y) return null;
 
@@ -282,7 +302,9 @@ pub fn computePointsAABB(points: []const struct { x: i32, y: i32 }) ?ClipRect {
         min_y = @min(min_y, pt.y);
         max_y = @max(max_y, pt.y);
     }
-    return ClipRect.init(min_x, min_y, max_x - min_x + 1, max_y - min_y + 1);
+    const w64 = @as(i64, max_x) - @as(i64, min_x) + 1;
+    const h64 = @as(i64, max_y) - @as(i64, min_y) + 1;
+    return ClipRect.init(min_x, min_y, @intCast(@min(w64, std.math.maxInt(i32))), @intCast(@min(h64, std.math.maxInt(i32))));
 }
 
 test "clip rect intersection" {

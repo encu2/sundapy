@@ -1,13 +1,13 @@
 const std = @import("std");
 const Dynamic = @import("datatype/dynamic.zig").Dynamic;
 
-pub fn add(a: anytype, b: anytype) Dynamic { return Dynamic.fromAny(a).add(Dynamic.fromAny(b)); }
-pub fn sub(a: anytype, b: anytype) Dynamic { return Dynamic.fromAny(a).sub(Dynamic.fromAny(b)); }
-pub fn mul(a: anytype, b: anytype) Dynamic { return Dynamic.fromAny(a).mul(Dynamic.fromAny(b)); }
-pub fn truediv(a: anytype, b: anytype) Dynamic { return Dynamic.fromAny(a).div(Dynamic.fromAny(b)); }
-pub fn floordiv(a: anytype, b: anytype) Dynamic { return Dynamic.fromAny(a).floorDiv(Dynamic.fromAny(b)); }
-pub fn mod(a: anytype, b: anytype) Dynamic { return Dynamic.fromAny(a).mod(Dynamic.fromAny(b)); }
-pub fn pow(a: anytype, b: anytype) Dynamic { return Dynamic.fromAny(a).pow(Dynamic.fromAny(b)); }
+pub fn add(a: anytype, b: anytype) !Dynamic { return Dynamic.fromAny(a).add(Dynamic.fromAny(b)); }
+pub fn sub(a: anytype, b: anytype) !Dynamic { return Dynamic.fromAny(a).sub(Dynamic.fromAny(b)); }
+pub fn mul(a: anytype, b: anytype) !Dynamic { return Dynamic.fromAny(a).mul(Dynamic.fromAny(b)); }
+pub fn truediv(a: anytype, b: anytype) !Dynamic { return Dynamic.fromAny(a).div(Dynamic.fromAny(b)); }
+pub fn floordiv(a: anytype, b: anytype) !Dynamic { return Dynamic.fromAny(a).floorDiv(Dynamic.fromAny(b)); }
+pub fn mod(a: anytype, b: anytype) !Dynamic { return Dynamic.fromAny(a).mod(Dynamic.fromAny(b)); }
+pub fn pow(a: anytype, b: anytype) !Dynamic { return Dynamic.fromAny(a).pow(Dynamic.fromAny(b)); }
 pub fn neg(a: anytype) Dynamic { return Dynamic.fromAny(a).neg(); }
 pub fn pos(a: anytype) Dynamic { return Dynamic.fromAny(a).pos(); }
 pub fn abs(a: anytype) Dynamic { return Dynamic.fromAny(a).builtin_abs(); }
@@ -23,12 +23,12 @@ pub fn le(a: anytype, b: anytype) bool { return Dynamic.fromAny(a).le(Dynamic.fr
 pub fn gt(a: anytype, b: anytype) bool { return Dynamic.fromAny(a).gt(Dynamic.fromAny(b)).toBool(); }
 pub fn ge(a: anytype, b: anytype) bool { return Dynamic.fromAny(a).ge(Dynamic.fromAny(b)).toBool(); }
 
-pub fn and_(a: anytype, b: anytype) Dynamic { return Dynamic.fromAny(a).bitAnd(Dynamic.fromAny(b)); }
-pub fn or_(a: anytype, b: anytype) Dynamic { return Dynamic.fromAny(a).bitOr(Dynamic.fromAny(b)); }
-pub fn xor(a: anytype, b: anytype) Dynamic { return Dynamic.fromAny(a).bitXor(Dynamic.fromAny(b)); }
+pub fn and_(a: anytype, b: anytype) !Dynamic { return Dynamic.fromAny(a).bitAnd(Dynamic.fromAny(b)); }
+pub fn or_(a: anytype, b: anytype) !Dynamic { return Dynamic.fromAny(a).bitOr(Dynamic.fromAny(b)); }
+pub fn xor(a: anytype, b: anytype) !Dynamic { return Dynamic.fromAny(a).bitXor(Dynamic.fromAny(b)); }
 pub fn invert(a: anytype) Dynamic { return Dynamic.fromAny(a).bitNot(); }
-pub fn lshift(a: anytype, b: anytype) Dynamic { return Dynamic.fromAny(a).shl(Dynamic.fromAny(b)); }
-pub fn rshift(a: anytype, b: anytype) Dynamic { return Dynamic.fromAny(a).shr(Dynamic.fromAny(b)); }
+pub fn lshift(a: anytype, b: anytype) !Dynamic { return Dynamic.fromAny(a).shl(Dynamic.fromAny(b)); }
+pub fn rshift(a: anytype, b: anytype) !Dynamic { return Dynamic.fromAny(a).shr(Dynamic.fromAny(b)); }
 pub fn contains(a: anytype, b: anytype) bool { return Dynamic.fromAny(a).contains(Dynamic.fromAny(b)).toBool(); }
 pub fn getitem(a: anytype, b: anytype) Dynamic { return Dynamic.fromAny(a).getSubscript(Dynamic.fromAny(b)); }
 
@@ -59,9 +59,9 @@ pub fn itemgetter(idx_arg: anytype) Dynamic {
     const alloc = std.heap.c_allocator;
     const T = @TypeOf(idx_arg);
     if (@typeInfo(T) == .@"struct" and @typeInfo(T).@"struct".is_tuple) {
-        const fields = @typeInfo(T).@"struct".fields;
-        var k: [fields.len]Dynamic = undefined;
-        inline for (fields, 0..) |f, i| k[i] = Dynamic.fromAny(@field(idx_arg, f.name));
+        const field_names = @typeInfo(T).@"struct".field_names;
+        var k: [field_names.len]Dynamic = undefined;
+        inline for (field_names, 0..) |fname, i| k[i] = Dynamic.fromAny(@field(idx_arg, fname));
         return dyn_itemgetter(alloc, &k, null) catch Dynamic.initNone();
     }
     const k = [_]Dynamic{Dynamic.fromAny(idx_arg)};
@@ -117,9 +117,9 @@ pub fn attrgetter(attr_arg: anytype) Dynamic {
     const alloc = std.heap.c_allocator;
     const T = @TypeOf(attr_arg);
     if (@typeInfo(T) == .@"struct" and @typeInfo(T).@"struct".is_tuple) {
-        const fields = @typeInfo(T).@"struct".fields;
-        var k: [fields.len]Dynamic = undefined;
-        inline for (fields, 0..) |f, i| k[i] = Dynamic.fromAny(@field(attr_arg, f.name));
+        const field_names = @typeInfo(T).@"struct".field_names;
+        var k: [field_names.len]Dynamic = undefined;
+        inline for (field_names, 0..) |fname, i| k[i] = Dynamic.fromAny(@field(attr_arg, fname));
         return dyn_attrgetter(alloc, &k, null) catch Dynamic.initNone();
     }
     const k = [_]Dynamic{Dynamic.fromAny(attr_arg)};
@@ -127,7 +127,7 @@ pub fn attrgetter(attr_arg: anytype) Dynamic {
 }
 
 fn methodcallerCall(alloc: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (ag.len < 2) return error.TypeError;
+    if (ag.len < 2 or ag[0].value != .dict_type) return error.TypeError;
     const self = ag[0].value.dict_type;
     var obj = ag[1];
     const name_d = self.get(Dynamic.initStr("_name")) orelse return error.TypeError;
@@ -172,9 +172,9 @@ pub fn methodcaller(arg: anytype) Dynamic {
     const alloc = std.heap.c_allocator;
     const T = @TypeOf(arg);
     if (@typeInfo(T) == .@"struct" and @typeInfo(T).@"struct".is_tuple) {
-        const fields = @typeInfo(T).@"struct".fields;
-        var k: [fields.len]Dynamic = undefined;
-        inline for (fields, 0..) |f, i| k[i] = Dynamic.fromAny(@field(arg, f.name));
+        const field_names = @typeInfo(T).@"struct".field_names;
+        var k: [field_names.len]Dynamic = undefined;
+        inline for (field_names, 0..) |fname, i| k[i] = Dynamic.fromAny(@field(arg, fname));
         return dyn_methodcaller(alloc, &k, null) catch Dynamic.initNone();
     }
     const k = [_]Dynamic{Dynamic.fromAny(arg)};

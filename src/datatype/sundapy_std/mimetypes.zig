@@ -45,7 +45,8 @@ const builtin_mimes = [_]MimePair{
     .{ .ext = ".bin", .mime = "application/octet-stream" },
 };
 
-var custom_mtx: std.atomic.Mutex = .unlocked;
+const sync = @import("datatype/dynamic/sync.zig");
+var custom_mtx: sync.Mutex = .{};
 var custom_mimes: std.ArrayList(MimePair) = .empty;
 pub var inited: bool = true;
 
@@ -65,7 +66,7 @@ fn stripQueryAndFragment(url: []const u8) []const u8 {
 }
 
 fn lookupExtLower(ext_lower: []const u8) ?[]const u8 {
-    while (!custom_mtx.tryLock()) std.atomic.spinLoopHint();
+    custom_mtx.lock();
     defer custom_mtx.unlock();
     var idx = custom_mimes.items.len;
     while (idx > 0) {
@@ -128,10 +129,11 @@ fn fn_guess_all_extensions(alloc: std.mem.Allocator, args: []const Dynamic, _: ?
     const semi = std.mem.indexOfScalar(u8, raw, ';') orelse raw.len;
     const target = std.mem.trim(u8, raw[0..semi], " \t");
     var list = std.ArrayList(Dynamic).empty;
+    errdefer list.deinit(alloc);
     for (builtin_mimes) |entry| {
         if (std.ascii.eqlIgnoreCase(entry.mime, target)) try list.append(alloc, Dynamic.initStr(entry.ext));
     }
-    while (!custom_mtx.tryLock()) std.atomic.spinLoopHint();
+    custom_mtx.lock();
     defer custom_mtx.unlock();
     for (custom_mimes.items) |entry| {
         if (std.ascii.eqlIgnoreCase(entry.mime, target)) try list.append(alloc, Dynamic.initStr(entry.ext));
@@ -149,9 +151,12 @@ fn fn_add_type(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerro
     if (args.len < 2) return error.TypeError;
     const c_alloc = std.heap.c_allocator;
     const m = try c_alloc.dupe(u8, toSlice(args[0]));
+    errdefer c_alloc.free(m);
     const e = try c_alloc.dupe(u8, toSlice(args[1]));
-    while (!custom_mtx.tryLock()) std.atomic.spinLoopHint();
+    errdefer c_alloc.free(e);
+    custom_mtx.lock();
     defer custom_mtx.unlock();
+    if (custom_mimes.items.len >= 8192) return error.OutOfMemory;
     try custom_mimes.append(c_alloc, .{ .ext = e, .mime = m });
     return Dynamic.initNone();
 }
@@ -160,7 +165,7 @@ fn getTypesMap() Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
     for (builtin_mimes) |entry| _ = d.dictSet(Dynamic.initStr(entry.ext), Dynamic.initStr(entry.mime)) catch {};
-    while (!custom_mtx.tryLock()) std.atomic.spinLoopHint();
+    custom_mtx.lock();
     defer custom_mtx.unlock();
     for (custom_mimes.items) |entry| _ = d.dictSet(Dynamic.initStr(entry.ext), Dynamic.initStr(entry.mime)) catch {};
     return d;

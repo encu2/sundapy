@@ -3,172 +3,142 @@ const dynamic = @import("dynamic.zig");
 const Dynamic = dynamic.Dynamic;
 
 pub const sym = @import("python_abi/symbols.zig");
+pub const cache = @import("python_abi/cache.zig");
 pub const conv = @import("python_abi/conv.zig");
+pub const config = @import("python_abi/config.zig");
+pub const buffer = @import("python_abi/buffer.zig");
+pub const scope = @import("python_abi/scope.zig");
+const bootstrap = @import("python_abi/bootstrap.zig");
 
 pub const sundapyBridge = struct {
     pub const PythonAbi = sundapyBridge;
     pub const PikaPython = sundapyBridge;
-    pub fn init() !void {
-        if (sym.lib == null) {
-            try sym.loadSymbols();
+    pub const BufferView = buffer.BufferView;
+    pub const Py_buffer = buffer.Py_buffer;
+    pub const Subinterpreter = config.Subinterpreter;
+    pub const PyInterpreterConfig = config.PyInterpreterConfig;
+    pub const PyScope = scope.PyScope;
+    pub const pyScopeEnter = scope.pyScopeEnter;
+    pub const pyScopeExit = scope.pyScopeExit;
+    pub const pyScopeTrack = scope.pyScopeTrack;
+    pub const pyScopeEscape = scope.pyScopeEscape;
 
-            sym.fn_Py_Initialize();
-            _ = sym.fn_PyRun_SimpleString(
-                \\import builtins
-                \\import sys
-                \\import os
-                \\import threading
-                \\import asyncio
-                \\import inspect
-                \\
-                \\if not hasattr(sys, "argv") or len(sys.argv) == 0 or sys.argv == [""]:
-                \\    try:
-                \\        with open("/proc/self/cmdline", "rb") as _f:
-                \\            _raw = _f.read()
-                \\            if _raw.endswith(b"\x00"):
-                \\                _raw = _raw[:-1]
-                \\            _raw_cmd = _raw.split(b"\x00")
-                \\            sys.argv = [a.decode("utf-8", "surrogateescape") for a in _raw_cmd]
-                \\    except Exception:
-                \\        pass
-                \\    if not hasattr(sys, "argv") or len(sys.argv) == 0:
-                \\        sys.argv = [""]
-                \\
-                \\_seen_pylib = set()
-                \\def _add_pylib(p):
-                \\    if p and p not in _seen_pylib and os.path.isdir(p):
-                \\        _seen_pylib.add(p)
-                \\        if p not in sys.path:
-                \\            sys.path.insert(0, p)
-                \\
-                \\if "SUNDAPY_PYLIB" in os.environ:
-                \\    _add_pylib(os.environ["SUNDAPY_PYLIB"])
-                \\
-                \\try:
-                \\    _exe = os.path.realpath("/proc/self/exe")
-                \\    _d = os.path.dirname(_exe)
-                \\    for _ in range(8):
-                \\        _add_pylib(os.path.join(_d, ".cache", "pyLibrary"))
-                \\        _add_pylib(os.path.join(_d, "pyLibrary"))
-                \\        _parent = os.path.dirname(_d)
-                \\        if _parent == _d:
-                \\            break
-                \\        _d = _parent
-                \\except Exception:
-                \\    pass
-                \\
-                \\try:
-                \\    _cwd = os.getcwd()
-                \\    _d = _cwd
-                \\    for _ in range(8):
-                \\        _add_pylib(os.path.join(_d, ".cache", "pyLibrary"))
-                \\        _add_pylib(os.path.join(_d, "pyLibrary"))
-                \\        _parent = os.path.dirname(_d)
-                \\        if _parent == _d:
-                \\            break
-                \\        _d = _parent
-                \\except Exception:
-                \\    pass
-                \\
-                \\user_site = os.path.expanduser("~/.local/lib/python3.14/site-packages")
-                \\if os.path.exists(user_site) and user_site not in sys.path:
-                \\    sys.path.append(user_site)
-                \\
-                \\try:
-                \\    import httpx
-                \\    _orig_AsyncClient = httpx.AsyncClient
-                \\    def _patched_AsyncClient(*args, **kwargs):
-                \\        if "follow_redirects" not in kwargs:
-                \\            kwargs["follow_redirects"] = True
-                \\        if "timeout" not in kwargs:
-                \\            kwargs["timeout"] = None
-                \\        return _orig_AsyncClient(*args, **kwargs)
-                \\    httpx.AsyncClient = _patched_AsyncClient
-                \\    _orig_Client = getattr(httpx, "Client", None)
-                \\    if _orig_Client:
-                \\        def _patched_Client(*args, **kwargs):
-                \\            if "follow_redirects" not in kwargs:
-                \\                kwargs["follow_redirects"] = True
-                \\            if "timeout" not in kwargs:
-                \\                kwargs["timeout"] = None
-                \\            return _orig_Client(*args, **kwargs)
-                \\        httpx.Client = _patched_Client
-                \\except Exception:
-                \\    pass
-                \\
-                \\_tls = threading.local()
-                \\def _sundapy_eval_coro(obj):
-                \\    if asyncio.iscoroutine(obj) or (hasattr(obj, "__class__") and obj.__class__.__name__ == "coroutine"):
-                \\        loop = getattr(_tls, "loop", None)
-                \\        if loop is None or loop.is_closed():
-                \\            loop = asyncio.new_event_loop()
-                \\            asyncio.set_event_loop(loop)
-                \\            _tls.loop = loop
-                \\        return loop.run_until_complete(obj)
-                \\    elif inspect.isasyncgen(obj):
-                \\        loop = getattr(_tls, "loop", None)
-                \\        if loop is None or loop.is_closed():
-                \\            loop = asyncio.new_event_loop()
-                \\            asyncio.set_event_loop(loop)
-                \\            _tls.loop = loop
-                \\        async def _drain(gen):
-                \\            items = []
-                \\            try:
-                \\                async for item in gen:
-                \\                    items.append(item)
-                \\            except Exception as e:
-                \\                import sys
-                \\                print(f"[sundapy_drain_warning]: {e}", file=sys.stderr)
-                \\            return items
-                \\        return loop.run_until_complete(_drain(obj))
-                \\    return obj
-                \\builtins._sundapy_eval_coro = _sundapy_eval_coro
-                \\
-            );
+    pub fn setMultithreaded(enabled: bool) void {
+        if (!enabled) return;
+        cache.multithreaded = true;
+        if (cache.initialized and !cache.gil_released and sym.lib != null) {
+            cache.gil_released = true;
             sym._main_thread_state = sym.fn_PyEval_SaveThread();
         }
     }
 
-    pub fn deinit() void {
-        if (sym.lib != null) {
-            if (sym._main_thread_state != null) {
-                sym.fn_PyEval_RestoreThread(sym._main_thread_state);
-                sym._main_thread_state = null;
-            }
-            _ = sym.fn_Py_FinalizeEx();
+    pub fn init() !void {
+        if (cache.initialized) return;
+        if (sym.lib == null) try sym.loadSymbols();
+
+        config.initPythonRuntime();
+        _ = sym.fn_PyRun_SimpleString(bootstrap.BOOTSTRAP_PY);
+
+        if (std.c.getenv("SUNDAPY_SHARED_GIL")) |v| {
+            if (std.mem.eql(u8, std.mem.span(v), "1")) cache.multithreaded = true;
+        }
+        cache.initialized = true;
+        if (cache.multithreaded) {
+            cache.gil_released = true;
+            sym._main_thread_state = sym.fn_PyEval_SaveThread();
+        } else {
+            cache.gil_released = false;
+            sym._main_thread_state = null;
         }
     }
 
+    pub fn deinit() void {
+        if (sym.lib == null or !cache.initialized) return;
+        if (cache.gil_released) {
+            sym.fn_PyEval_RestoreThread(sym._main_thread_state);
+            sym._main_thread_state = null;
+            cache.gil_released = false;
+        }
+        cache.clearUnlocked();
+        _ = sym.fn_Py_FinalizeEx();
+        cache.initialized = false;
+    }
+
+    fn finishPyObjResultUnlocked(raw_obj: *anyopaque) Dynamic {
+        if (raw_obj == sym.py_none or raw_obj == sym.py_true or raw_obj == sym.py_false or raw_obj == sym.py_ellipsis) {
+            return conv.pyObjectToDynamicUnlocked(raw_obj, null);
+        }
+        var t_obj: ?*anyopaque = null;
+        if (sym.fn_PyObject_Type) |tp_fn| t_obj = tp_fn(raw_obj);
+        defer if (t_obj) |t| sym.fn_Py_DecRef(t);
+
+        const resolved = cache.evalCoroIfNeededUnlocked(raw_obj, t_obj);
+        return conv.pyObjectToDynamicUnlocked(resolved, if (resolved == raw_obj) t_obj else null);
+    }
+
     pub fn importModule(name: [*c]const u8) !Dynamic {
-        const _gstate = sym.fn_PyGILState_Ensure();
-        defer sym.fn_PyGILState_Release(_gstate);
+        if (!cache.initialized) try init();
+        const _gstate = cache.gilEnter();
+        defer cache.gilExit(_gstate);
+
         const py_name = sym.fn_PyUnicode_DecodeFSDefault(name);
         defer sym.fn_Py_DecRef(py_name);
 
-        const module = sym.fn_PyImport_Import(py_name);
-        if (module == null) {
+        const module = sym.fn_PyImport_Import(py_name) orelse {
             sym.fn_PyErr_Print();
             return error.ImportError;
+        };
+        const mod_slice = std.mem.span(@as([*:0]const u8, @ptrCast(name)));
+        if (std.mem.eql(u8, mod_slice, "httpx") or std.mem.startsWith(u8, mod_slice, "httpx.")) {
+            _ = sym.fn_PyRun_SimpleString(bootstrap.HTTPX_PATCH_PY);
         }
-
+        scope.trackUnlocked(module);
         return Dynamic{ .value = .{ .py_obj_type = module } };
     }
 
     pub fn getAttribute(obj: *anyopaque, attr: []const u8) !Dynamic {
-        const _gstate = sym.fn_PyGILState_Ensure();
-        defer sym.fn_PyGILState_Release(_gstate);
         if (sym.lib == null) return error.PythonNotLoaded;
+        const _gstate = cache.gilEnter();
+        defer cache.gilExit(_gstate);
 
-        var attr_c: [256]u8 = undefined;
-        if (attr.len >= 256) return error.AttributeTooLong;
-        @memcpy(attr_c[0..attr.len], attr);
-        attr_c[attr.len] = 0;
+        const key = cache.getAttrKeyUnlocked(attr) orelse return error.PythonError;
+        defer if (key.owned) sym.fn_Py_DecRef(key.ptr);
 
-        const method_obj = sym.fn_PyObject_GetAttrString(obj, @ptrCast(&attr_c));
-        if (method_obj == null) {
-            sym.fn_PyErr_Clear();
-            // If obj is a module/package, attr might be a submodule (e.g. PIL.Image)
-            const mod_name_obj = sym.fn_PyObject_GetAttrString(obj, "__name__");
+        var method_obj: ?*anyopaque = null;
+        if (sym.fn_PyObject_GetOptionalAttr) |opt_get| {
+            const rc = opt_get(obj, key.ptr, &method_obj);
+            if (rc < 0) {
+                sym.fn_PyErr_Print();
+                return error.PythonError;
+            }
+        } else if (sym.fn_PyObject_GetAttr) |ga| {
+            method_obj = ga(obj, key.ptr);
+            if (method_obj == null) sym.fn_PyErr_Clear();
+        } else {
+            var attr_c: [256]u8 = undefined;
+            if (attr.len >= 256) return error.AttributeTooLong;
+            @memcpy(attr_c[0..attr.len], attr);
+            attr_c[attr.len] = 0;
+            method_obj = sym.fn_PyObject_GetAttrString(obj, @ptrCast(&attr_c));
+            if (method_obj == null) sym.fn_PyErr_Clear();
+        }
+
+        if (method_obj) |mo| return finishPyObjResultUnlocked(mo);
+
+        // Only modules/packages can expose unimported submodules (e.g. PIL.Image).
+        var is_mod = (sym.py_module_type == null or sym.fn_PyObject_Type == null);
+        if (!is_mod) {
+            if (sym.fn_PyObject_Type.?(obj)) |t| {
+                defer sym.fn_Py_DecRef(t);
+                is_mod = (t == sym.py_module_type);
+            }
+        }
+        if (is_mod) {
+            const name_key = cache.getKnownKeyUnlocked(&cache.k_name, "__name__");
+            const mod_name_obj = if (name_key != null and sym.fn_PyObject_GetAttr != null)
+                sym.fn_PyObject_GetAttr.?(obj, name_key.?)
+            else
+                sym.fn_PyObject_GetAttrString(obj, "__name__");
             if (mod_name_obj) |m_obj| {
                 defer sym.fn_Py_DecRef(m_obj);
                 var size: isize = 0;
@@ -183,36 +153,42 @@ pub const sundapyBridge = struct {
                         full_name_buf[mod_name.len + 1 + attr.len] = 0;
                         const sub_py_name = sym.fn_PyUnicode_DecodeFSDefault(@ptrCast(&full_name_buf));
                         defer sym.fn_Py_DecRef(sub_py_name);
-                        const sub_mod = sym.fn_PyImport_Import(sub_py_name);
-                        if (sub_mod) |sm| {
-                            return Dynamic{ .value = .{ .py_obj_type = evalCoro(sm) } };
-                        } else {
-                            sym.fn_PyErr_Clear();
+                        if (sym.fn_PyImport_Import(sub_py_name)) |sm| {
+                            scope.trackUnlocked(sm);
+                            return Dynamic{ .value = .{ .py_obj_type = sm } };
                         }
+                        sym.fn_PyErr_Clear();
                     }
                 }
             } else {
                 sym.fn_PyErr_Clear();
             }
-            return error.AttributeNotFound;
         }
-
-        return Dynamic{ .value = .{ .py_obj_type = evalCoro(method_obj.?) } };
+        return error.AttributeNotFound;
     }
 
     pub fn setAttribute(obj: *anyopaque, attr: []const u8, val: Dynamic) !void {
-        const _gstate = sym.fn_PyGILState_Ensure();
-        defer sym.fn_PyGILState_Release(_gstate);
         if (sym.lib == null) return error.PythonNotLoaded;
+        const _gstate = cache.gilEnter();
+        defer cache.gilExit(_gstate);
 
+        const py_val = conv.dynamicToPyObjectUnlocked(val) orelse return error.TypeError;
+        defer sym.fn_Py_DecRef(py_val);
+
+        if (sym.fn_PyObject_SetAttr) |set_attr| {
+            const key = cache.getAttrKeyUnlocked(attr) orelse return error.PythonError;
+            defer if (key.owned) sym.fn_Py_DecRef(key.ptr);
+            if (set_attr(obj, key.ptr, py_val) < 0) {
+                sym.fn_PyErr_Clear();
+                return error.PythonError;
+            }
+            return;
+        }
         if (sym.fn_PyObject_SetAttrString) |pySetAttr| {
             var attr_c: [256]u8 = undefined;
             if (attr.len >= 256) return error.AttributeTooLong;
             @memcpy(attr_c[0..attr.len], attr);
             attr_c[attr.len] = 0;
-
-            const py_val = conv.dynamicToPyObject(val) orelse return error.TypeError;
-            defer sym.fn_Py_DecRef(py_val);
             if (pySetAttr(obj, @ptrCast(&attr_c), py_val) < 0) {
                 sym.fn_PyErr_Clear();
                 return error.PythonError;
@@ -220,94 +196,96 @@ pub const sundapyBridge = struct {
         }
     }
 
-    pub fn evalCoro(obj: *anyopaque) *anyopaque {
-        const builtins_name = sym.fn_PyUnicode_FromStringAndSize("builtins", 8);
-        const builtins_mod = sym.fn_PyImport_Import(builtins_name.?);
-        sym.fn_Py_DecRef(builtins_name.?);
-        if (builtins_mod == null) return obj;
+    fn buildKwargsDictUnlocked(kw_opt: ?Dynamic) ?*anyopaque {
+        const kw = kw_opt orelse return null;
+        if (kw.value != .dict_type) return null;
+        const d = kw.value.dict_type;
+        d.lock();
+        defer d.unlock();
+        if (d.map.count() == 0) return null;
 
-        const eval_fn = sym.fn_PyObject_GetAttrString(builtins_mod.?, "_sundapy_eval_coro");
-        sym.fn_Py_DecRef(builtins_mod.?);
-        if (eval_fn == null) return obj;
+        const kwargs_dict = sym.fn_PyDict_New() orelse return null;
+        var it = d.map.iterator();
+        while (it.next()) |entry| {
+            const kd = entry.value_ptr.key;
+            var owned_k = true;
+            const py_k: ?*anyopaque = if (kd.value == .str_type) blk: {
+                const ak = cache.getAttrKeyUnlocked(kd.value.str_type) orelse break :blk null;
+                owned_k = ak.owned;
+                break :blk ak.ptr;
+            } else conv.dynamicToPyObjectUnlocked(kd);
+            if (py_k == null) continue;
+            defer if (owned_k) sym.fn_Py_DecRef(py_k.?);
 
-        const args_tuple = sym.fn_PyTuple_New(1);
-        if (args_tuple == null) {
-            sym.fn_Py_DecRef(eval_fn.?);
-            return obj;
-        }
-
-        sym.fn_Py_IncRef(obj);
-        _ = sym.fn_PyTuple_SetItem(args_tuple.?, 0, obj);
-
-        const res = sym.fn_PyObject_CallObject(eval_fn.?, args_tuple.?);
-        sym.fn_Py_DecRef(eval_fn.?);
-        sym.fn_Py_DecRef(args_tuple.?);
-
-        if (res == null) {
-            sym.fn_PyErr_Print();
-            if (sym.fn_PyList_New(0)) |empty_list| {
-                return empty_list;
+            const v_obj = conv.dynamicToPyObjectUnlocked(entry.value_ptr.value) orelse continue;
+            defer sym.fn_Py_DecRef(v_obj);
+            if (sym.fn_PyDict_SetItem) |set_d| {
+                _ = set_d(kwargs_dict, py_k.?, v_obj);
+            } else if (sym.fn_PyObject_SetItem) |set_i| {
+                _ = set_i(kwargs_dict, py_k.?, v_obj);
             }
-            return obj;
         }
+        return kwargs_dict;
+    }
 
-        return res.?;
+    fn convertStackArgsUnlocked(args: []const Dynamic, out: *[16]?*anyopaque, converted: *usize) bool {
+        for (args, 0..) |arg, i| {
+            out[i] = conv.dynamicOrNoneUnlocked(arg) orelse return false;
+            converted.* = i + 1;
+        }
+        return true;
     }
 
     pub fn callObject(func: *anyopaque, alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) !Dynamic {
-        const _gstate = sym.fn_PyGILState_Ensure();
-        defer sym.fn_PyGILState_Release(_gstate);
-        const args_tuple: ?*anyopaque = sym.fn_PyTuple_New(@intCast(args.len));
-        if (args_tuple == null) return error.PythonError;
+        _ = alloc;
+        if (sym.lib == null) return error.PythonNotLoaded;
+        const _gstate = cache.gilEnter();
+        defer cache.gilExit(_gstate);
 
-        for (args, 0..) |arg, i| {
-            const py_arg = conv.dynamicToPyObject(arg) orelse (if (sym.py_none) |n| blk: {
-                sym.fn_Py_IncRef(n);
-                break :blk n;
-            } else continue);
-            _ = sym.fn_PyTuple_SetItem(args_tuple.?, @intCast(i), py_arg);
-        }
-
-        var kwargs_dict: ?*anyopaque = null;
-        if (kwargs) |kw| {
-            if (kw.value == .dict_type) {
-                kwargs_dict = sym.fn_PyDict_New();
-                var it = kw.value.dict_type.map.iterator();
-                while (it.next()) |entry| {
-                    const key_dyn = entry.value_ptr.key;
-                    const k_str = if (key_dyn.value == .str_type) key_dyn.value.str_type else key_dyn.builtin_str(alloc).value.str_type;
-                    const v_obj = conv.dynamicToPyObject(entry.value_ptr.value);
-                    if (v_obj) |v| {
-                        var c_str = alloc.alloc(u8, k_str.len + 1) catch continue;
-                        defer alloc.free(c_str);
-                        @memcpy(c_str[0..k_str.len], k_str);
-                        c_str[k_str.len] = 0;
-                        _ = sym.fn_PyDict_SetItemString(kwargs_dict.?, c_str.ptr, v);
-                        sym.fn_Py_DecRef(v);
-                    }
-                }
-
-            }
-        }
+        const kwargs_dict = buildKwargsDictUnlocked(kwargs);
+        defer if (kwargs_dict) |d| sym.fn_Py_DecRef(d);
 
         var res: ?*anyopaque = null;
-        if (kwargs_dict != null) {
-            res = sym.fn_PyObject_Call(func, args_tuple.?, kwargs_dict);
-        } else {
-            res = sym.fn_PyObject_CallObject(func, args_tuple.?);
+        if (kwargs_dict == null and args.len == 0 and sym.fn_PyObject_CallNoArgs != null) {
+            res = sym.fn_PyObject_CallNoArgs.?(func);
+        } else if (kwargs_dict == null and args.len == 1 and sym.fn_PyObject_CallOneArg != null) {
+            const a0 = conv.dynamicOrNoneUnlocked(args[0]) orelse return error.PythonError;
+            defer sym.fn_Py_DecRef(a0);
+            res = sym.fn_PyObject_CallOneArg.?(func, a0);
+        } else if (args.len <= 16 and ((kwargs_dict == null and sym.fn_PyObject_Vectorcall != null) or
+            (kwargs_dict != null and sym.fn_PyObject_VectorcallDict != null)))
+        {
+            var py_args: [16]?*anyopaque = @splat(null);
+            var converted: usize = 0;
+            defer for (py_args[0..converted]) |p| {
+                if (p) |ptr| sym.fn_Py_DecRef(ptr);
+            };
+            if (!convertStackArgsUnlocked(args, &py_args, &converted)) return error.PythonError;
+            const args_ptr: ?[*]const ?*anyopaque = if (args.len > 0) &py_args else null;
+            res = if (kwargs_dict) |kd|
+                sym.fn_PyObject_VectorcallDict.?(func, args_ptr, args.len, kd)
+            else
+                sym.fn_PyObject_Vectorcall.?(func, args_ptr, args.len, null);
         }
 
-        if (args_tuple) |t| {
-            sym.fn_Py_DecRef(t);
+        if (res == null and (sym.fn_PyErr_Occurred == null or sym.fn_PyErr_Occurred.?() == null)) {
+            const args_tuple = sym.fn_PyTuple_New(@intCast(args.len)) orelse return error.PythonError;
+            defer sym.fn_Py_DecRef(args_tuple);
+            for (args, 0..) |arg, i| {
+                const py_arg = conv.dynamicOrNoneUnlocked(arg) orelse return error.PythonError;
+                _ = sym.fn_PyTuple_SetItem(args_tuple, @intCast(i), py_arg);
+            }
+            res = if (kwargs_dict != null)
+                sym.fn_PyObject_Call(func, args_tuple, kwargs_dict)
+            else
+                sym.fn_PyObject_CallObject(func, args_tuple);
         }
-        if (kwargs_dict) |d| {
-            sym.fn_Py_DecRef(d);
-        }
+
         if (res == null) {
             sym.fn_PyErr_Print();
             return error.PythonError;
         }
-        return Dynamic{ .value = .{ .py_obj_type = evalCoro(res.?) } };
+        return finishPyObjResultUnlocked(res.?);
     }
 
     pub const dynamicToPyObject = conv.dynamicToPyObject;
@@ -320,7 +298,55 @@ pub const sundapyBridge = struct {
     pub const setDynamicItem = conv.setDynamicItem;
     pub const delDynamicItem = conv.delDynamicItem;
     pub const getDynamicSlice = conv.getDynamicSlice;
+    pub const setDynamicSlice = conv.setDynamicSlice;
     pub const doMath = conv.doMath;
     pub const doMathReverse = conv.doMathReverse;
+
+    pub const hasPep587Config = config.hasPep587Config;
+    pub const hasSubinterpreterConfig = config.hasSubinterpreterConfig;
+    pub const newSubinterpreter = config.newSubinterpreter;
+    pub const hasBufferProtocol = buffer.hasBufferProtocol;
+
+    pub fn isInitializedViaConfig() bool {
+        return config.initialized_via_config;
+    }
+
+    pub fn isIsolatedMode() bool {
+        return config.isolated_mode_active;
+    }
+
+    pub fn checkBuffer(val: Dynamic) bool {
+        return switch (val.value) {
+            .py_obj_type => |p_opt| if (p_opt) |p| buffer.checkBufferRaw(p) else false,
+            else => false,
+        };
+    }
+
+    pub fn acquireBuffer(val: Dynamic, flags: c_int) !buffer.BufferView {
+        return switch (val.value) {
+            .py_obj_type => |p_opt| if (p_opt) |p| buffer.acquireBufferRaw(p, flags) else error.TypeError,
+            else => error.TypeError,
+        };
+    }
+
+    pub fn acquireContiguousView(val: Dynamic, writable: bool) !buffer.BufferView {
+        return switch (val.value) {
+            .py_obj_type => |p_opt| if (p_opt) |p| buffer.acquireContiguousRaw(p, writable) else error.TypeError,
+            else => error.TypeError,
+        };
+    }
+
+    pub fn copyContiguousBytes(allocator: std.mem.Allocator, val: Dynamic) ![]u8 {
+        return switch (val.value) {
+            .py_obj_type => |p_opt| if (p_opt) |p| buffer.copyContiguousBytesRaw(allocator, p) else error.TypeError,
+            .bytes_type => |b| allocator.dupe(u8, b),
+            .str_type => |s| allocator.dupe(u8, s),
+            else => error.TypeError,
+        };
+    }
 };
 
+test {
+    _ = scope;
+    _ = buffer;
+}

@@ -1,6 +1,7 @@
 const std = @import("std");
 const ast = @import("../../core/ast.zig");
 const Transpiler = @import("../transpiler.zig").Transpiler;
+const helper = @import("../driver_helper.zig");
 
 pub fn tryLowerBitRotation(self: *Transpiler, b: anytype) anyerror!bool {
     if (!std.mem.eql(u8, b.op, "|")) return false;
@@ -29,6 +30,11 @@ pub fn tryLowerBitRotation(self: *Transpiler, b: anytype) anyerror!bool {
     if (k1 <= 0 or k2 <= 0 or (k1 + k2 != 64)) return false;
 
     if (self.isStrict()) {
+        if (self.is_strict) {
+            const st = @import("expr_strict_types.zig");
+            const lt = st.inferStrictPrimType(self, sl.binary.left) orelse return false;
+            if (!std.mem.eql(u8, lt, "i64") and !std.mem.eql(u8, lt, "comptime_int")) return false;
+        }
         try self.emit("@as(i64, @bitCast(std.math.rotl(u64, @as(u64, @bitCast(", .{});
         try self.transpileExprStrict(sl.binary.left);
         try self.emit(")), {d})))", .{k1});
@@ -38,6 +44,7 @@ pub fn tryLowerBitRotation(self: *Transpiler, b: anytype) anyerror!bool {
     self.label_counter += 1;
     const lid = self.label_counter;
 
+    try helper.emitPropagateOpen(self);
     try self.emit("(blk_{d}: {{\n", .{lid});
     try self.emit("    const _v_{d} = dynamic.Dynamic.fromAny(", .{lid});
     try self.transpileExpr(sl.binary.left);
@@ -45,11 +52,14 @@ pub fn tryLowerBitRotation(self: *Transpiler, b: anytype) anyerror!bool {
     try self.emit("    if (_v_{d}.value == .i64_type) {{\n", .{lid});
     try self.emit("        const _u_{d} = @as(u64, @bitCast(_v_{d}.value.i64_type));\n", .{ lid, lid });
     try self.emit("        const _rot_{d} = std.math.rotl(u64, _u_{d}, {d});\n", .{ lid, lid, k1 });
-    try self.emit("        break :blk_{d} dynamic.Dynamic.initInt(@as(i64, @bitCast(_rot_{d})));\n", .{ lid, lid });
+    try self.emit("        break :blk_{d} @as(anyerror!Dynamic, dynamic.Dynamic.initInt(@as(i64, @bitCast(_rot_{d}))));\n", .{ lid, lid });
     try self.emit("    }} else {{\n", .{});
-    try self.emit("        break :blk_{d} (_v_{d}.shl(dynamic.Dynamic.initInt({d}))).bitOr(_v_{d}.shr(dynamic.Dynamic.initInt({d})));\n", .{ lid, lid, k1, lid, k2 });
+    try self.emit("        const _shl_{d} = _v_{d}.shl(dynamic.Dynamic.initInt({d})) catch |_e| break :blk_{d} @as(anyerror!Dynamic, _e);\n", .{ lid, lid, k1, lid });
+    try self.emit("        const _shr_{d} = _v_{d}.shr(dynamic.Dynamic.initInt({d})) catch |_e| break :blk_{d} @as(anyerror!Dynamic, _e);\n", .{ lid, lid, k2, lid });
+    try self.emit("        break :blk_{d} _shl_{d}.bitOr(_shr_{d});\n", .{ lid, lid, lid });
     try self.emit("    }}\n", .{});
     try self.emit("}})", .{});
+    try helper.emitPropagateClose(self);
 
     return true;
 }
@@ -158,33 +168,39 @@ pub fn tryLowerBitTwiddling(self: *Transpiler, b: anytype) anyerror!bool {
     self.label_counter += 1;
     const lid = self.label_counter;
 
+    try helper.emitPropagateOpen(self);
     try self.emit("(blk_{d}: {{\n", .{lid});
     try self.emit("    const _v_{d} = dynamic.Dynamic.fromAny(", .{lid});
     try self.transpileExpr(match.target);
     try self.emit(");\n", .{});
-    try self.emit("    if (_v_{d}.value == .i64_type) {{\n", .{lid});
+    switch (match.kind) {
+        .isolate_lsb, .clear_lsb, .lsb_mask => try self.emit("    if (_v_{d}.value == .i64_type and _v_{d}.value.i64_type != std.math.minInt(i64)) {{\n", .{ lid, lid }),
+        .isolate_lowest_zero, .set_lowest_zero => try self.emit("    if (_v_{d}.value == .i64_type and _v_{d}.value.i64_type != std.math.maxInt(i64)) {{\n", .{ lid, lid }),
+        .clear_trailing_ones, .bits_below_lsb => try self.emit("    if (_v_{d}.value == .i64_type) {{\n", .{lid}),
+    }
     try self.emit("        const _val_{d} = _v_{d}.value.i64_type;\n", .{ lid, lid });
     switch (match.kind) {
-        .isolate_lsb => try self.emit("        break :blk_{d} dynamic.Dynamic.initInt(_val_{d} & -%_val_{d});\n", .{ lid, lid, lid }),
-        .clear_lsb => try self.emit("        break :blk_{d} dynamic.Dynamic.initInt(_val_{d} & (_val_{d} -% 1));\n", .{ lid, lid, lid }),
-        .clear_trailing_ones => try self.emit("        break :blk_{d} dynamic.Dynamic.initInt(_val_{d} & (_val_{d} +% 1));\n", .{ lid, lid, lid }),
-        .isolate_lowest_zero => try self.emit("        break :blk_{d} dynamic.Dynamic.initInt(~_val_{d} & (_val_{d} +% 1));\n", .{ lid, lid, lid }),
-        .set_lowest_zero => try self.emit("        break :blk_{d} dynamic.Dynamic.initInt(_val_{d} | (_val_{d} +% 1));\n", .{ lid, lid, lid }),
-        .bits_below_lsb => try self.emit("        break :blk_{d} dynamic.Dynamic.initInt(_val_{d} | (_val_{d} -% 1));\n", .{ lid, lid, lid }),
-        .lsb_mask => try self.emit("        break :blk_{d} dynamic.Dynamic.initInt(_val_{d} ^ (_val_{d} -% 1));\n", .{ lid, lid, lid }),
+        .isolate_lsb => try self.emit("        break :blk_{d} @as(anyerror!Dynamic, dynamic.Dynamic.initInt(_val_{d} & -%_val_{d}));\n", .{ lid, lid, lid }),
+        .clear_lsb => try self.emit("        break :blk_{d} @as(anyerror!Dynamic, dynamic.Dynamic.initInt(_val_{d} & (_val_{d} -% 1)));\n", .{ lid, lid, lid }),
+        .clear_trailing_ones => try self.emit("        break :blk_{d} @as(anyerror!Dynamic, dynamic.Dynamic.initInt(_val_{d} & (_val_{d} +% 1)));\n", .{ lid, lid, lid }),
+        .isolate_lowest_zero => try self.emit("        break :blk_{d} @as(anyerror!Dynamic, dynamic.Dynamic.initInt(~_val_{d} & (_val_{d} +% 1)));\n", .{ lid, lid, lid }),
+        .set_lowest_zero => try self.emit("        break :blk_{d} @as(anyerror!Dynamic, dynamic.Dynamic.initInt(_val_{d} | (_val_{d} +% 1)));\n", .{ lid, lid, lid }),
+        .bits_below_lsb => try self.emit("        break :blk_{d} @as(anyerror!Dynamic, dynamic.Dynamic.initInt(_val_{d} | (_val_{d} -% 1)));\n", .{ lid, lid, lid }),
+        .lsb_mask => try self.emit("        break :blk_{d} @as(anyerror!Dynamic, dynamic.Dynamic.initInt(_val_{d} ^ (_val_{d} -% 1)));\n", .{ lid, lid, lid }),
     }
     try self.emit("    }} else {{\n", .{});
     switch (match.kind) {
         .isolate_lsb => try self.emit("        break :blk_{d} _v_{d}.bitAnd(_v_{d}.neg());\n", .{ lid, lid, lid }),
-        .clear_lsb => try self.emit("        break :blk_{d} _v_{d}.bitAnd(_v_{d}.sub(dynamic.Dynamic.initInt(1)));\n", .{ lid, lid, lid }),
-        .clear_trailing_ones => try self.emit("        break :blk_{d} _v_{d}.bitAnd(_v_{d}.add(dynamic.Dynamic.initInt(1)));\n", .{ lid, lid, lid }),
-        .isolate_lowest_zero => try self.emit("        break :blk_{d} (_v_{d}.bitNot()).bitAnd(_v_{d}.add(dynamic.Dynamic.initInt(1)));\n", .{ lid, lid, lid }),
-        .set_lowest_zero => try self.emit("        break :blk_{d} _v_{d}.bitOr(_v_{d}.add(dynamic.Dynamic.initInt(1)));\n", .{ lid, lid, lid }),
-        .bits_below_lsb => try self.emit("        break :blk_{d} _v_{d}.bitOr(_v_{d}.sub(dynamic.Dynamic.initInt(1)));\n", .{ lid, lid, lid }),
-        .lsb_mask => try self.emit("        break :blk_{d} _v_{d}.bitXor(_v_{d}.sub(dynamic.Dynamic.initInt(1)));\n", .{ lid, lid, lid }),
+        .clear_lsb => try self.emit("        break :blk_{d} _v_{d}.bitAnd(_v_{d}.sub(dynamic.Dynamic.initInt(1)) catch |_e| break :blk_{d} @as(anyerror!Dynamic, _e));\n", .{ lid, lid, lid, lid }),
+        .clear_trailing_ones => try self.emit("        break :blk_{d} _v_{d}.bitAnd(_v_{d}.add(dynamic.Dynamic.initInt(1)) catch |_e| break :blk_{d} @as(anyerror!Dynamic, _e));\n", .{ lid, lid, lid, lid }),
+        .isolate_lowest_zero => try self.emit("        break :blk_{d} (_v_{d}.bitNot()).bitAnd(_v_{d}.add(dynamic.Dynamic.initInt(1)) catch |_e| break :blk_{d} @as(anyerror!Dynamic, _e));\n", .{ lid, lid, lid, lid }),
+        .set_lowest_zero => try self.emit("        break :blk_{d} _v_{d}.bitOr(_v_{d}.add(dynamic.Dynamic.initInt(1)) catch |_e| break :blk_{d} @as(anyerror!Dynamic, _e));\n", .{ lid, lid, lid, lid }),
+        .bits_below_lsb => try self.emit("        break :blk_{d} _v_{d}.bitOr(_v_{d}.sub(dynamic.Dynamic.initInt(1)) catch |_e| break :blk_{d} @as(anyerror!Dynamic, _e));\n", .{ lid, lid, lid, lid }),
+        .lsb_mask => try self.emit("        break :blk_{d} _v_{d}.bitXor(_v_{d}.sub(dynamic.Dynamic.initInt(1)) catch |_e| break :blk_{d} @as(anyerror!Dynamic, _e));\n", .{ lid, lid, lid, lid }),
     }
     try self.emit("    }}\n", .{});
     try self.emit("}})", .{});
+    try helper.emitPropagateClose(self);
     return true;
 }
 
@@ -202,11 +218,12 @@ pub fn tryLowerNativeBitOp(self: *Transpiler, b: anytype) anyerror!bool {
             try self.emit(")", .{});
             return true;
         } else {
-            try self.emit("(", .{});
+            const sh_fn = if (std.mem.eql(u8, b.op, "<<")) "_sundapy_shl" else "_sundapy_shr";
+            try self.emit("{s}(", .{sh_fn});
             try self.transpileExprStrict(b.left);
-            try self.emit(" {s} @as(u6, @intCast(", .{b.op});
+            try self.emit(", ", .{});
             try self.transpileExprStrict(b.right);
-            try self.emit(")))", .{});
+            try self.emit(")", .{});
             return true;
         }
     }
@@ -214,6 +231,7 @@ pub fn tryLowerNativeBitOp(self: *Transpiler, b: anytype) anyerror!bool {
     self.label_counter += 1;
     const lid = self.label_counter;
 
+    try helper.emitPropagateOpen(self);
     try self.emit("(blk_{d}: {{\n", .{lid});
     try self.emit("    const _l_{d} = dynamic.Dynamic.fromAny(", .{lid});
     try self.transpileExpr(b.left);
@@ -224,20 +242,28 @@ pub fn tryLowerNativeBitOp(self: *Transpiler, b: anytype) anyerror!bool {
 
     if (is_logic) {
         try self.emit("    if (_l_{d}.value == .i64_type and _r_{d}.value == .i64_type) {{\n", .{ lid, lid });
-        try self.emit("        break :blk_{d} dynamic.Dynamic.initInt(_l_{d}.value.i64_type {s} _r_{d}.value.i64_type);\n", .{ lid, lid, b.op, lid });
+        try self.emit("        break :blk_{d} @as(anyerror!Dynamic, dynamic.Dynamic.initInt(_l_{d}.value.i64_type {s} _r_{d}.value.i64_type));\n", .{ lid, lid, b.op, lid });
         try self.emit("    }} else {{\n", .{});
         const m = if (std.mem.eql(u8, b.op, "&")) "bitAnd" else if (std.mem.eql(u8, b.op, "|")) "bitOr" else "bitXor";
         try self.emit("        break :blk_{d} _l_{d}.{s}(_r_{d});\n", .{ lid, lid, m, lid });
         try self.emit("    }}\n", .{});
+    } else if (std.mem.eql(u8, b.op, "<<")) {
+        try self.emit("    if (_l_{d}.value == .i64_type and _r_{d}.value == .i64_type and _r_{d}.value.i64_type >= 0 and _r_{d}.value.i64_type < 64) {{\n", .{ lid, lid, lid, lid });
+        try self.emit("        const _sh_{d}: u6 = @intCast(_r_{d}.value.i64_type);\n", .{ lid, lid });
+        try self.emit("        const _sv_{d} = _l_{d}.value.i64_type << _sh_{d};\n", .{ lid, lid, lid });
+        try self.emit("        if ((_sv_{d} >> _sh_{d}) == _l_{d}.value.i64_type) break :blk_{d} @as(anyerror!Dynamic, dynamic.Dynamic.initInt(_sv_{d})) else break :blk_{d} _l_{d}.shl(_r_{d});\n", .{ lid, lid, lid, lid, lid, lid, lid, lid });
+        try self.emit("    }} else {{\n", .{});
+        try self.emit("        break :blk_{d} _l_{d}.shl(_r_{d});\n", .{ lid, lid, lid });
+        try self.emit("    }}\n", .{});
     } else {
         try self.emit("    if (_l_{d}.value == .i64_type and _r_{d}.value == .i64_type and _r_{d}.value.i64_type >= 0 and _r_{d}.value.i64_type < 64) {{\n", .{ lid, lid, lid, lid });
-        try self.emit("        break :blk_{d} dynamic.Dynamic.initInt(_l_{d}.value.i64_type {s} @as(u6, @intCast(_r_{d}.value.i64_type)));\n", .{ lid, lid, b.op, lid });
+        try self.emit("        break :blk_{d} @as(anyerror!Dynamic, dynamic.Dynamic.initInt(_l_{d}.value.i64_type >> @as(u6, @intCast(_r_{d}.value.i64_type))));\n", .{ lid, lid, lid });
         try self.emit("    }} else {{\n", .{});
-        const m = if (std.mem.eql(u8, b.op, "<<")) "shl" else "shr";
-        try self.emit("        break :blk_{d} _l_{d}.{s}(_r_{d});\n", .{ lid, lid, m, lid });
+        try self.emit("        break :blk_{d} _l_{d}.shr(_r_{d});\n", .{ lid, lid, lid });
         try self.emit("    }}\n", .{});
     }
     try self.emit("}})", .{});
+    try helper.emitPropagateClose(self);
 
     return true;
 }

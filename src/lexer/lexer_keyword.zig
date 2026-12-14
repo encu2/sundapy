@@ -30,13 +30,10 @@ pub fn matchKeyword(lexeme: []const u8) TokenType {
     if (std.mem.eql(u8, lexeme, "global")) return .KeywordGlobal;
     if (std.mem.eql(u8, lexeme, "del")) return .KeywordDel;
     if (std.mem.eql(u8, lexeme, "nonlocal")) return .KeywordNonlocal;
-    if (std.mem.eql(u8, lexeme, "const")) return .KeywordConst;
     if (std.mem.eql(u8, lexeme, "try")) return .KeywordTry;
     if (std.mem.eql(u8, lexeme, "except")) return .KeywordExcept;
     if (std.mem.eql(u8, lexeme, "finally")) return .KeywordFinally;
     if (std.mem.eql(u8, lexeme, "raise")) return .KeywordRaise;
-    if (std.mem.eql(u8, lexeme, "match")) return .KeywordMatch;
-    if (std.mem.eql(u8, lexeme, "case")) return .KeywordCase;
     if (std.mem.eql(u8, lexeme, "as")) return .KeywordAs;
     if (std.mem.eql(u8, lexeme, "assert")) return .KeywordAssert;
     if (std.mem.eql(u8, lexeme, "async")) return .KeywordAsync;

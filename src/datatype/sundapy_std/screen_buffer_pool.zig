@@ -18,9 +18,9 @@ pub var is_shm_pool: bool = false;
 
 // Buffer storage pointers
 var shm_raw_ptr: ?[*]u8 = null;
-var heap_buf_front: ?[]u8 = null;
-var heap_buf_back: ?[]u8 = null;
-var heap_buf_prev: ?[]u8 = null;
+var heap_buf_front: ?[]u32 = null;
+var heap_buf_back: ?[]u32 = null;
+var heap_buf_prev: ?[]u32 = null;
 
 // Ring buffer slot indexes: 0, 1, 2
 var slot_back: usize = 0;
@@ -56,25 +56,27 @@ pub fn initPool(
     shm_base_ptr: ?[*]u8,
 ) !void {
     deinitPool(allocator);
+    if (win_w == 0 or win_h == 0) return error.InvalidDimensions;
+    errdefer deinitPool(allocator);
 
-    buffer_pixel_count = win_w * win_h;
-    buffer_size_bytes = buffer_pixel_count * 4;
+    buffer_pixel_count = try std.math.mul(usize, win_w, win_h);
+    buffer_size_bytes = try std.math.mul(usize, buffer_pixel_count, 4);
     is_shm_pool = is_shm;
 
     if (is_shm and shm_base_ptr != null) {
         shm_raw_ptr = shm_base_ptr;
         // In SHM mode: SHM segment contains 2 slots (offset 0 and offset buffer_size_bytes)
         // Staging/reference buffer for delta frame tracking is kept in heap memory
-        heap_buf_prev = try allocator.alloc(u8, buffer_size_bytes);
+        heap_buf_prev = try allocator.alloc(u32, buffer_pixel_count);
         @memset(heap_buf_prev.?, 0);
         slot_back = 0;
         slot_front = 1;
         slot_prev = 2;
         mode = .double;
     } else {
-        heap_buf_back = try allocator.alloc(u8, buffer_size_bytes);
-        heap_buf_front = try allocator.alloc(u8, buffer_size_bytes);
-        heap_buf_prev = try allocator.alloc(u8, buffer_size_bytes);
+        heap_buf_back = try allocator.alloc(u32, buffer_pixel_count);
+        heap_buf_front = try allocator.alloc(u32, buffer_pixel_count);
+        heap_buf_prev = try allocator.alloc(u32, buffer_pixel_count);
         @memset(heap_buf_back.?, 0);
         @memset(heap_buf_front.?, 0);
         @memset(heap_buf_prev.?, 0);
@@ -113,9 +115,9 @@ pub fn getBackBuffer() []u8 {
         return (shm_raw_ptr.? + offset)[0..buffer_size_bytes];
     }
     return switch (slot_back) {
-        0 => heap_buf_back.?,
-        1 => heap_buf_front.?,
-        else => heap_buf_prev.?,
+        0 => std.mem.sliceAsBytes(heap_buf_back.?),
+        1 => std.mem.sliceAsBytes(heap_buf_front.?),
+        else => std.mem.sliceAsBytes(heap_buf_prev.?),
     };
 }
 
@@ -126,48 +128,48 @@ pub fn getFrontBuffer() []u8 {
         return (shm_raw_ptr.? + offset)[0..buffer_size_bytes];
     }
     return switch (slot_front) {
-        0 => heap_buf_back.?,
-        1 => heap_buf_front.?,
-        else => heap_buf_prev.?,
+        0 => std.mem.sliceAsBytes(heap_buf_back.?),
+        1 => std.mem.sliceAsBytes(heap_buf_front.?),
+        else => std.mem.sliceAsBytes(heap_buf_prev.?),
     };
 }
 
 pub fn getPrevBuffer() []u8 {
     if (!initialized or buffer_size_bytes == 0) return &[_]u8{};
     if (is_shm_pool) {
-        return heap_buf_prev orelse &[_]u8{};
+        return if (heap_buf_prev) |p| std.mem.sliceAsBytes(p) else &[_]u8{};
     }
     return switch (slot_prev) {
-        0 => heap_buf_back.?,
-        1 => heap_buf_front.?,
-        else => heap_buf_prev.?,
+        0 => std.mem.sliceAsBytes(heap_buf_back.?),
+        1 => std.mem.sliceAsBytes(heap_buf_front.?),
+        else => std.mem.sliceAsBytes(heap_buf_prev.?),
     };
 }
 
 pub fn getBackBuffer32() []u32 {
     const raw = getBackBuffer();
-    if (raw.len == 0) return &[_]u32{};
+    if (raw.len == 0 or @intFromPtr(raw.ptr) % @alignOf(u32) != 0) return &[_]u32{};
     const ptr: [*]u32 = @ptrCast(@alignCast(raw.ptr));
     return ptr[0..buffer_pixel_count];
 }
 
 pub fn getFrontBuffer32() []u32 {
     const raw = getFrontBuffer();
-    if (raw.len == 0) return &[_]u32{};
+    if (raw.len == 0 or @intFromPtr(raw.ptr) % @alignOf(u32) != 0) return &[_]u32{};
     const ptr: [*]u32 = @ptrCast(@alignCast(raw.ptr));
     return ptr[0..buffer_pixel_count];
 }
 
 pub fn getPrevBuffer32() []u32 {
     const raw = getPrevBuffer();
-    if (raw.len == 0) return &[_]u32{};
+    if (raw.len == 0 or @intFromPtr(raw.ptr) % @alignOf(u32) != 0) return &[_]u32{};
     const ptr: [*]u32 = @ptrCast(@alignCast(raw.ptr));
     return ptr[0..buffer_pixel_count];
 }
 
 pub fn getScanoutShmOffset() u32 {
     if (!is_shm_pool) return 0;
-    return @intCast(slot_back * buffer_size_bytes);
+    return std.math.cast(u32, slot_back *| buffer_size_bytes) orelse 0;
 }
 
 pub fn swapBuffers() void {
@@ -179,7 +181,7 @@ pub fn swapBuffers() void {
             const back_offset = slot_back * buffer_size_bytes;
             const back_slice = (raw + back_offset)[0..buffer_size_bytes];
             if (heap_buf_prev) |prev| {
-                @memcpy(prev[0..buffer_size_bytes], back_slice);
+                @memcpy(std.mem.sliceAsBytes(prev)[0..buffer_size_bytes], back_slice);
             }
         }
         // Swap SHM front and back slots (0 <-> 1)
@@ -230,7 +232,7 @@ test "buffer pool initialization and swap" {
 
 test "shm double buffer pool" {
     const allocator = std.testing.allocator;
-    var fake_shm: [800]u8 = undefined;
+    var fake_shm: [800]u8 align(4) = undefined;
     @memset(&fake_shm, 0);
 
     try initPool(allocator, 10, 10, true, &fake_shm);

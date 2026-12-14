@@ -17,6 +17,9 @@ pub fn glob(pathname_arg: anytype, recursive_arg: anytype) Dynamic {
     const pathname = toSlice(Dynamic.fromAny(pathname_arg));
     const alloc = std.heap.c_allocator;
     var list = std.ArrayList(Dynamic).empty;
+    if (pathname.len == 0 or std.mem.indexOfScalar(u8, pathname, 0) != null) {
+        return Dynamic.initList(list);
+    }
 
     const dir_part = posixpath.dirname(Dynamic.initStr(pathname));
     const base_part = posixpath.basename(Dynamic.initStr(pathname));
@@ -30,16 +33,19 @@ pub fn glob(pathname_arg: anytype, recursive_arg: anytype) Dynamic {
     while (i < count) : (i += 1) {
         const item = entries.getItem(i);
         const name = toSlice(item);
+        if (name.len > 0 and name[0] == '.' and !(pat_str.len > 0 and pat_str[0] == '.')) continue;
         if (fnmatch.fnmatchcase(name, pat_str)) {
             if (dir_str.len > 0) {
-                const combined = std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir_str, name }) catch continue;
-                list.append(alloc, Dynamic.initStr(combined)) catch unreachable;
+                const sep: []const u8 = if (std.mem.eql(u8, dir_str, "/")) "" else "/";
+                const combined = std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ dir_str, sep, name }) catch continue;
+                list.append(alloc, Dynamic.initStr(combined)) catch continue;
             } else {
-                list.append(alloc, Dynamic.initStr(alloc.dupe(u8, name) catch unreachable)) catch unreachable;
+                const duped = alloc.dupe(u8, name) catch continue;
+                list.append(alloc, Dynamic.initStr(duped)) catch continue;
             }
         }
     }
-    return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+    return Dynamic.initList(list);
 }
 
 pub const iglob = glob;
@@ -49,17 +55,23 @@ pub fn escape(pathname_arg: anytype) Dynamic {
     if (std.mem.indexOfAny(u8, s, "*?[") == null) return Dynamic.initStr(s);
     const alloc = std.heap.c_allocator;
     var res = std.ArrayList(u8).empty;
-    res.ensureTotalCapacity(alloc, s.len + 8) catch unreachable;
+    res.ensureTotalCapacity(alloc, s.len + 8) catch {
+        res.deinit(alloc);
+        return Dynamic.initStr(s);
+    };
     for (s) |c| {
         if (c == '*' or c == '?' or c == '[') {
-            res.append(alloc, '[') catch unreachable;
-            res.append(alloc, c) catch unreachable;
-            res.append(alloc, ']') catch unreachable;
+            res.append(alloc, '[') catch { res.deinit(alloc); return Dynamic.initStr(s); };
+            res.append(alloc, c) catch { res.deinit(alloc); return Dynamic.initStr(s); };
+            res.append(alloc, ']') catch { res.deinit(alloc); return Dynamic.initStr(s); };
         } else {
-            res.append(alloc, c) catch unreachable;
+            res.append(alloc, c) catch { res.deinit(alloc); return Dynamic.initStr(s); };
         }
     }
-    return Dynamic.initStr(res.toOwnedSlice(alloc) catch unreachable);
+    return Dynamic.initStr(res.toOwnedSlice(alloc) catch {
+        res.deinit(alloc);
+        return Dynamic.initStr(s);
+    });
 }
 
 pub fn builtin_getattr(attr: []const u8) Dynamic {

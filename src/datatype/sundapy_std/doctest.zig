@@ -72,7 +72,7 @@ pub fn DocTestRunner() Dynamic {
 fn dyn_finder_find(alloc: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
     const list = std.ArrayList(Dynamic).empty;
     _ = alloc;
-    return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+    return Dynamic.initList(list);
 }
 
 pub fn DocTestFinder() Dynamic {

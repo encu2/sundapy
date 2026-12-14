@@ -97,13 +97,13 @@ pub fn cleandoc(doc_arg: anytype) Dynamic {
 }
 
 pub fn builtin_getattr(attr: []const u8) Dynamic {
-    if (std.mem.eql(u8, attr, "isfunction")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(isfunction(a[0])); } }.f } };
-    if (std.mem.eql(u8, attr, "ismethod")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(ismethod(a[0])); } }.f } };
-    if (std.mem.eql(u8, attr, "isclass")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(isclass(a[0])); } }.f } };
-    if (std.mem.eql(u8, attr, "isroutine")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(isroutine(a[0])); } }.f } };
-    if (std.mem.eql(u8, attr, "getsource")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return getsource(a[0]); } }.f } };
-    if (std.mem.eql(u8, attr, "signature")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return signature(a[0]); } }.f } };
-    if (std.mem.eql(u8, attr, "cleandoc")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return cleandoc(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "isfunction")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return Dynamic.initBool(isfunction(a[0])); } }.f } };
+    if (std.mem.eql(u8, attr, "ismethod")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return Dynamic.initBool(ismethod(a[0])); } }.f } };
+    if (std.mem.eql(u8, attr, "isclass")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return Dynamic.initBool(isclass(a[0])); } }.f } };
+    if (std.mem.eql(u8, attr, "isroutine")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return Dynamic.initBool(isroutine(a[0])); } }.f } };
+    if (std.mem.eql(u8, attr, "getsource")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return getsource(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "signature")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return signature(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "cleandoc")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return cleandoc(a[0]); } }.f } };
     return Dynamic.initNone();
 }
 

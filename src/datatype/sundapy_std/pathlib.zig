@@ -41,6 +41,7 @@ pub const PathObj = struct {
     pub fn is_dir(self: PathObj) bool { return posixpath.isdir(Dynamic.initStr(self.raw_path)); }
 
     pub fn read_text(self: PathObj) anyerror!Dynamic {
+        if (std.mem.indexOfScalar(u8, self.raw_path, 0) != null) return error.ValueError;
         const alloc = std.heap.c_allocator;
         var threaded = std.Io.Threaded.init(alloc, .{});
         defer threaded.deinit();
@@ -51,6 +52,7 @@ pub const PathObj = struct {
     }
 
     pub fn write_text(self: PathObj, data_arg: anytype) anyerror!i64 {
+        if (std.mem.indexOfScalar(u8, self.raw_path, 0) != null) return error.ValueError;
         const data = toSlice(Dynamic.fromAny(data_arg));
         const alloc = std.heap.c_allocator;
         var threaded = std.Io.Threaded.init(alloc, .{});
@@ -62,6 +64,7 @@ pub const PathObj = struct {
     }
 
     pub fn read_bytes(self: PathObj) anyerror!Dynamic {
+        if (std.mem.indexOfScalar(u8, self.raw_path, 0) != null) return error.ValueError;
         const alloc = std.heap.c_allocator;
         var threaded = std.Io.Threaded.init(alloc, .{});
         defer threaded.deinit();

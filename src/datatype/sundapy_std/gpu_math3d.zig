@@ -64,7 +64,7 @@ pub const Vec3 = struct {
 };
 
 pub const Mat4 = struct {
-    m: [16]f32 = [_]f32{0.0} ** 16,
+    m: [16]f32 = @splat(0.0),
 
     pub fn identity() Mat4 {
         var r = Mat4{};

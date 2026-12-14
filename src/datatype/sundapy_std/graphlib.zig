@@ -87,10 +87,9 @@ pub const TopologicalSorter = struct {
             if (deg == 0) try temp_ready.append(self.alloc, i);
         }
 
-        var visited_count: usize = 0;
-        while (temp_ready.items.len > 0) {
-            const curr = temp_ready.orderedRemove(0);
-            visited_count += 1;
+        var head: usize = 0;
+        while (head < temp_ready.items.len) : (head += 1) {
+            const curr = temp_ready.items[head];
             const curr_node = self.nodes.items[curr];
             for (self.nodes.items, 0..) |_, child_idx| {
                 for (self.pred_map.items[child_idx].items) |p| {
@@ -105,7 +104,7 @@ pub const TopologicalSorter = struct {
                 }
             }
         }
-        if (visited_count < self.nodes.items.len) {
+        if (head < self.nodes.items.len) {
             return CycleError;
         }
         self.prepared = true;
@@ -118,9 +117,8 @@ pub const TopologicalSorter = struct {
 
     pub fn get_ready(self: *TopologicalSorter) Dynamic {
         var list = std.ArrayList(Dynamic).empty;
-        while (self.ready_nodes.items.len > 0) {
-            list.append(self.alloc, self.ready_nodes.orderedRemove(0)) catch break;
-        }
+        list.appendSlice(self.alloc, self.ready_nodes.items) catch {};
+        self.ready_nodes.clearRetainingCapacity();
         return Dynamic{ .value = .{ .tuple_type = .{ .items = list.toOwnedSlice(self.alloc) catch &.{}, .allocator = self.alloc } } };
     }
 
@@ -164,104 +162,72 @@ pub const TopologicalSorter = struct {
             }
             try self.done(items);
         }
-        return Dynamic{ .value = .{ .list_type = .{ .items = res } } };
+        return Dynamic.initList(res);
     }
 };
 
-var last_sorter: ?*TopologicalSorter = null;
+var last_sorter: std.atomic.Value(?*TopologicalSorter) = .init(null);
 
-fn dyn_ts_add(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    var ts = last_sorter orelse return error.ValueError;
-    var start_idx: usize = 0;
+fn resolveSorter(args: []const Dynamic) ?struct { ts: *TopologicalSorter, start: usize } {
     if (args.len > 0 and args[0].value == .dict_type) {
         if (args[0].dictGet(Dynamic.initStr("_ptr")) catch null) |p| {
             if (p.value == .py_obj_type and p.value.py_obj_type != null) {
-                ts = @ptrCast(@alignCast(p.value.py_obj_type));
-                start_idx = 1;
+                return .{ .ts = @ptrCast(@alignCast(p.value.py_obj_type)), .start = 1 };
             }
         }
     }
-    if (args.len > start_idx) {
-        const node = args[start_idx];
-        const preds = if (args.len > start_idx + 1) args[start_idx + 1 ..] else &.{};
-        try ts.add(node, preds);
+    if (last_sorter.load(.acquire)) |ls| return .{ .ts = ls, .start = 0 };
+    return null;
+}
+
+fn dyn_ts_add(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+    const r = resolveSorter(args) orelse return error.ValueError;
+    if (args.len > r.start) {
+        const node = args[r.start];
+        const preds = if (args.len > r.start + 1) args[r.start + 1 ..] else &.{};
+        try r.ts.add(node, preds);
     }
     return Dynamic.initNone();
 }
 
 fn dyn_ts_prepare(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    var ts = last_sorter orelse return error.ValueError;
-    if (args.len > 0 and args[0].value == .dict_type) {
-        if (args[0].dictGet(Dynamic.initStr("_ptr")) catch null) |p| {
-            if (p.value == .py_obj_type and p.value.py_obj_type != null) {
-                ts = @ptrCast(@alignCast(p.value.py_obj_type));
-            }
-        }
-    }
-    try ts.prepare();
+    const r = resolveSorter(args) orelse return error.ValueError;
+    try r.ts.prepare();
     return Dynamic.initNone();
 }
 
 fn dyn_ts_is_active(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    var ts = last_sorter orelse return Dynamic.initBool(false);
-    if (args.len > 0 and args[0].value == .dict_type) {
-        if (args[0].dictGet(Dynamic.initStr("_ptr")) catch null) |p| {
-            if (p.value == .py_obj_type and p.value.py_obj_type != null) {
-                ts = @ptrCast(@alignCast(p.value.py_obj_type));
-            }
-        }
-    }
-    return Dynamic.initBool(ts.is_active());
+    const r = resolveSorter(args) orelse return Dynamic.initBool(false);
+    return Dynamic.initBool(r.ts.is_active());
 }
 
 fn dyn_ts_get_ready(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    var ts = last_sorter orelse return Dynamic.initTuple(std.heap.c_allocator, &.{});
-    if (args.len > 0 and args[0].value == .dict_type) {
-        if (args[0].dictGet(Dynamic.initStr("_ptr")) catch null) |p| {
-            if (p.value == .py_obj_type and p.value.py_obj_type != null) {
-                ts = @ptrCast(@alignCast(p.value.py_obj_type));
-            }
-        }
-    }
-    return ts.get_ready();
+    const r = resolveSorter(args) orelse return Dynamic.initTuple(std.heap.c_allocator, &.{});
+    return r.ts.get_ready();
 }
 
 fn dyn_ts_done(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    var ts = last_sorter orelse return error.ValueError;
-    var start_idx: usize = 0;
-    if (args.len > 0 and args[0].value == .dict_type) {
-        if (args[0].dictGet(Dynamic.initStr("_ptr")) catch null) |p| {
-            if (p.value == .py_obj_type and p.value.py_obj_type != null) {
-                ts = @ptrCast(@alignCast(p.value.py_obj_type));
-                start_idx = 1;
-            }
-        }
-    }
-    const nodes = if (args.len > start_idx) args[start_idx..] else &.{};
-    try ts.done(nodes);
+    const r = resolveSorter(args) orelse return error.ValueError;
+    const nodes = if (args.len > r.start) args[r.start..] else &.{};
+    try r.ts.done(nodes);
     return Dynamic.initNone();
 }
 
 fn dyn_ts_static_order(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    var ts = last_sorter orelse return error.ValueError;
-    if (args.len > 0 and args[0].value == .dict_type) {
-        if (args[0].dictGet(Dynamic.initStr("_ptr")) catch null) |p| {
-            if (p.value == .py_obj_type and p.value.py_obj_type != null) {
-                ts = @ptrCast(@alignCast(p.value.py_obj_type));
-            }
-        }
-    }
-    return try ts.static_order();
+    const r = resolveSorter(args) orelse return error.ValueError;
+    return try r.ts.static_order();
 }
 
 pub fn createTopologicalSorter(graph_arg: ?Dynamic) anyerror!Dynamic {
     const alloc = std.heap.c_allocator;
     const ts = try alloc.create(TopologicalSorter);
     ts.* = TopologicalSorter.init(alloc);
-    last_sorter = ts;
+    last_sorter.store(ts, .release);
 
     if (graph_arg) |g| {
         if (g.value == .dict_type) {
+            g.value.dict_type.lock();
+            defer g.value.dict_type.unlock();
             var it = g.value.dict_type.map.iterator();
             while (it.next()) |entry| {
                 const node = entry.value_ptr.key;

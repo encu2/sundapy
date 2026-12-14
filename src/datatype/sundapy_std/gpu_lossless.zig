@@ -27,7 +27,7 @@ pub fn compute_checksum(data: []const u8) u32 {
 
 pub fn compress_bpc_block(words: *const [32]u32, out: *std.ArrayList(u8)) !void {
     // 1. Bit-Plane Transposition
-    var planes: [32]u32 = [_]u32{0} ** 32;
+    var planes: [32]u32 = @splat(0);
     for (0..32) |w| {
         const word = words[w];
         for (0..32) |p| {
@@ -78,7 +78,7 @@ pub fn decompress_bpc_block(in: []const u8, in_offset: *usize, words: *[32]u32) 
     const tag_bits = std.mem.readInt(u64, in[in_offset.*..][0..8], .little);
     in_offset.* += 8;
 
-    var planes: [32]u32 = [_]u32{0} ** 32;
+    var planes: [32]u32 = @splat(0);
     var prev_plane: u32 = 0;
     for (0..32) |p| {
         const shift: u6 = @intCast(p * 2);
@@ -236,9 +236,10 @@ pub fn compress_lossless(allocator: std.mem.Allocator, input: []const u8, method
     // 2. Encode Payload
     if (method == .bpc and input.len >= 128) {
         const full_blocks = input.len / 128;
-        const words_ptr: [*]const [32]u32 = @ptrCast(@alignCast(input.ptr));
         for (0..full_blocks) |b| {
-            try compress_bpc_block(&words_ptr[b], &out);
+            var block_words: [32]u32 = undefined;
+            @memcpy(std.mem.asBytes(&block_words), input[b * 128 ..][0..128]);
+            try compress_bpc_block(&block_words, &out);
         }
         const rem_bytes = input[full_blocks * 128 ..];
         if (rem_bytes.len > 0) {
@@ -256,20 +257,22 @@ pub fn decompress_lossless(allocator: std.mem.Allocator, compressed: []const u8)
     const magic = std.mem.readInt(u32, compressed[0..4], .little);
     if (magic != MAGIC_LOSSLESS) return error.InvalidMagic;
 
-    const method: LosslessMethod = @enumFromInt(compressed[4]);
-    const orig_size: usize = @intCast(std.mem.readInt(u64, compressed[8..16], .little));
+    const method = std.enums.fromInt(LosslessMethod, compressed[4]) orelse return error.InvalidMethod;
+    const orig_size = std.math.cast(usize, std.mem.readInt(u64, compressed[8..16], .little)) orelse return error.InvalidHeader;
     const expected_checksum = std.mem.readInt(u32, compressed[16..20], .little);
 
     const out = try allocator.alloc(u8, orig_size);
     errdefer allocator.free(out);
+    @memset(out, 0);
 
     const payload = compressed[20..];
     if (method == .bpc and orig_size >= 128) {
         const full_blocks = orig_size / 128;
-        const words_ptr: [*][32]u32 = @ptrCast(@alignCast(out.ptr));
         var in_pos: usize = 0;
         for (0..full_blocks) |b| {
-            try decompress_bpc_block(payload, &in_pos, &words_ptr[b]);
+            var block_words: [32]u32 = undefined;
+            try decompress_bpc_block(payload, &in_pos, &block_words);
+            @memcpy(out[b * 128 ..][0..128], std.mem.asBytes(&block_words));
         }
         const rem_len = orig_size - full_blocks * 128;
         if (rem_len > 0 and in_pos < payload.len) {

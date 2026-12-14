@@ -2,6 +2,7 @@ const std = @import("std");
 const gpu_types = @import("datatype/gpu_types.zig");
 const GpuBuffer = gpu_types.GpuBuffer;
 const metrics = @import("screen_metrics.zig");
+const scale_util = @import("screen_scale.zig");
 
 // ============================================================================
 // Screen GUI Terminal ANSI TrueColor 24-bit Renderer
@@ -9,36 +10,61 @@ const metrics = @import("screen_metrics.zig");
 
 pub var ansi_render_buf: [256 * 1024]u8 = undefined;
 
+inline fn safeByte(v: f32) u8 {
+    if (!std.math.isFinite(v)) return 0;
+    return @intFromFloat(std.math.clamp(v, 0.0, 255.0));
+}
+
 pub fn renderAnsiBuffer(buf: *GpuBuffer, w: usize, h: usize) void {
+    if (w == 0 or h < 2) return;
     var out_pos: usize = 0;
     const home_seq = "\x1b[H";
     @memcpy(ansi_render_buf[out_pos..][0..home_seq.len], home_seq);
     out_pos += home_seq.len;
 
+    const is_float_rgb = scale_util.detectFloatRgb(buf.data, w, h);
+    const src32: [*]const u32 = @ptrCast(@alignCast(buf.data.ptr));
     const effective_h = (h / 2) * 2;
     var y: usize = 0;
     while (y < effective_h) : (y += 2) {
+        const y_w = std.math.mul(usize, y, w) catch break;
+        const y1_w = std.math.mul(usize, y + 1, w) catch break;
         var x: usize = 0;
         while (x < w) : (x += 1) {
-            const top_idx = (y * w + x) * 3;
-            const bot_idx = ((y + 1) * w + x) * 3;
-
             var tr: u8 = 0;
             var tg: u8 = 0;
             var tb: u8 = 0;
-            if (top_idx + 2 < buf.data.len) {
-                tr = @intFromFloat(@max(0.0, @min(255.0, buf.data[top_idx])));
-                tg = @intFromFloat(@max(0.0, @min(255.0, buf.data[top_idx + 1])));
-                tb = @intFromFloat(@max(0.0, @min(255.0, buf.data[top_idx + 2])));
-            }
-
             var br: u8 = 0;
             var bg: u8 = 0;
             var bb: u8 = 0;
-            if (bot_idx + 2 < buf.data.len) {
-                br = @intFromFloat(@max(0.0, @min(255.0, buf.data[bot_idx])));
-                bg = @intFromFloat(@max(0.0, @min(255.0, buf.data[bot_idx + 1])));
-                bb = @intFromFloat(@max(0.0, @min(255.0, buf.data[bot_idx + 2])));
+            if (is_float_rgb) {
+                const top_idx = std.math.mul(usize, y_w +| x, 3) catch break;
+                const bot_idx = std.math.mul(usize, y1_w +| x, 3) catch break;
+                if (buf.data.len >= 3 and top_idx <= buf.data.len - 3) {
+                    tr = safeByte(buf.data[top_idx]);
+                    tg = safeByte(buf.data[top_idx + 1]);
+                    tb = safeByte(buf.data[top_idx + 2]);
+                }
+                if (buf.data.len >= 3 and bot_idx <= buf.data.len - 3) {
+                    br = safeByte(buf.data[bot_idx]);
+                    bg = safeByte(buf.data[bot_idx + 1]);
+                    bb = safeByte(buf.data[bot_idx + 2]);
+                }
+            } else {
+                const ti = y_w +| x;
+                const bi = y1_w +| x;
+                if (ti < buf.data.len) {
+                    const p = src32[ti];
+                    tr = @truncate((p >> 16) & 0xFF);
+                    tg = @truncate((p >> 8) & 0xFF);
+                    tb = @truncate(p & 0xFF);
+                }
+                if (bi < buf.data.len) {
+                    const p = src32[bi];
+                    br = @truncate((p >> 16) & 0xFF);
+                    bg = @truncate((p >> 8) & 0xFF);
+                    bb = @truncate(p & 0xFF);
+                }
             }
 
             const pixel_ansi = std.fmt.bufPrint(
@@ -80,5 +106,13 @@ pub fn renderAnsiBuffer(buf: *GpuBuffer, w: usize, h: usize) void {
     ) catch "";
     out_pos += hud_str.len;
 
-    _ = std.os.linux.write(1, &ansi_render_buf, out_pos);
+    var sent: usize = 0;
+    while (sent < out_pos) {
+        const rc: isize = @bitCast(std.os.linux.write(1, ansi_render_buf[sent..out_pos].ptr, out_pos - sent));
+        if (rc > 0) {
+            sent += @intCast(rc);
+        } else if (rc == -4 or rc == -11) {
+            continue;
+        } else break;
+    }
 }

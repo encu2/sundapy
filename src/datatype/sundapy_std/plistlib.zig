@@ -12,7 +12,22 @@ fn toSlice(d: Dynamic) []const u8 {
     };
 }
 
-fn writeXmlVal(d: Dynamic, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+const MAX_PLIST_DEPTH: usize = 256;
+
+fn appendXmlEscaped(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    for (s) |c| {
+        switch (c) {
+            '&' => try out.appendSlice(alloc, "&amp;"),
+            '<' => try out.appendSlice(alloc, "&lt;"),
+            '>' => try out.appendSlice(alloc, "&gt;"),
+            '"' => try out.appendSlice(alloc, "&quot;"),
+            else => try out.append(alloc, c),
+        }
+    }
+}
+
+fn writeXmlVal(d: Dynamic, out: *std.ArrayList(u8), alloc: std.mem.Allocator, depth: usize) !void {
+    if (depth >= MAX_PLIST_DEPTH) return error.RecursionError;
     switch (d.value) {
         .none_type => {
             try out.appendSlice(alloc, "<string></string>");
@@ -32,7 +47,7 @@ fn writeXmlVal(d: Dynamic, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !v
         },
         .str_type => |s| {
             try out.appendSlice(alloc, "<string>");
-            try out.appendSlice(alloc, s);
+            try appendXmlEscaped(alloc, out, s);
             try out.appendSlice(alloc, "</string>");
         },
         .bytes_type => |b| {
@@ -44,7 +59,7 @@ fn writeXmlVal(d: Dynamic, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !v
         .list_type => |l| {
             try out.appendSlice(alloc, "<array>\n");
             for (l.items.items) |item| {
-                try writeXmlVal(item, out, alloc);
+                try writeXmlVal(item, out, alloc, depth + 1);
                 try out.append(alloc, '\n');
             }
             try out.appendSlice(alloc, "</array>");
@@ -54,9 +69,9 @@ fn writeXmlVal(d: Dynamic, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !v
             var iter = dt.map.iterator();
             while (iter.next()) |entry| {
                 try out.appendSlice(alloc, "<key>");
-                try out.appendSlice(alloc, toSlice(entry.value_ptr.key));
+                try appendXmlEscaped(alloc, out, toSlice(entry.value_ptr.key));
                 try out.appendSlice(alloc, "</key>\n");
-                try writeXmlVal(entry.value_ptr.value, out, alloc);
+                try writeXmlVal(entry.value_ptr.value, out, alloc, depth + 1);
                 try out.append(alloc, '\n');
             }
             try out.appendSlice(alloc, "</dict>");
@@ -77,23 +92,32 @@ pub fn dumps(val_arg: anytype, fmt_arg: anytype) anyerror!Dynamic {
     try out.appendSlice(alloc, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     try out.appendSlice(alloc, "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n");
     try out.appendSlice(alloc, "<plist version=\"1.0\">\n");
-    try writeXmlVal(d, &out, alloc);
+    try writeXmlVal(d, &out, alloc, 0);
     try out.appendSlice(alloc, "\n</plist>\n");
 
     return Dynamic{ .value = .{ .bytes_type = try out.toOwnedSlice(alloc) } };
 }
 
+fn containsIgnoreCase(haystack: []const u8, needle_lower: []const u8) bool {
+    if (needle_lower.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle_lower.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle_lower.len], needle_lower)) return true;
+    }
+    return false;
+}
+
 pub fn loads(data_arg: anytype) anyerror!Dynamic {
     const data = toSlice(Dynamic.fromAny(data_arg));
+    if (containsIgnoreCase(data, "<!entity")) return error.InvalidFileException;
     const alloc = std.heap.c_allocator;
     var root_dict = Dynamic.initDict(alloc);
 
-    var cur_key: ?[]const u8 = null;
     var idx: usize = 0;
     while (std.mem.indexOfPos(u8, data, idx, "<key>")) |k_start| {
         const k_val_start = k_start + 5;
         const k_end = std.mem.indexOfPos(u8, data, k_val_start, "</key>") orelse break;
-        cur_key = data[k_val_start..k_end];
+        const cur_key = data[k_val_start..k_end];
         idx = k_end + 6;
 
         const next_tag_start = std.mem.indexOfPos(u8, data, idx, "<") orelse break;
@@ -102,22 +126,22 @@ pub fn loads(data_arg: anytype) anyerror!Dynamic {
         idx = next_tag_end + 1;
 
         if (std.mem.eql(u8, tag, "true/")) {
-            _ = try root_dict.setDynamicItem(Dynamic.initStr(cur_key.?), Dynamic.initBool(true));
+            _ = try root_dict.setDynamicItem(Dynamic.initStr(cur_key), Dynamic.initBool(true));
         } else if (std.mem.eql(u8, tag, "false/")) {
-            _ = try root_dict.setDynamicItem(Dynamic.initStr(cur_key.?), Dynamic.initBool(false));
+            _ = try root_dict.setDynamicItem(Dynamic.initStr(cur_key), Dynamic.initBool(false));
         } else if (std.mem.eql(u8, tag, "string")) {
             const end_str = std.mem.indexOfPos(u8, data, idx, "</string>") orelse break;
-            _ = try root_dict.setDynamicItem(Dynamic.initStr(cur_key.?), Dynamic.initStr(data[idx..end_str]));
+            _ = try root_dict.setDynamicItem(Dynamic.initStr(cur_key), Dynamic.initStr(data[idx..end_str]));
             idx = end_str + 9;
         } else if (std.mem.eql(u8, tag, "integer")) {
             const end_str = std.mem.indexOfPos(u8, data, idx, "</integer>") orelse break;
             const i = std.fmt.parseInt(i64, data[idx..end_str], 10) catch 0;
-            _ = try root_dict.setDynamicItem(Dynamic.initStr(cur_key.?), Dynamic.initInt(i));
+            _ = try root_dict.setDynamicItem(Dynamic.initStr(cur_key), Dynamic.initInt(i));
             idx = end_str + 10;
         } else if (std.mem.eql(u8, tag, "real")) {
             const end_str = std.mem.indexOfPos(u8, data, idx, "</real>") orelse break;
             const f = std.fmt.parseFloat(f64, data[idx..end_str]) catch 0.0;
-            _ = try root_dict.setDynamicItem(Dynamic.initStr(cur_key.?), Dynamic.initFloat(f));
+            _ = try root_dict.setDynamicItem(Dynamic.initStr(cur_key), Dynamic.initFloat(f));
             idx = end_str + 7;
         }
     }

@@ -45,7 +45,7 @@ pub const CUmemAllocationProp = extern struct {
         compressionType: c_ushort = 0,
         gpuDirectRDMACapable: c_ushort = 0,
         usage: c_ushort = 0,
-        reserved: [4]u8 = [_]u8{0} ** 4,
+        reserved: [4]u8 = @splat(0),
     } = .{},
 };
 
@@ -121,9 +121,10 @@ pub fn isVmmSupported() bool {
 }
 
 pub fn reserveVirtualAddress(size: usize, alignment: usize) !CUdeviceptr {
+    if (size == 0) return error.GpuVirtualAddressReserveFailed;
     if (vmm_api) |api| {
         var dptr: CUdeviceptr = 0;
-        const align_val = if (alignment == 0) vmm_granularity else alignment;
+        const align_val = @max(@as(usize, 1), if (alignment == 0) vmm_granularity else alignment);
         const res = api.cuMemAddressReserve(&dptr, size, align_val, 0, 0);
         if (res == CUDA_SUCCESS and dptr != 0) return dptr;
     }
@@ -139,6 +140,7 @@ pub fn freeVirtualAddress(va_ptr: CUdeviceptr, size: usize) void {
 }
 
 pub fn createPhysicalAllocation(size: usize, device_id: c_int) !CUmemGenericAllocationHandle {
+    if (size == 0) return error.GpuPhysicalAllocationFailed;
     if (vmm_api) |api| {
         var prop = CUmemAllocationProp{
             .type = .pinned,
@@ -161,7 +163,8 @@ pub fn releasePhysicalAllocation(handle: CUmemGenericAllocationHandle) void {
 
 pub fn mapVirtualPage(va_ptr: CUdeviceptr, size: usize, offset: usize, handle: CUmemGenericAllocationHandle) !void {
     if (vmm_api) |api| {
-        const res = api.cuMemMap(va_ptr + offset, size, 0, handle, 0);
+        const mapped_addr = std.math.add(u64, va_ptr, offset) catch return error.GpuMemMapFailed;
+        const res = api.cuMemMap(mapped_addr, size, 0, handle, 0);
         if (res != CUDA_SUCCESS) return error.GpuMemMapFailed;
         return;
     }

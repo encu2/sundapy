@@ -173,3 +173,12 @@ test "verifySha256" {
     try std.testing.expect(verifySha256(&hex, digest));
     try std.testing.expect(!verifySha256("0000000000000000000000000000000000000000000000000000000000000000", digest));
 }
+
+test "isSafeHttpsUrl" {
+    try std.testing.expect(isSafeHttpsUrl("https://files.pythonhosted.org/packages/a.whl"));
+    try std.testing.expect(!isSafeHttpsUrl("http://files.pythonhosted.org/packages/a.whl"));
+    try std.testing.expect(!isSafeHttpsUrl("file:///etc/passwd"));
+    try std.testing.expect(!isSafeHttpsUrl("https://"));
+    try std.testing.expect(!isSafeHttpsUrl("https://example.com/a b.whl"));
+    try std.testing.expect(!isSafeHttpsUrl("https://example.com/\n"));
+}

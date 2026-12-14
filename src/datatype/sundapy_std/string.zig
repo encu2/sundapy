@@ -1,5 +1,6 @@
 const std = @import("std");
 const Dynamic = @import("datatype/dynamic.zig").Dynamic;
+pub const templatelib = @import("string_templatelib.zig");
 
 pub const ascii_lowercase = "abcdefghijklmnopqrstuvwxyz";
 pub const ascii_uppercase = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -107,13 +108,15 @@ fn templateSubst(alloc: std.mem.Allocator, tmpl: []const u8, mapping: ?Dynamic, 
 }
 
 fn tmpl_substitute(alloc: std.mem.Allocator, a: []const Dynamic, kw: ?Dynamic) anyerror!Dynamic {
-    const tmpl = toSlice(a[0].value.dict_type.get(Dynamic.initStr("template")).?);
+    if (a.len < 1 or a[0].value != .dict_type) return error.TypeError;
+    const tmpl = toSlice(a[0].value.dict_type.get(Dynamic.initStr("template")) orelse return error.KeyError);
     const map = if (a.len > 1) a[1] else null;
     return templateSubst(alloc, tmpl, map, kw, false);
 }
 
 fn tmpl_safe_substitute(alloc: std.mem.Allocator, a: []const Dynamic, kw: ?Dynamic) anyerror!Dynamic {
-    const tmpl = toSlice(a[0].value.dict_type.get(Dynamic.initStr("template")).?);
+    if (a.len < 1 or a[0].value != .dict_type) return error.TypeError;
+    const tmpl = toSlice(a[0].value.dict_type.get(Dynamic.initStr("template")) orelse return error.KeyError);
     const map = if (a.len > 1) a[1] else null;
     return templateSubst(alloc, tmpl, map, kw, true);
 }
@@ -138,8 +141,9 @@ pub fn builtin_getattr(attr: []const u8) Dynamic {
     if (std.mem.eql(u8, attr, "punctuation")) return Dynamic.initStr(punctuation);
     if (std.mem.eql(u8, attr, "whitespace")) return Dynamic.initStr(whitespace);
     if (std.mem.eql(u8, attr, "printable")) return Dynamic.initStr(printable);
-    if (std.mem.eql(u8, attr, "capwords")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return capwords(a[0], if (a.len > 1) a[1] else Dynamic.initNone()); } }.f } };
-    if (std.mem.eql(u8, attr, "Template")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Template(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "capwords")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 1) return error.TypeError; return capwords(a[0], if (a.len > 1) a[1] else Dynamic.initNone()); } }.f } };
+    if (std.mem.eql(u8, attr, "Template")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 1) return error.TypeError; return Template(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "templatelib")) return templatelib.get_module_dict();
     return Dynamic.initNone();
 }
 

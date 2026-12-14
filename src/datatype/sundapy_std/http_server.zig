@@ -1,6 +1,8 @@
 const std = @import("std");
 const Dynamic = @import("datatype/dynamic.zig").Dynamic;
 
+const MAX_HEADER_BUF: usize = 1024 * 1024;
+
 fn toSlice(d: Dynamic) []const u8 {
     return switch (d.value) {
         .str_type => |s| s,
@@ -9,9 +11,33 @@ fn toSlice(d: Dynamic) []const u8 {
     };
 }
 
+fn hasCtrlOrNul(s: []const u8) bool {
+    for (s) |c| {
+        if (c == '\r' or c == '\n' or c == 0) return true;
+    }
+    return false;
+}
+
+fn validHeaderName(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (c <= 0x20 or c >= 0x7f or c == ':') return false;
+    }
+    return true;
+}
+
+fn appendWfile(al: std.mem.Allocator, self_dict: Dynamic, line: []const u8) !void {
+    var wfile = self_dict.getSubscript(Dynamic.initStr("wfile"));
+    const cur = toSlice(wfile.getSubscript(Dynamic.initStr("buf")));
+    if (line.len > MAX_HEADER_BUF or cur.len > MAX_HEADER_BUF - line.len) return error.HeaderTooLarge;
+    const updated = try std.fmt.allocPrint(al, "{s}{s}", .{ cur, line });
+    _ = wfile.setSubscript(Dynamic.initStr("buf"), Dynamic.initStr(updated));
+}
+
 pub fn BaseHTTPRequestHandler(request: Dynamic, client_address: Dynamic, server_instance: Dynamic) anyerror!Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
+    _ = d.setSubscript(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true));
     _ = d.setSubscript(Dynamic.initStr("request"), request);
     _ = d.setSubscript(Dynamic.initStr("client_address"), client_address);
     _ = d.setSubscript(Dynamic.initStr("server"), server_instance);
@@ -30,57 +56,44 @@ pub fn BaseHTTPRequestHandler(request: Dynamic, client_address: Dynamic, server_
     _ = r_dict.setSubscript(Dynamic.initStr("pos"), Dynamic.initInt(0));
     _ = d.setSubscript(Dynamic.initStr("rfile"), r_dict);
 
-    // send_response(code, message=None)
     const send_resp_fn = Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            if (args.len < 2) return Dynamic.initNone();
-            const self_dict = args[0];
+            if (args.len < 2) return error.TypeError;
             const code: i64 = if (args[1].value == .i64_type) args[1].value.i64_type else 200;
-            const msg: []const u8 = if (args.len > 2 and args[2].value == .str_type) args[2].value.str_type else (if (code == 200) "OK" else "Response");
-            var wfile = self_dict.getSubscript(Dynamic.initStr("wfile"));
-            var buf: [256]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, "HTTP/1.0 {d} {s}\r\nServer: SundaPyHTTP/1.0\r\n", .{ code, msg }) catch "";
-            const cur = toSlice(wfile.getSubscript(Dynamic.initStr("buf")));
-            const updated = std.fmt.allocPrint(al, "{s}{s}", .{ cur, line }) catch line;
-            _ = wfile.setSubscript(Dynamic.initStr("buf"), Dynamic.initStr(updated));
+            if (code < 100 or code > 599) return error.ValueError;
+            const msg: []const u8 = if (args.len > 2 and (args[2].value == .str_type or args[2].value == .bytes_type)) toSlice(args[2]) else (if (code == 200) "OK" else "Response");
+            if (hasCtrlOrNul(msg)) return error.ValueError;
+            const line = try std.fmt.allocPrint(al, "HTTP/1.0 {d} {s}\r\nServer: SundaPyHTTP/1.0\r\n", .{ code, msg });
+            defer al.free(line);
+            try appendWfile(al, args[0], line);
             return Dynamic.initNone();
         }
     }.f } };
     _ = d.setSubscript(Dynamic.initStr("send_response"), send_resp_fn);
 
-    // send_header(keyword, value)
     const send_hdr_fn = Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            if (args.len < 3) return Dynamic.initNone();
-            const self_dict = args[0];
+            if (args.len < 3) return error.TypeError;
             const kw = toSlice(args[1]);
             const val = toSlice(args[2]);
-            var wfile = self_dict.getSubscript(Dynamic.initStr("wfile"));
-            var buf: [512]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, "{s}: {s}\r\n", .{ kw, val }) catch "";
-            const cur = toSlice(wfile.getSubscript(Dynamic.initStr("buf")));
-            const updated = std.fmt.allocPrint(al, "{s}{s}", .{ cur, line }) catch line;
-            _ = wfile.setSubscript(Dynamic.initStr("buf"), Dynamic.initStr(updated));
+            if (!validHeaderName(kw) or hasCtrlOrNul(val)) return error.ValueError;
+            const line = try std.fmt.allocPrint(al, "{s}: {s}\r\n", .{ kw, val });
+            defer al.free(line);
+            try appendWfile(al, args[0], line);
             return Dynamic.initNone();
         }
     }.f } };
     _ = d.setSubscript(Dynamic.initStr("send_header"), send_hdr_fn);
 
-    // end_headers()
     const end_hdrs_fn = Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
             if (args.len < 1) return Dynamic.initNone();
-            const self_dict = args[0];
-            var wfile = self_dict.getSubscript(Dynamic.initStr("wfile"));
-            const cur = toSlice(wfile.getSubscript(Dynamic.initStr("buf")));
-            const updated = std.fmt.allocPrint(al, "{s}\r\n", .{cur}) catch "\r\n";
-            _ = wfile.setSubscript(Dynamic.initStr("buf"), Dynamic.initStr(updated));
+            try appendWfile(al, args[0], "\r\n");
             return Dynamic.initNone();
         }
     }.f } };
     _ = d.setSubscript(Dynamic.initStr("end_headers"), end_hdrs_fn);
 
-    // do_GET()
     const do_get_fn = Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
             if (args.len < 1) return Dynamic.initNone();
@@ -105,23 +118,21 @@ pub fn SimpleHTTPRequestHandler(request: Dynamic, client_address: Dynamic, serve
 pub fn HTTPServer(server_address: Dynamic, RequestHandlerClass: Dynamic) anyerror!Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
+    _ = d.setSubscript(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true));
     _ = d.setSubscript(Dynamic.initStr("server_address"), server_address);
     _ = d.setSubscript(Dynamic.initStr("RequestHandlerClass"), RequestHandlerClass);
     _ = d.setSubscript(Dynamic.initStr("socket"), Dynamic.initNone());
     _ = d.setSubscript(Dynamic.initStr("_running"), Dynamic.initBool(true));
 
-    // serve_forever(poll_interval=0.5)
-    const serve_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("serve_forever"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
             return Dynamic.initNone();
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("serve_forever"), serve_fn);
+    }.f } });
 
-    // handle_request()
-    const handle_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("handle_request"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            if (args.len > 0) {
+            if (args.len > 0 and args[0].value == .dict_type) {
                 const self_dict = args[0];
                 const handler_cls = self_dict.getSubscript(Dynamic.initStr("RequestHandlerClass"));
                 if (handler_cls.value == .func_type_slice) {
@@ -130,11 +141,9 @@ pub fn HTTPServer(server_address: Dynamic, RequestHandlerClass: Dynamic) anyerro
             }
             return Dynamic.initNone();
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("handle_request"), handle_fn);
+    }.f } });
 
-    // server_close()
-    const close_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("server_close"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
             if (args.len > 0 and args[0].value == .dict_type) {
                 var self_dict = args[0];
@@ -142,16 +151,13 @@ pub fn HTTPServer(server_address: Dynamic, RequestHandlerClass: Dynamic) anyerro
             }
             return Dynamic.initNone();
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("server_close"), close_fn);
+    }.f } });
 
-    // fileno()
-    const fileno_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("fileno"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
             return Dynamic.initInt(-1);
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("fileno"), fileno_fn);
+    }.f } });
 
     return d;
 }

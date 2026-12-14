@@ -58,15 +58,17 @@ pub fn compress_dense_to_bcsr(
     cols: usize,
     threshold: f32,
 ) !*BitSparseMatrix {
-    if (dense.len < rows * cols) return error.BufferTooSmall;
-    const words_per_row = (cols + 63) / 64;
+    const total = std.math.mul(usize, rows, cols) catch return error.Overflow;
+    if (dense.len < total) return error.BufferTooSmall;
+    const words_per_row = if (cols == 0) 0 else ((cols - 1) / 64) + 1;
+    const bm_count = std.math.mul(usize, rows, words_per_row) catch return error.Overflow;
 
     // First pass: count non-zeros and populate bitmasks
-    const bitmasks = try allocator.alloc(u64, rows * words_per_row);
+    const bitmasks = try allocator.alloc(u64, bm_count);
     errdefer allocator.free(bitmasks);
     @memset(bitmasks, 0);
 
-    const row_offsets = try allocator.alloc(usize, rows + 1);
+    const row_offsets = try allocator.alloc(usize, try std.math.add(usize, rows, 1));
     errdefer allocator.free(row_offsets);
 
     var total_nnz: usize = 0;
@@ -212,14 +214,16 @@ pub fn compress_dense_to_bcsc(
     cols: usize,
     threshold: f32,
 ) !*BitSparseCsc {
-    if (dense.len < rows * cols) return error.BufferTooSmall;
-    const words_per_col = (rows + 63) / 64;
+    const total = std.math.mul(usize, rows, cols) catch return error.Overflow;
+    if (dense.len < total) return error.BufferTooSmall;
+    const words_per_col = if (rows == 0) 0 else ((rows - 1) / 64) + 1;
+    const bm_count = std.math.mul(usize, cols, words_per_col) catch return error.Overflow;
 
-    const bitmasks = try allocator.alloc(u64, cols * words_per_col);
+    const bitmasks = try allocator.alloc(u64, bm_count);
     errdefer allocator.free(bitmasks);
     @memset(bitmasks, 0);
 
-    const col_offsets = try allocator.alloc(usize, cols + 1);
+    const col_offsets = try allocator.alloc(usize, try std.math.add(usize, cols, 1));
     errdefer allocator.free(col_offsets);
 
     var total_nnz: usize = 0;
@@ -276,8 +280,12 @@ const gpu_types = @import("datatype/gpu_types.zig");
 pub fn bufferSpmvHook(self: *gpu_types.GpuBuffer, x_buf: *gpu_types.GpuBuffer) anyerror!*gpu_types.GpuBuffer {
     const rows = if (self.ndim >= 2) self.shape[0] else self.size;
     const cols = if (self.ndim >= 2) self.shape[1] else 1;
+    const total = std.math.mul(usize, rows, cols) catch return error.Overflow;
+    if (self.data.len < total or x_buf.data.len < cols) return error.BufferTooSmall;
     const y_buf = try gpu_types.GpuBuffer.init(self.allocator, rows);
-    const bcsr = try compress_dense_to_bcsr(self.allocator, self.data, rows, cols, 1e-6);
+    errdefer y_buf.deinit();
+    if (y_buf.data.len < rows) return error.BufferTooSmall;
+    const bcsr = try compress_dense_to_bcsr(self.allocator, self.data[0..total], rows, cols, 1e-6);
     defer bcsr.deinit();
     try sparse_spmv(bcsr, x_buf.data[0..cols], y_buf.data[0..rows]);
     return y_buf;

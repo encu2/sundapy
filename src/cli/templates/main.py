@@ -27,7 +27,7 @@ main()
 # 1. Jalankan script ini:
 #    $ sundapy main.py
 #
-# 2. Jalankan dengan optimasi maksimal (ReleaseFast / -O3):
+# 2. Jalankan dengan optimasi maksimal (-O fast / LLVM -O3):
 #    $ sundapy --fast main.py
 #
 # 3. Kompilasi menjadi binary executable mandiri (C-like standalone):

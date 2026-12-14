@@ -4,9 +4,9 @@ const ast = @import("../../core/ast.zig");
 
 pub fn isRecursive(node: *ast.Node, func_name: []const u8) bool {
     switch (node.*) {
-        .number, .integer, .float, .string, .fstring, .tstring, .dstring, .await_expr, .assign_expr, .global_decl, .del_stmt, .ann_decl, .nonlocal_decl, .continue_stmt, .break_stmt, .pass_stmt, .directive_strict, .none => return false,
+        .number, .integer, .float, .string, .bytes_lit, .fstring, .tstring, .dstring, .await_expr, .assign_expr, .global_decl, .del_stmt, .ann_decl, .nonlocal_decl, .continue_stmt, .break_stmt, .pass_stmt, .directive_strict, .none, .type_alias => return false,
         .ellipsis => return false,
-        .dummy_expr => return false,
+        .dummy_expr, .lambda_expr => return false,
         .identifier => |i| return std.mem.eql(u8, i.name, func_name),
         .unary => |u| return isRecursive(u.right, func_name),
         .starred => |s| return isRecursive(s.value, func_name),
@@ -18,7 +18,47 @@ pub fn isRecursive(node: *ast.Node, func_name: []const u8) bool {
             if (r.value) |v| return isRecursive(v, func_name);
             return false;
         },
-        .if_stmt, .while_stmt, .for_stmt, .match_stmt, .with_stmt => return false,
+        .if_stmt => |ifs| {
+            if (isRecursive(ifs.condition, func_name)) return true;
+            for (ifs.then_branch.items) |stmt| if (isRecursive(stmt, func_name)) return true;
+            for (ifs.elifs.items) |elif| {
+                if (isRecursive(elif.condition, func_name)) return true;
+                for (elif.then_branch.items) |stmt| if (isRecursive(stmt, func_name)) return true;
+            }
+            if (ifs.else_branch) |eb| {
+                for (eb.items) |stmt| if (isRecursive(stmt, func_name)) return true;
+            }
+            return false;
+        },
+        .while_stmt => |w| {
+            if (isRecursive(w.condition, func_name)) return true;
+            for (w.body.items) |stmt| if (isRecursive(stmt, func_name)) return true;
+            if (w.else_body) |eb| {
+                for (eb.items) |stmt| if (isRecursive(stmt, func_name)) return true;
+            }
+            return false;
+        },
+        .for_stmt => |f| {
+            if (isRecursive(f.iterable, func_name)) return true;
+            for (f.body.items) |stmt| if (isRecursive(stmt, func_name)) return true;
+            if (f.else_body) |eb| {
+                for (eb.items) |stmt| if (isRecursive(stmt, func_name)) return true;
+            }
+            return false;
+        },
+        .match_stmt => |m| {
+            if (isRecursive(m.subject, func_name)) return true;
+            for (m.cases.items) |cb| {
+                if (cb.guard) |g| if (isRecursive(g, func_name)) return true;
+                for (cb.body.items) |stmt| if (isRecursive(stmt, func_name)) return true;
+            }
+            return false;
+        },
+        .with_stmt => |w| {
+            if (isRecursive(w.context_expr, func_name)) return true;
+            for (w.body.items) |stmt| if (isRecursive(stmt, func_name)) return true;
+            return false;
+        },
         .call => |c| {
             if (isRecursive(c.callee, func_name)) return true;
             for (c.args.items) |arg| {
@@ -70,9 +110,19 @@ pub fn isRecursive(node: *ast.Node, func_name: []const u8) bool {
             }
             return false;
         },
-        .list_comp => |l| {
+        .list_comp, .set_comp => |l| {
             if (isRecursive(l.expression, func_name)) return true;
             for (l.clauses.items) |cl| {
+                if (isRecursive(cl.iterable, func_name)) return true;
+                if (cl.condition) |cond| {
+                    if (isRecursive(cond, func_name)) return true;
+                }
+            }
+            return false;
+        },
+        .dict_comp => |dc| {
+            if (isRecursive(dc.key, func_name) or isRecursive(dc.value, func_name)) return true;
+            for (dc.clauses.items) |cl| {
                 if (isRecursive(cl.iterable, func_name)) return true;
                 if (cl.condition) |cond| {
                     if (isRecursive(cond, func_name)) return true;
@@ -129,6 +179,8 @@ pub fn isRecursive(node: *ast.Node, func_name: []const u8) bool {
             }
             return false;
         },
+        .defer_stmt => |ds| { for (ds.body.items) |stmt| if (isRecursive(stmt, func_name)) return true; return false; },
+        .errdefer_stmt => |ds| { for (ds.body.items) |stmt| if (isRecursive(stmt, func_name)) return true; return false; },
         .ternary_expr => |t| return isRecursive(t.condition, func_name) or isRecursive(t.true_expr, func_name) or isRecursive(t.false_expr, func_name),
     }
 }
@@ -256,9 +308,17 @@ pub fn collectClassFields(allocator: std.mem.Allocator, node: *ast.Node, fields:
         .list_expr, .tuple_expr => |l| {
             for (l.items.items) |item| try collectClassFields(allocator, item, fields);
         },
-        .list_comp => |l| {
+        .list_comp, .set_comp => |l| {
             try collectClassFields(allocator, l.expression, fields);
             for (l.clauses.items) |cl| {
+                try collectClassFields(allocator, cl.iterable, fields);
+                if (cl.condition) |cond| try collectClassFields(allocator, cond, fields);
+            }
+        },
+        .dict_comp => |dc| {
+            try collectClassFields(allocator, dc.key, fields);
+            try collectClassFields(allocator, dc.value, fields);
+            for (dc.clauses.items) |cl| {
                 try collectClassFields(allocator, cl.iterable, fields);
                 if (cl.condition) |cond| try collectClassFields(allocator, cond, fields);
             }
@@ -323,4 +383,17 @@ pub fn hasYield(node: *ast.Node) bool {
         .return_stmt => |r| if (r.value) |v| return hasYield(v) else return false,
         else => return false,
     }
+}
+
+pub fn isOverloadDecorator(dec: *ast.Node) bool {
+    if (dec.* == .identifier and std.mem.eql(u8, dec.identifier.name, "overload")) return true;
+    if (dec.* == .getattr and std.mem.eql(u8, dec.getattr.attr, "overload")) return true;
+    return false;
+}
+
+pub fn hasOverloadDecorator(decorators: []const *ast.Node) bool {
+    for (decorators) |dec| {
+        if (isOverloadDecorator(dec)) return true;
+    }
+    return false;
 }

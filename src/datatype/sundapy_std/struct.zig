@@ -14,62 +14,58 @@ fn extractSlice(d: Dynamic) []const u8 {
 
 pub fn calcsize(fmt_arg: anytype) anyerror!Dynamic {
     const fmt = extractSlice(Dynamic.fromAny(fmt_arg));
-    return Dynamic.initInt(@intCast(engine.calcsize(fmt)));
+    const sz = try engine.calcsizeChecked(fmt);
+    const sz_i64 = std.math.cast(i64, sz) orelse return error.OverflowError;
+    return Dynamic.initInt(sz_i64);
 }
 
-pub fn packSlice(alloc: std.mem.Allocator, fmt: []const u8, values: []const Dynamic) ![]const u8 {
-    const total = engine.calcsize(fmt);
-    const buf = try alloc.alloc(u8, total);
-    @memset(buf, 0);
-
+fn writeFieldsToBuf(fmt: []const u8, dest: []u8, values: []const Dynamic) !void {
+    @memset(dest, 0);
     const endian_info = engine.parseEndian(fmt);
     const endian = endian_info[0];
     var i = endian_info[1];
     var val_idx: usize = 0;
     var out_offset: usize = 0;
 
-    while (i < fmt.len) {
-        var count: usize = 0;
-        var has_count = false;
-        while (i < fmt.len and fmt[i] >= '0' and fmt[i] <= '9') : (i += 1) {
-            count = count * 10 + (fmt[i] - '0');
-            has_count = true;
-        }
-        if (!has_count) count = 1;
-        if (i >= fmt.len) break;
-        const code = fmt[i];
-        i += 1;
-
-        if (code == 's') {
+    while (try engine.nextToken(fmt, i)) |tok| {
+        i = tok.next_idx;
+        if (tok.code == 's') {
             const val = if (val_idx < values.len) values[val_idx] else Dynamic.initNone();
             val_idx += 1;
             const slice = extractSlice(val);
-            const copy_len = @min(count, slice.len);
-            @memcpy(buf[out_offset .. out_offset + copy_len], slice[0..copy_len]);
-            out_offset += count;
-        } else if (code == 'p') {
+            const copy_len = @min(tok.count, slice.len);
+            @memcpy(dest[out_offset .. out_offset + copy_len], slice[0..copy_len]);
+            out_offset += tok.count;
+        } else if (tok.code == 'p') {
             const val = if (val_idx < values.len) values[val_idx] else Dynamic.initNone();
             val_idx += 1;
             const slice = extractSlice(val);
-            if (count > 0) {
-                const max_str = count - 1;
-                const copy_len: u8 = @truncate(@min(max_str, slice.len));
-                buf[out_offset] = copy_len;
-                @memcpy(buf[out_offset + 1 .. out_offset + 1 + copy_len], slice[0..copy_len]);
+            if (tok.count > 0) {
+                const max_str = @min(tok.count - 1, 255);
+                const copy_len: u8 = @intCast(@min(max_str, slice.len));
+                dest[out_offset] = copy_len;
+                @memcpy(dest[out_offset + 1 .. out_offset + 1 + copy_len], slice[0..copy_len]);
             }
-            out_offset += count;
-        } else if (code == 'x') {
-            out_offset += count;
+            out_offset += tok.count;
+        } else if (tok.code == 'x') {
+            out_offset += tok.count;
         } else {
-            const sz = engine.unitSize(code);
-            for (0..count) |_| {
+            const sz = engine.unitSize(tok.code);
+            for (0..tok.count) |_| {
                 const val = if (val_idx < values.len) values[val_idx] else Dynamic.initNone();
                 val_idx += 1;
-                engine.packField(code, val, buf[out_offset .. out_offset + sz], endian);
+                engine.packField(tok.code, val, dest[out_offset .. out_offset + sz], endian);
                 out_offset += sz;
             }
         }
     }
+}
+
+pub fn packSlice(alloc: std.mem.Allocator, fmt: []const u8, values: []const Dynamic) ![]const u8 {
+    const total = try engine.calcsizeChecked(fmt);
+    const buf = try alloc.alloc(u8, total);
+    errdefer alloc.free(buf);
+    try writeFieldsToBuf(fmt, buf, values);
     return buf;
 }
 
@@ -80,44 +76,41 @@ pub fn unpackSlice(alloc: std.mem.Allocator, fmt: []const u8, src: []const u8) !
     var in_offset: usize = 0;
 
     var list = std.ArrayList(Dynamic).empty;
+    errdefer list.deinit(alloc);
 
-    while (i < fmt.len) {
-        var count: usize = 0;
-        var has_count = false;
-        while (i < fmt.len and fmt[i] >= '0' and fmt[i] <= '9') : (i += 1) {
-            count = count * 10 + (fmt[i] - '0');
-            has_count = true;
-        }
-        if (!has_count) count = 1;
-        if (i >= fmt.len) break;
-        const code = fmt[i];
-        i += 1;
-
-        if (code == 's') {
-            if (in_offset + count > src.len) return error.ValueError;
-            const bytes_slice = src[in_offset .. in_offset + count];
+    while (try engine.nextToken(fmt, i)) |tok| {
+        i = tok.next_idx;
+        if (tok.code == 's') {
+            if (tok.count > src.len - in_offset) return error.ValueError;
+            const bytes_slice = src[in_offset .. in_offset + tok.count];
             try list.append(alloc, Dynamic{ .value = .{ .bytes_type = try alloc.dupe(u8, bytes_slice) } });
-            in_offset += count;
-        } else if (code == 'p') {
-            if (in_offset + count > src.len) return error.ValueError;
-            const p_len = @min(src[in_offset], count - 1);
-            const str_slice = src[in_offset + 1 .. in_offset + 1 + p_len];
-            try list.append(alloc, Dynamic{ .value = .{ .bytes_type = try alloc.dupe(u8, str_slice) } });
-            in_offset += count;
-        } else if (code == 'c') {
-            for (0..count) |_| {
-                if (in_offset + 1 > src.len) return error.ValueError;
+            in_offset += tok.count;
+        } else if (tok.code == 'p') {
+            if (tok.count > src.len - in_offset) return error.ValueError;
+            if (tok.count == 0) {
+                try list.append(alloc, Dynamic{ .value = .{ .bytes_type = "" } });
+            } else {
+                const p_len = @min(@as(usize, src[in_offset]), @min(tok.count - 1, 255));
+                const str_slice = src[in_offset + 1 .. in_offset + 1 + p_len];
+                try list.append(alloc, Dynamic{ .value = .{ .bytes_type = try alloc.dupe(u8, str_slice) } });
+            }
+            in_offset += tok.count;
+        } else if (tok.code == 'c') {
+            if (tok.count > src.len - in_offset) return error.ValueError;
+            for (0..tok.count) |_| {
                 const char_bytes = try alloc.dupe(u8, src[in_offset .. in_offset + 1]);
                 try list.append(alloc, Dynamic{ .value = .{ .bytes_type = char_bytes } });
                 in_offset += 1;
             }
-        } else if (code == 'x') {
-            in_offset += count;
+        } else if (tok.code == 'x') {
+            if (tok.count > src.len - in_offset) return error.ValueError;
+            in_offset += tok.count;
         } else {
-            const sz = engine.unitSize(code);
-            for (0..count) |_| {
-                if (in_offset + sz > src.len) return error.ValueError;
-                const dyn_val = engine.unpackField(code, src[in_offset .. in_offset + sz], endian);
+            const sz = engine.unitSize(tok.code);
+            const need = std.math.mul(usize, tok.count, sz) catch return error.ValueError;
+            if (need > src.len - in_offset) return error.ValueError;
+            for (0..tok.count) |_| {
+                const dyn_val = engine.unpackField(tok.code, src[in_offset .. in_offset + sz], endian);
                 try list.append(alloc, dyn_val);
                 in_offset += sz;
             }
@@ -127,59 +120,10 @@ pub fn unpackSlice(alloc: std.mem.Allocator, fmt: []const u8, src: []const u8) !
 }
 
 pub fn packIntoSlice(fmt: []const u8, buf: []u8, offset: usize, values: []const Dynamic) !void {
-    const total = engine.calcsize(fmt);
-    if (offset + total > buf.len) return error.ValueError;
+    const total = try engine.calcsizeChecked(fmt);
+    if (offset > buf.len or total > buf.len - offset) return error.ValueError;
     const dest = buf[offset .. offset + total];
-    @memset(dest, 0);
-
-    const endian_info = engine.parseEndian(fmt);
-    const endian = endian_info[0];
-    var i = endian_info[1];
-    var val_idx: usize = 0;
-    var out_offset: usize = 0;
-
-    while (i < fmt.len) {
-        var count: usize = 0;
-        var has_count = false;
-        while (i < fmt.len and fmt[i] >= '0' and fmt[i] <= '9') : (i += 1) {
-            count = count * 10 + (fmt[i] - '0');
-            has_count = true;
-        }
-        if (!has_count) count = 1;
-        if (i >= fmt.len) break;
-        const code = fmt[i];
-        i += 1;
-
-        if (code == 's') {
-            const val = if (val_idx < values.len) values[val_idx] else Dynamic.initNone();
-            val_idx += 1;
-            const slice = extractSlice(val);
-            const copy_len = @min(count, slice.len);
-            @memcpy(dest[out_offset .. out_offset + copy_len], slice[0..copy_len]);
-            out_offset += count;
-        } else if (code == 'p') {
-            const val = if (val_idx < values.len) values[val_idx] else Dynamic.initNone();
-            val_idx += 1;
-            const slice = extractSlice(val);
-            if (count > 0) {
-                const max_str = count - 1;
-                const copy_len: u8 = @truncate(@min(max_str, slice.len));
-                dest[out_offset] = copy_len;
-                @memcpy(dest[out_offset + 1 .. out_offset + 1 + copy_len], slice[0..copy_len]);
-            }
-            out_offset += count;
-        } else if (code == 'x') {
-            out_offset += count;
-        } else {
-            const sz = engine.unitSize(code);
-            for (0..count) |_| {
-                const val = if (val_idx < values.len) values[val_idx] else Dynamic.initNone();
-                val_idx += 1;
-                engine.packField(code, val, dest[out_offset .. out_offset + sz], endian);
-                out_offset += sz;
-            }
-        }
-    }
+    try writeFieldsToBuf(fmt, dest, values);
 }
 
 fn dyn_pack(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) anyerror!Dynamic {
@@ -200,7 +144,9 @@ fn dyn_pack_into(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynam
         .bytearray_type => |ba| ba.list.items,
         else => return error.TypeError,
     };
-    const offset: usize = if (args[2].value == .i64_type) @intCast(@max(0, args[2].value.i64_type)) else 0;
+    const offset_i64 = args[2].toInt();
+    if (offset_i64 < 0) return error.ValueError;
+    const offset = std.math.cast(usize, offset_i64) orelse return error.ValueError;
     try packIntoSlice(fmt, dest_slice, offset, args[3..]);
     return Dynamic.initNone();
 }
@@ -210,9 +156,10 @@ fn dyn_unpack(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic)
     if (args.len < 2) return error.TypeError;
     const fmt = extractSlice(args[0]);
     const src = extractSlice(args[1]);
-    const expected = engine.calcsize(fmt);
+    const expected = try engine.calcsizeChecked(fmt);
     if (src.len != expected) return error.ValueError;
-    const list = try unpackSlice(alloc, fmt, src);
+    var list = try unpackSlice(alloc, fmt, src);
+    defer list.deinit(alloc);
     const tuple = try @import("datatype/sequence/list.zig").Tuple.init(alloc, list.items);
     return Dynamic{ .value = .{ .tuple_type = tuple } };
 }
@@ -228,12 +175,17 @@ fn dyn_unpack_from(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dyn
     if (args.len < 2) return error.TypeError;
     const fmt = extractSlice(args[0]);
     const src = extractSlice(args[1]);
-    const offset: usize = if (args.len > 2 and args[2].value == .i64_type) @intCast(@max(0, args[2].value.i64_type)) else 0;
+    const offset: usize = if (args.len > 2) blk: {
+        const ov = args[2].toInt();
+        if (ov < 0) return error.ValueError;
+        break :blk std.math.cast(usize, ov) orelse return error.ValueError;
+    } else 0;
     if (offset > src.len) return error.ValueError;
     const sub = src[offset..];
-    const expected = engine.calcsize(fmt);
+    const expected = try engine.calcsizeChecked(fmt);
     if (sub.len < expected) return error.ValueError;
-    const list = try unpackSlice(alloc, fmt, sub[0..expected]);
+    var list = try unpackSlice(alloc, fmt, sub[0..expected]);
+    defer list.deinit(alloc);
     const tuple = try @import("datatype/sequence/list.zig").Tuple.init(alloc, list.items);
     return Dynamic{ .value = .{ .tuple_type = tuple } };
 }

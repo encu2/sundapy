@@ -4,13 +4,15 @@ const std = @import("std");
 pub const sequence = @import("sequence.zig");
 pub const mapping = @import("mapping.zig");
 pub const set_type = @import("set.zig");
+pub const wide_int = @import("numeric/int.zig");
 
 pub const DynType = enum {
     none_type,
     ellipsis_type,
     bool_type,
-    i8_type, i16_type, i32_type, i64_type, i128_type, i256_type, i512_type, i1024_type,
-    u8_type, u16_type, u32_type, u64_type, u128_type, u256_type, u512_type, u1024_type,
+    i8_type, i16_type, i32_type, i64_type, i128_type,
+    u8_type, u16_type, u32_type, u64_type, u128_type,
+    wide_int_type,
     float_type,
     complex_type,
     str_type,
@@ -32,6 +34,7 @@ pub const DynType = enum {
 
     frozenset_type,
     py_obj_type,
+    zig_obj_type,
     task_type,
     gpu_buffer_type,
     gpu_kernel_type,
@@ -39,49 +42,12 @@ pub const DynType = enum {
 };
 
 pub var global_await_fn: ?*const fn (*anyopaque) Dynamic = null;
+pub var last_exception_cause: Dynamic = .{ .value = .{ .none_type = {} } };
 pub const Dynamic = struct {
 
-pub fn fromAny(val: anytype) Dynamic {
-    const T = @TypeOf(val);
-    const info = @typeInfo(T);
-    if (T == Dynamic) return val;
-    if (info == .int or T == comptime_int) return initInt(@intCast(val));
-    if (info == .float or T == comptime_float) return initFloat(@floatCast(val));
-    if (T == bool) return initBool(val);
-    if (info == .pointer) {
-        if (info.pointer.size == .slice and info.pointer.child == u8) {
-            return initStr(val);
-        }
-        if (info.pointer.size == .one and @typeInfo(info.pointer.child) == .array and @typeInfo(info.pointer.child).array.child == u8) {
-            return initStr(val);
-        }
+    pub fn fromAny(val: anytype) Dynamic {
+        return @import("dynamic/zig_obj.zig").fromAny(val);
     }
-    if (info == .@"fn") {
-        return toDynamicFunc(val);
-    }
-    if (T == std.ArrayList(Dynamic)) {
-        return initList(val);
-    }
-    if (info == .@"struct") {
-        if (info.@"struct".is_tuple) {
-            var list = std.ArrayList(Dynamic).empty;
-            const alloc = std.heap.page_allocator;
-            inline for (info.@"struct".fields) |field| {
-                list.append(alloc, fromAny(@field(val, field.name))) catch {};
-            }
-            return initList(list);
-        } else {
-            const alloc = std.heap.page_allocator;
-            const heap_ptr = alloc.create(T) catch unreachable;
-            heap_ptr.* = val;
-            return initObject(heap_ptr);
-        }
-    }
-    if (info == .pointer and info.pointer.size == .one and @typeInfo(info.pointer.child) == .@"struct") {
-        return initObject(@ptrCast(val));
-    }
-    return initNone();
-}
 
     value: Value,
 
@@ -91,12 +57,13 @@ pub fn fromAny(val: anytype) Dynamic {
         bool_type: bool,
         
         // Signed Integers
-        i8_type: i8, i16_type: i16, i32_type: i32, i64_type: i64, 
-        i128_type: i128, i256_type: i256, i512_type: i512, i1024_type: i1024,
-        
+        i8_type: i8, i16_type: i16, i32_type: i32, i64_type: i64,
+        i128_type: i128,
+
         // Unsigned Integers
-        u8_type: u8, u16_type: u16, u32_type: u32, u64_type: u64, 
-        u128_type: u128, u256_type: u256, u512_type: u512, u1024_type: u1024,
+        u8_type: u8, u16_type: u16, u32_type: u32, u64_type: u64,
+        u128_type: u128,
+        wide_int_type: *const @import("numeric/int.zig").WideInt,
         
         float_type: f64,
         complex_type: std.math.Complex(f64),
@@ -128,6 +95,7 @@ pub fn fromAny(val: anytype) Dynamic {
         
         // sundapyBridge / ABI bindings
         py_obj_type: ?*anyopaque,
+        zig_obj_type: @import("dynamic/zig_obj.zig").ZigObj,
         task_type: ?*anyopaque,
         gpu_buffer_type: *anyopaque,
         gpu_kernel_type: *anyopaque,
@@ -150,24 +118,44 @@ pub fn fromAny(val: anytype) Dynamic {
     pub fn initFloat(val: f64) Dynamic { return .{ .value = .{ .float_type = val } }; }
     pub fn initComplex(val: std.math.Complex(f64)) Dynamic { return .{ .value = .{ .complex_type = val } }; }
     pub fn initStr(val: []const u8) Dynamic { return .{ .value = .{ .str_type = val } }; }
+    pub fn tryInitList(allocator: std.mem.Allocator) !Dynamic {
+        return .{ .value = .{ .list_type = try sequence.List.tryInit(allocator) } };
+    }
+    pub fn tryInitListFrom(allocator: std.mem.Allocator, list: std.ArrayList(Dynamic)) !Dynamic {
+        return .{ .value = .{ .list_type = try sequence.List.tryInitFrom(allocator, list) } };
+    }
+    pub fn initListWith(allocator: std.mem.Allocator, list: std.ArrayList(Dynamic)) Dynamic {
+        return tryInitListFrom(allocator, list) catch Dynamic.initNone();
+    }
     pub fn initList(val: anytype) Dynamic {
         const T = @TypeOf(val);
-        if (T == std.mem.Allocator) return .{ .value = .{ .list_type = .{ .items = std.ArrayList(Dynamic).empty } } };
-        if (@typeInfo(T) == .@"struct" and @hasField(T, "items")) return .{ .value = .{ .list_type = .{ .items = val } } };
-        return .{ .value = .{ .list_type = .{ .items = std.ArrayList(Dynamic).empty } } };
+        if (T == std.mem.Allocator) return tryInitList(val) catch Dynamic.initNone();
+        if (T == *std.ArrayList(Dynamic)) return .{ .value = .{ .list_type = .{ .items = val, .allocator = @import("arena.zig").alloc } } };
+        if (@typeInfo(T) == .@"struct" and @hasField(T, "items")) {
+            return tryInitListFrom(@import("arena.zig").alloc, val) catch Dynamic.initNone();
+        }
+        return tryInitList(@import("arena.zig").alloc) catch Dynamic.initNone();
     }
-    pub fn initTuple(allocator: std.mem.Allocator, items: []const Dynamic) Dynamic {
-        const slice = allocator.alloc(Dynamic, items.len) catch return .{ .value = .{ .tuple_type = .{} } };
+    pub fn tryInitTuple(allocator: std.mem.Allocator, items: []const Dynamic) !Dynamic {
+        const slice = try allocator.alloc(Dynamic, items.len);
         @memcpy(slice, items);
         return .{ .value = .{ .tuple_type = .{ .items = slice, .allocator = allocator } } };
+    }
+    pub fn initTuple(allocator: std.mem.Allocator, items: []const Dynamic) Dynamic {
+        return tryInitTuple(allocator, items) catch .{ .value = .{ .tuple_type = .{} } };
     }
     pub fn initTupleSlice(allocator: ?std.mem.Allocator, slice: []const Dynamic) Dynamic {
         return .{ .value = .{ .tuple_type = .{ .items = slice, .allocator = allocator } } };
     }
-    pub fn initDict(allocator: std.mem.Allocator) Dynamic { return .{ .value = .{ .dict_type = mapping.Dict.init(allocator) catch unreachable } }; }
+    pub fn tryInitDict(allocator: std.mem.Allocator) !Dynamic {
+        return .{ .value = .{ .dict_type = try mapping.Dict.init(allocator) } };
+    }
+    pub fn initDict(allocator: std.mem.Allocator) Dynamic { return tryInitDict(allocator) catch Dynamic.initNone(); }
     pub fn initSet(allocator: std.mem.Allocator) Dynamic { return .{ .value = .{ .set_type = set_type.Set.init(allocator) } }; }
-    /// Wrap a heap-allocated struct pointer (class instance) as a Dynamic object.
+    /// Wrap a heap-allocated opaque pointer (internal handle / ABI object) as a Dynamic object.
     pub fn initObject(ptr: *anyopaque) Dynamic { return .{ .value = .{ .py_obj_type = ptr } }; }
+    /// Wrap a typed Zig struct pointer with runtime vtable dispatch for class dunders/methods.
+    pub const initZigObj = @import("dynamic/zig_obj.zig").initZigObjPtr;
     pub fn initSlice(start: Dynamic, stop: Dynamic, step: Dynamic) Dynamic {
         const py_abi = @import("python_abi.zig");
         if (py_abi.sym.lib != null) {
@@ -178,20 +166,12 @@ pub fn fromAny(val: anytype) Dynamic {
         return .{ .value = .none_type };
     }
 
-    pub fn toBool(self: Dynamic) bool {
+    pub inline fn toBool(self: Dynamic) bool {
         return switch (self.value) {
-            .none_type => false,
             .bool_type => |b| b,
             .i64_type => |v| v != 0,
-            .float_type => |v| v != 0.0,
-            .str_type => |s| s.len > 0,
-            .bytes_type => |b| b.len > 0,
-            .bytearray_type => |ba| ba.list.items.len > 0,
-            .tuple_type => |t| t.items.len > 0,
-            .list_type => |l| l.items.items.len > 0,
-            .dict_type => @import("dynamic/builtins_conv.zig").dictToBool(self),
-            .py_obj_type => |p| if (p) |obj| @import("python_abi.zig").sundapyBridge.isTrue(obj) else false,
-            else => true,
+            .none_type => false,
+            else => @import("dynamic/builtins_conv.zig").toBool(self),
         };
     }
 
@@ -216,6 +196,9 @@ pub fn fromAny(val: anytype) Dynamic {
             .dict_type => |*d| d.deinit(),
             .set_type => |*s| s.deinit(),
             .frozenset_type => |*f| f.deinit(),
+            .zig_obj_type => |zo| {
+                if (zo.vtable.deinit_fn) |df| df(zo.ptr);
+            },
             else => {}, // Primitives, immutable strings, range, none do not require dynamic allocation free
         }
     }
@@ -232,9 +215,12 @@ pub fn fromAny(val: anytype) Dynamic {
     pub const getAbiAttribute = @import("dynamic_dispatch.zig").getAbiAttribute;
     pub const setAbiAttribute = @import("dynamic_dispatch.zig").setAbiAttribute;
     pub const builtin_call = @import("dynamic_dispatch.zig").builtin_call;
+    pub const tryBuiltinStr = @import("dynamic_str.zig").tryBuiltinStr;
+    pub const try_builtin_str = @import("dynamic_str.zig").tryBuiltinStr;
     pub const builtin_str = @import("dynamic_str.zig").builtin_str;
     pub const getDynamicItem = @import("dynamic_items.zig").getDynamicItem;
     pub const getDynamicSlice = @import("dynamic_items.zig").getDynamicSlice;
+    pub const setDynamicSlice = @import("dynamic_items.zig").setDynamicSlice;
     pub const setDynamicItem = @import("dynamic_items.zig").setDynamicItem;
     pub const delDynamicItem = @import("dynamic_items.zig").delDynamicItem;
     pub const dict_delete = @import("dynamic_items.zig").dict_delete;
@@ -254,6 +240,8 @@ pub fn fromAny(val: anytype) Dynamic {
     pub const floorDiv = ops.floorDiv;
     pub const mod = ops.mod;
     pub const pow = ops.pow;
+    pub const matmul = ops.matmul;
+    pub const imatmul = ops.imatmul;
     
     pub const eq = ops.eq;
     pub const neq = ops.neq;
@@ -304,15 +292,21 @@ pub fn fromAny(val: anytype) Dynamic {
     pub const builtin_abs = @import("dynamic/builtins_math.zig").builtin_abs;
     pub const builtin_all = @import("dynamic/builtins.zig").builtin_all;
     pub const builtin_any = @import("dynamic/builtins.zig").builtin_any;
+    pub const try_builtin_ascii = @import("dynamic/builtins.zig").tryBuiltinAscii;
     pub const builtin_ascii = @import("dynamic/builtins.zig").builtin_ascii;
+    pub const try_builtin_repr = @import("dynamic/builtins.zig").tryBuiltinRepr;
     pub const builtin_repr = @import("dynamic/builtins.zig").builtin_repr;
+    pub const try_builtin_bin = @import("dynamic/builtins.zig").tryBuiltinBin;
     pub const builtin_bin = @import("dynamic/builtins.zig").builtin_bin;
     pub const builtin_callable = @import("dynamic/builtins.zig").builtin_callable;
+    pub const try_builtin_chr = @import("dynamic/builtins.zig").tryBuiltinChr;
     pub const builtin_chr = @import("dynamic/builtins.zig").builtin_chr;
     pub const builtin_enumerate = @import("dynamic/builtins.zig").builtin_enumerate;
     pub const builtin_hash = @import("dynamic/builtins.zig").builtin_hash;
+    pub const try_builtin_hex = @import("dynamic/builtins.zig").tryBuiltinHex;
     pub const builtin_hex = @import("dynamic/builtins.zig").builtin_hex;
     pub const builtin_id = @import("dynamic/builtins.zig").builtin_id;
+    pub const try_builtin_oct = @import("dynamic/builtins.zig").tryBuiltinOct;
     pub const builtin_oct = @import("dynamic/builtins.zig").builtin_oct;
     pub const builtin_ord = @import("dynamic/builtins.zig").builtin_ord;
     pub const builtin_reversed = @import("dynamic/builtins.zig").builtin_reversed;
@@ -338,8 +332,25 @@ pub fn fromAny(val: anytype) Dynamic {
     pub const builtin_map = @import("dynamic/builtins.zig").builtin_map;
     pub const builtin_iter = @import("dynamic/builtins.zig").builtin_iter;
     pub const builtin_next = @import("dynamic/builtins.zig").builtin_next;
+    pub const builtin_next_try = @import("dynamic/pep_objects.zig").builtin_next_try;
+    pub const initGenerator = @import("dynamic/pep_objects.zig").initGenerator;
+    pub const makeInterpolation = @import("dynamic/pep_objects.zig").makeInterpolation;
+    pub const makeTemplateFromParts = @import("dynamic/pep_objects.zig").makeTemplateFromParts;
+    pub const makeTypeAliasType = @import("dynamic/pep_objects.zig").makeTypeAliasType;
+    pub const makeSentinel = @import("dynamic/pep_objects.zig").makeSentinel;
+    pub const isSentinel = @import("dynamic/pep_objects.zig").isSentinel;
+    pub const getBuffer = @import("dynamic/buffer.zig").getBuffer;
+    pub const releaseBuffer = @import("dynamic/buffer.zig").releaseBuffer;
+    pub const isBufferObject = @import("dynamic/buffer.zig").isBufferObject;
+    pub const setActiveException = @import("dynamic/exception_group.zig").setActiveException;
+    pub const getActiveException = @import("dynamic/exception_group.zig").getActiveException;
+    pub const clearActiveException = @import("dynamic/exception_group.zig").clearActiveException;
+    pub const ExceptSplitResult = @import("dynamic/exception_group.zig").ExceptSplitResult;
+    pub const makeException = @import("dynamic/exception_group.zig").makeException;
+    pub const makeExceptionGroup = @import("dynamic/exception_group.zig").makeExceptionGroup;
+    pub const splitExceptionForExceptStar = @import("dynamic/exception_group.zig").splitExceptionForExceptStar;
     pub const builtin_help = @import("dynamic/builtins_extra.zig").builtin_help;
-    pub const builtin_memoryview = @import("dynamic/builtins_extra.zig").builtin_memoryview;
+    pub const builtin_memoryview = @import("dynamic/buffer.zig").builtin_memoryview;
     pub const builtin_slice = @import("dynamic/builtins_extra.zig").builtin_slice;
     pub const builtin_vars = @import("dynamic/builtins_extra.zig").builtin_vars;
     pub const builtin___import__ = @import("dynamic/builtins_extra.zig").builtin___import__;
@@ -367,9 +378,16 @@ pub const True = Dynamic{ .value = .{ .bool_type = true } };
 pub const False = Dynamic{ .value = .{ .bool_type = false } };
 pub const None = Dynamic{ .value = .none_type };
 pub const Ellipsis = Dynamic{ .value = .ellipsis_type };
+pub const NotImplemented = Dynamic{ .value = .{ .str_type = "NotImplemented" } };
 
 pub const print = @import("dynamic/print.zig").print;
+pub const printEx = @import("dynamic/print.zig").printEx;
+pub const flushStdout = @import("dynamic/print.zig").flushStdout;
+pub const flushStderr = @import("dynamic/print.zig").flushStderr;
+pub const writeStdout = @import("dynamic/print.zig").writeStdout;
+pub const writeStderr = @import("dynamic/print.zig").writeStderr;
 
+pub const tryStringifyStr = @import("dynamic/builtins_conv.zig").tryStringifyStr;
 pub const stringifyStr = @import("dynamic/builtins_conv.zig").stringifyStr;
 
 pub fn stringify(allocator: std.mem.Allocator, val: anytype) Dynamic {
@@ -377,4 +395,5 @@ pub fn stringify(allocator: std.mem.Allocator, val: anytype) Dynamic {
 }
 
 pub const toDynamicFunc = @import("dynamic_dispatch.zig").toDynamicFunc;
+pub const builtin_getattr_func = @import("dynamic/builtins.zig").builtin_getattr;
 

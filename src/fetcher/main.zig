@@ -1,4 +1,5 @@
 const std = @import("std");
+const version = @import("version");
 const types = @import("types.zig");
 const env_mod = @import("env.zig");
 const installer = @import("installer.zig");
@@ -6,12 +7,32 @@ const sdist_mod = @import("sdist.zig");
 const build_exec = @import("build_exec.zig");
 const stdlib = @import("stdlib.zig");
 
+fn cleanupStaleTmpFiles(io: std.Io) void {
+    const cwd = std.Io.Dir.cwd();
+    var pylib = cwd.openDir(io, ".cache/pyLibrary", .{ .iterate = true }) catch return;
+    defer pylib.close(io);
+    var it = pylib.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind == .file and std.mem.startsWith(u8, entry.name, ".tmp_dl_") and std.mem.endsWith(u8, entry.name, ".whl")) {
+            pylib.deleteFile(io, entry.name) catch {};
+        }
+    }
+    if (pylib.openDir(io, ".tmp", .{ .iterate = true })) |tmp_d_val| {
+        var tmp_d = tmp_d_val;
+        defer tmp_d.close(io);
+        var tit = tmp_d.iterate();
+        while (tit.next(io) catch null) |e| {
+            if (e.kind == .file) tmp_d.deleteFile(io, e.name) catch {};
+        }
+    } else |_| {}
+}
+
 pub fn main(ctx: std.process.Init) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var threaded = std.Io.Threaded.init(allocator, .{});
+    var threaded = std.Io.Threaded.init(allocator, .{ .environ = ctx.minimal.environ });
     defer threaded.deinit();
     const io = threaded.io();
 
@@ -25,10 +46,14 @@ pub fn main(ctx: std.process.Init) !void {
 
     var build_executable = false;
     var out_name: ?[]const u8 = null;
+    var py_ver_override: ?[]const u8 = null;
 
     while (args_iter.next()) |arg| {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             env_mod.printHelp();
+            std.process.exit(0);
+        } else if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--version")) {
+            version.printVersion("sundafetch");
             std.process.exit(0);
         } else if (std.mem.eql(u8, arg, "-b") or std.mem.eql(u8, arg, "--build") or std.mem.eql(u8, arg, "build")) {
             build_executable = true;
@@ -46,6 +71,15 @@ pub fn main(ctx: std.process.Init) !void {
         } else if (std.mem.startsWith(u8, arg, "--outname=")) {
             out_name = arg["--outname=".len..];
             build_executable = true;
+        } else if (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--python-version")) {
+            if (args_iter.next()) |pv| {
+                py_ver_override = pv;
+            } else {
+                std.debug.print("Error: -p/--python-version requires a version (e.g. 3.14, 3.15t)\n", .{});
+                std.process.exit(1);
+            }
+        } else if (std.mem.startsWith(u8, arg, "-p=") or std.mem.startsWith(u8, arg, "--python-version=")) {
+            py_ver_override = if (std.mem.startsWith(u8, arg, "-p=")) arg[3..] else arg["--python-version=".len..];
         } else if (std.mem.eql(u8, arg, "-r") or std.mem.eql(u8, arg, "--requirement")) {
             if (args_iter.next()) |req_file| {
                 try env_mod.parseRequirementsFile(allocator, io, req_file, &raw_packages);
@@ -76,6 +110,13 @@ pub fn main(ctx: std.process.Init) !void {
             } else if (env_mod.parseRequirementLine(arg)) |pkg_name| {
                 try env_mod.appendUnique(allocator, &raw_packages, pkg_name);
             }
+        }
+    }
+
+    if (py_ver_override) |pv| {
+        if (env_mod.parsePythonVersionFlag(pv) == null) {
+            std.debug.print("Error: Invalid --python-version '{s}' (supported: 3.10..3.16 or 3.13t..3.16t)\n", .{pv});
+            std.process.exit(1);
         }
     }
 
@@ -122,9 +163,13 @@ pub fn main(ctx: std.process.Init) !void {
     }
 
     cwd.createDirPath(io, ".cache/pyLibrary") catch {};
+    cleanupStaleTmpFiles(io);
 
-    var target_env = env_mod.detectTargetEnv(allocator, io);
-    target_env.environ_map = ctx.environ_map;
+    const target_env = env_mod.detectTargetEnvWithOptions(allocator, io, py_ver_override, ctx.environ_map) catch |err| {
+        std.debug.print("Error: Invalid Python version target ({any})\n", .{err});
+        std.process.exit(1);
+    };
+    env_mod.writeEnvStamp(allocator, io, target_env);
     std.debug.print("[sundafetch] Target: {s}-{s} on {s}/{s} (Python {})\n", .{
         target_env.py_tag,
         target_env.abi_tag,
@@ -136,6 +181,17 @@ pub fn main(ctx: std.process.Init) !void {
     var bundle = std.crypto.Certificate.Bundle.empty;
     try bundle.rescan(allocator, io, std.Io.Clock.real.now(io));
     defer bundle.deinit(allocator);
+
+    var client = std.http.Client{
+        .allocator = allocator,
+        .io = io,
+        .ca_bundle = bundle,
+        .now = std.Io.Clock.real.now(io),
+    };
+    defer {
+        client.ca_bundle = .empty;
+        client.deinit();
+    }
 
     var visited_map = std.StringHashMap(bool).init(allocator);
     defer visited_map.deinit();
@@ -158,7 +214,7 @@ pub fn main(ctx: std.process.Init) !void {
     while (idx < queue.items.len) : (idx += 1) {
         const pkg = queue.items[idx];
         const new_deps = if (env_mod.isInstallableLocalProject(io, pkg)) blk: {
-            break :blk try sdist_mod.buildAndInstallLocalProject(allocator, io, pkg, target_env.environ_map);
+            break :blk try sdist_mod.buildAndInstallLocalProject(allocator, io, pkg, target_env);
         } else if (env_mod.isLocalDirectory(io, pkg)) blk: {
             const req_cand = try std.fmt.allocPrint(allocator, "{s}/requirements.txt", .{pkg});
             defer allocator.free(req_cand);
@@ -170,7 +226,7 @@ pub fn main(ctx: std.process.Init) !void {
         } else if (env_mod.isPythonScript(pkg)) blk: {
             break :blk &[_][]const u8{};
         } else blk: {
-            break :blk try installer.fetchAndInstallPackage(allocator, io, &bundle, pkg, target_env);
+            break :blk try installer.fetchAndInstallPackageWithClient(allocator, io, &client, pkg, target_env);
         };
         for (new_deps) |dep| {
             if (stdlib.isNativeStdlib(dep)) {

@@ -15,7 +15,12 @@ pub fn vector_add(a_dyn: Dynamic, b_dyn: Dynamic, c_dyn: Dynamic, n_dyn: Dynamic
     const a: *GpuBuffer = @ptrCast(@alignCast(a_dyn.value.gpu_buffer_type));
     const b: *GpuBuffer = @ptrCast(@alignCast(b_dyn.value.gpu_buffer_type));
     const c: *GpuBuffer = @ptrCast(@alignCast(c_dyn.value.gpu_buffer_type));
-    const n = if (n_dyn.value == .i64_type) @min(a.size, @as(usize, @intCast(n_dyn.value.i64_type))) else @min(a.size, @min(b.size, c.size));
+    const max_n = @min(@min(a.size, a.data.len), @min(@min(b.size, b.data.len), @min(c.size, c.data.len)));
+    const n: usize = if (n_dyn.value == .i64_type) blk: {
+        const req = n_dyn.value.i64_type;
+        if (req <= 0) break :blk 0;
+        break :blk @min(max_n, @as(usize, @intCast(req)));
+    } else max_n;
 
     const Vector8f = @Vector(8, f32);
     var i: usize = 0;
@@ -37,7 +42,12 @@ pub fn vector_mul(a_dyn: Dynamic, b_dyn: Dynamic, c_dyn: Dynamic, n_dyn: Dynamic
     const a: *GpuBuffer = @ptrCast(@alignCast(a_dyn.value.gpu_buffer_type));
     const b: *GpuBuffer = @ptrCast(@alignCast(b_dyn.value.gpu_buffer_type));
     const c: *GpuBuffer = @ptrCast(@alignCast(c_dyn.value.gpu_buffer_type));
-    const n = if (n_dyn.value == .i64_type) @min(a.size, @as(usize, @intCast(n_dyn.value.i64_type))) else @min(a.size, @min(b.size, c.size));
+    const max_n = @min(@min(a.size, a.data.len), @min(@min(b.size, b.data.len), @min(c.size, c.data.len)));
+    const n: usize = if (n_dyn.value == .i64_type) blk: {
+        const req = n_dyn.value.i64_type;
+        if (req <= 0) break :blk 0;
+        break :blk @min(max_n, @as(usize, @intCast(req)));
+    } else max_n;
 
     const Vector8f = @Vector(8, f32);
     var i: usize = 0;
@@ -98,17 +108,21 @@ pub fn matmul(a_dyn: Dynamic, b_dyn: Dynamic, c_dyn: Dynamic, m_dyn: Dynamic, k_
     const b: *GpuBuffer = @ptrCast(@alignCast(b_dyn.value.gpu_buffer_type));
     const c: *GpuBuffer = @ptrCast(@alignCast(c_dyn.value.gpu_buffer_type));
 
+    if (m_dyn.value.i64_type <= 0 or k_dyn.value.i64_type <= 0 or n_dyn.value.i64_type <= 0) return Dynamic.initNone();
     const M: usize = @intCast(m_dyn.value.i64_type);
     const K: usize = @intCast(k_dyn.value.i64_type);
     const N: usize = @intCast(n_dyn.value.i64_type);
 
-    if (M == 0 or K == 0 or N == 0) return Dynamic.initNone();
+    const mk = std.math.mul(usize, M, K) catch return error.Overflow;
+    const kn = std.math.mul(usize, K, N) catch return error.Overflow;
+    const mn = std.math.mul(usize, M, N) catch return error.Overflow;
+    if (mk > a.data.len or kn > b.data.len or mn > c.data.len) return error.IndexError;
 
     const global_pool = pool.getGlobalPool();
     const num_workers = global_pool.num_workers;
 
     // For large matrices, split row-wise across persistent worker pool
-    if (M >= 16 and (M * N * K) >= 4096 and num_workers > 1) {
+    if (M >= 16 and (M *| N *| K) >= 4096 and num_workers > 1) {
         const num_threads = @min(M, num_workers);
         var payloads: [pool.MAX_WORKERS]MatmulChunkPayload = undefined;
         var funcs: [pool.MAX_WORKERS]pool.TaskFn = undefined;
@@ -158,7 +172,12 @@ pub fn matmul(a_dyn: Dynamic, b_dyn: Dynamic, c_dyn: Dynamic, m_dyn: Dynamic, k_
 pub fn reduce_sum(buf_dyn: Dynamic, n_dyn: Dynamic) anyerror!Dynamic {
     if (buf_dyn.value != .gpu_buffer_type) return error.TypeError;
     const buf: *GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
-    const n = if (n_dyn.value == .i64_type) @min(buf.size, @as(usize, @intCast(n_dyn.value.i64_type))) else buf.size;
+    const max_n = @min(buf.size, buf.data.len);
+    const n: usize = if (n_dyn.value == .i64_type) blk: {
+        const req = n_dyn.value.i64_type;
+        if (req <= 0) break :blk 0;
+        break :blk @min(max_n, @as(usize, @intCast(req)));
+    } else max_n;
 
     const Vector8f = @Vector(8, f32);
     var acc: Vector8f = @splat(0.0);
@@ -178,7 +197,12 @@ pub fn dot_product(a_dyn: Dynamic, b_dyn: Dynamic, n_dyn: Dynamic) anyerror!Dyna
     if (a_dyn.value != .gpu_buffer_type or b_dyn.value != .gpu_buffer_type) return error.TypeError;
     const a: *GpuBuffer = @ptrCast(@alignCast(a_dyn.value.gpu_buffer_type));
     const b: *GpuBuffer = @ptrCast(@alignCast(b_dyn.value.gpu_buffer_type));
-    const n = if (n_dyn.value == .i64_type) @min(a.size, @as(usize, @intCast(n_dyn.value.i64_type))) else @min(a.size, b.size);
+    const max_n = @min(@min(a.size, a.data.len), @min(b.size, b.data.len));
+    const n: usize = if (n_dyn.value == .i64_type) blk: {
+        const req = n_dyn.value.i64_type;
+        if (req <= 0) break :blk 0;
+        break :blk @min(max_n, @as(usize, @intCast(req)));
+    } else max_n;
 
     const Vector8f = @Vector(8, f32);
     var acc: Vector8f = @splat(0.0);

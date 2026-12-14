@@ -17,8 +17,13 @@ pub fn pformat(obj_arg: anytype) Dynamic {
 
 pub fn pprint(obj_arg: anytype) void {
     const s = toSlice(pformat(obj_arg));
-    _ = std.os.linux.write(1, s.ptr, s.len);
-    _ = std.os.linux.write(1, "\n", 1);
+    const alloc = std.heap.c_allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const stdout = std.Io.File.stdout();
+    stdout.writeStreamingAll(io, s) catch {};
+    stdout.writeStreamingAll(io, "\n") catch {};
 }
 
 pub fn saferepr(obj_arg: anytype) Dynamic { return pformat(obj_arg); }
@@ -45,9 +50,9 @@ pub fn PrettyPrinter() Dynamic {
 }
 
 pub fn builtin_getattr(attr: []const u8) Dynamic {
-    if (std.mem.eql(u8, attr, "pprint")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { pprint(a[0]); return Dynamic.initNone(); } }.f } };
-    if (std.mem.eql(u8, attr, "pformat")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return pformat(a[0]); } }.f } };
-    if (std.mem.eql(u8, attr, "saferepr")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return saferepr(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "pprint")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; pprint(a[0]); return Dynamic.initNone(); } }.f } };
+    if (std.mem.eql(u8, attr, "pformat")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return pformat(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "saferepr")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return saferepr(a[0]); } }.f } };
     if (std.mem.eql(u8, attr, "PrettyPrinter")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return PrettyPrinter(); } }.f } };
     return Dynamic.initNone();
 }

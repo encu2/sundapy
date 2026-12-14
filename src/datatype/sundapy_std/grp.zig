@@ -14,7 +14,8 @@ inline fn kwGet(kwargs: ?Dynamic, key: []const u8) ?Dynamic {
 inline fn asI64(d: Dynamic) !i64 {
     return switch (d.value) {
         .i64_type => |v| v, .i32_type => |v| v, .i16_type => |v| v, .i8_type => |v| v,
-        .u64_type => |v| @intCast(v), .u32_type => |v| v, .u16_type => |v| v, .u8_type => |v| v,
+        .u64_type => |v| if (v <= std.math.maxInt(i64)) @intCast(v) else error.Overflow,
+        .u32_type => |v| v, .u16_type => |v| v, .u8_type => |v| v,
         .bool_type => |v| if (v) 1 else 0,
         else => error.TypeError,
     };
@@ -40,6 +41,7 @@ fn gr_getitem(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror
 
 fn makeGroup(alloc: std.mem.Allocator, name: []const u8, passwd: []const u8, gid: i64, mem_csv: []const u8) !Dynamic {
     var mem_list = std.ArrayList(Dynamic).empty;
+    errdefer mem_list.deinit(alloc);
     if (mem_csv.len > 0) {
         var it = std.mem.splitScalar(u8, mem_csv, ',');
         while (it.next()) |m| {
@@ -62,19 +64,20 @@ fn makeGroup(alloc: std.mem.Allocator, name: []const u8, passwd: []const u8, gid
 }
 
 fn readGroupFile(alloc: std.mem.Allocator) ![]u8 {
-    const rc = linux.openat(linux.AT.FDCWD, "/etc/group", .{ .CLOEXEC = true }, 0);
+    const rc = linux.openat(linux.AT.FDCWD, "/etc/group", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (@as(isize, @bitCast(rc)) < 0) return error.OSError;
     const fd: i32 = @intCast(rc);
     defer _ = linux.close(fd);
 
+    const max_bytes: usize = 4 * 1024 * 1024;
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(alloc);
     var chunk: [4096]u8 = undefined;
-    while (true) {
-        const n_rc = linux.read(fd, &chunk, chunk.len);
+    while (buf.items.len < max_bytes) {
+        const n_rc = linux.read(fd, &chunk, @min(chunk.len, max_bytes - buf.items.len));
         const n = @as(isize, @bitCast(n_rc));
         if (n < 0) {
-            if (-n == 4) continue;
+            if (linux.errno(n_rc) == .INTR) continue;
             return error.OSError;
         }
         if (n == 0) break;
@@ -139,6 +142,7 @@ fn fn_getgrall(alloc: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerr
     defer alloc.free(content);
 
     var list = std.ArrayList(Dynamic).empty;
+    errdefer list.deinit(alloc);
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |line| {
         if (parseGroupLine(line)) |g| {

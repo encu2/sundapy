@@ -13,56 +13,75 @@ fn reprDepth(d: Dynamic, alloc: std.mem.Allocator, level: usize) Dynamic {
             return d.builtin_repr(alloc);
         },
         .list_type => |l| {
-            if (level == 0 and l.items.items.len > 0) return Dynamic.initStr("[...]");
+            if (level == 0) return Dynamic.initStr(if (l.items.items.len > 0) "[...]" else "[]");
             var buf = std.ArrayList(u8).empty;
-            buf.append(alloc, '[') catch unreachable;
+            errdefer buf.deinit(alloc);
+            buf.append(alloc, '[') catch return Dynamic.initStr("[]");
             const max_n: usize = 6;
             const count = @min(l.items.items.len, max_n);
             for (l.items.items[0..count], 0..) |it, idx| {
-                if (idx > 0) buf.appendSlice(alloc, ", ") catch unreachable;
-                buf.appendSlice(alloc, reprDepth(it, alloc, level - 1).value.str_type) catch unreachable;
+                if (idx > 0) buf.appendSlice(alloc, ", ") catch break;
+                const sub = reprDepth(it, alloc, level - 1);
+                if (sub.value == .str_type) buf.appendSlice(alloc, sub.value.str_type) catch break;
             }
-            if (l.items.items.len > max_n) buf.appendSlice(alloc, ", ...") catch unreachable;
-            buf.append(alloc, ']') catch unreachable;
+            if (l.items.items.len > max_n) buf.appendSlice(alloc, ", ...") catch {};
+            buf.append(alloc, ']') catch {};
             return Dynamic.initStr(buf.toOwnedSlice(alloc) catch "[]");
         },
         .tuple_type => |t| {
-            if (level == 0 and t.items.len > 0) return Dynamic.initStr("(...)");
+            if (level == 0) return Dynamic.initStr(if (t.items.len > 0) "(...)" else "()");
             var buf = std.ArrayList(u8).empty;
-            buf.append(alloc, '(') catch unreachable;
+            buf.append(alloc, '(') catch return Dynamic.initStr("()");
             const max_n: usize = 6;
             const count = @min(t.items.len, max_n);
             for (t.items[0..count], 0..) |it, idx| {
-                if (idx > 0) buf.appendSlice(alloc, ", ") catch unreachable;
-                buf.appendSlice(alloc, reprDepth(it, alloc, level - 1).value.str_type) catch unreachable;
+                if (idx > 0) buf.appendSlice(alloc, ", ") catch break;
+                const sub = reprDepth(it, alloc, level - 1);
+                if (sub.value == .str_type) buf.appendSlice(alloc, sub.value.str_type) catch break;
             }
             if (t.items.len > max_n) {
-                buf.appendSlice(alloc, ", ...") catch unreachable;
+                buf.appendSlice(alloc, ", ...") catch {};
             } else if (t.items.len == 1) {
-                buf.append(alloc, ',') catch unreachable;
+                buf.append(alloc, ',') catch {};
             }
-            buf.append(alloc, ')') catch unreachable;
+            buf.append(alloc, ')') catch {};
             return Dynamic.initStr(buf.toOwnedSlice(alloc) catch "()");
         },
         .dict_type => |dt| {
-            if (level == 0 and dt.count() > 0) return Dynamic.initStr("{...}");
-            var buf = std.ArrayList(u8).empty;
-            buf.append(alloc, '{') catch unreachable;
             const max_n: usize = 4;
+            const Snap = struct { key: Dynamic, value: Dynamic };
+            var snap: [max_n]Snap = undefined;
+            var snap_len: usize = 0;
+            var has_more = false;
+            dt.lock();
+            const dlen = dt.map.count();
+            if (level == 0) {
+                dt.unlock();
+                return Dynamic.initStr(if (dlen > 0) "{...}" else "{}");
+            }
             var it = dt.map.iterator();
-            var idx: usize = 0;
             while (it.next()) |entry| {
-                if (idx >= max_n) {
-                    buf.appendSlice(alloc, ", ...") catch unreachable;
+                if (snap_len >= max_n) {
+                    has_more = true;
                     break;
                 }
-                if (idx > 0) buf.appendSlice(alloc, ", ") catch unreachable;
-                buf.appendSlice(alloc, reprDepth(entry.value_ptr.key, alloc, level - 1).value.str_type) catch unreachable;
-                buf.appendSlice(alloc, ": ") catch unreachable;
-                buf.appendSlice(alloc, reprDepth(entry.value_ptr.value, alloc, level - 1).value.str_type) catch unreachable;
-                idx += 1;
+                snap[snap_len] = .{ .key = entry.value_ptr.key, .value = entry.value_ptr.value };
+                snap_len += 1;
             }
-            buf.append(alloc, '}') catch unreachable;
+            dt.unlock();
+
+            var buf = std.ArrayList(u8).empty;
+            buf.append(alloc, '{') catch return Dynamic.initStr("{}");
+            for (snap[0..snap_len], 0..) |entry, idx| {
+                if (idx > 0) buf.appendSlice(alloc, ", ") catch break;
+                const rk = reprDepth(entry.key, alloc, level - 1);
+                const rv = reprDepth(entry.value, alloc, level - 1);
+                if (rk.value == .str_type) buf.appendSlice(alloc, rk.value.str_type) catch break;
+                buf.appendSlice(alloc, ": ") catch break;
+                if (rv.value == .str_type) buf.appendSlice(alloc, rv.value.str_type) catch break;
+            }
+            if (has_more) buf.appendSlice(alloc, ", ...") catch {};
+            buf.append(alloc, '}') catch {};
             return Dynamic.initStr(buf.toOwnedSlice(alloc) catch "{}");
         },
         else => d.builtin_repr(alloc),
@@ -89,7 +108,7 @@ pub fn Repr() Dynamic {
 }
 
 pub fn builtin_getattr(attr: []const u8) Dynamic {
-    if (std.mem.eql(u8, attr, "repr")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return repr(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "repr")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return repr(a[0]); } }.f } };
     if (std.mem.eql(u8, attr, "Repr")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Repr(); } }.f } };
     return Dynamic.initNone();
 }

@@ -1,5 +1,6 @@
 const std = @import("std");
 const Dynamic = @import("dynamic.zig").Dynamic;
+const arena = @import("arena.zig");
 
 extern "c" fn fopen(filename: [*c]const u8, modes: [*c]const u8) ?*anyopaque;
 extern "c" fn fclose(stream: ?*anyopaque) c_int;
@@ -19,7 +20,7 @@ pub fn dictGetAbiAttribute(self: Dynamic, attr: []const u8) Dynamic {
     if (self.value.dict_type.get(Dynamic.initStr("__getattr__"))) |ga_fn| {
         if (ga_fn.value == .func_type_slice) {
             const args = [_]Dynamic{ self, Dynamic.initStr(attr) };
-            if (ga_fn.value.func_type_slice(std.heap.c_allocator, &args, null) catch null) |res| {
+            if (ga_fn.value.func_type_slice(arena.alloc, &args, null) catch null) |res| {
                 if (res.value != .none_type) return res;
             }
         }
@@ -98,17 +99,33 @@ pub fn dictBuiltinCall(self: Dynamic, alloc: std.mem.Allocator, args: []const Dy
         }
         return Dynamic.initList(list);
     } else if (std.mem.eql(u8, attr, "get")) {
-        if (self.value.dict_type.get(Dynamic.initStr("_queue_items"))) |items_dyn| {
+        self.value.dict_type.lock();
+        if (self.value.dict_type.getNoLock(Dynamic.initStr("_queue_items"))) |items_dyn| {
             if (items_dyn.value == .list_type) {
                 var l = items_dyn.value.list_type;
-                if (l.items.items.len > 0) {
-                    const item = l.items.orderedRemove(0);
+                var head: usize = 0;
+                if (self.value.dict_type.getNoLock(Dynamic.initStr("_queue_head"))) |hd| {
+                    if (hd.value == .i64_type and hd.value.i64_type > 0) head = @intCast(hd.value.i64_type);
+                }
+                if (head < l.items.items.len) {
+                    const item = l.items.items[head];
+                    head += 1;
+                    if (head >= 64 and head * 2 >= l.items.items.len) {
+                        const rem = l.items.items.len - head;
+                        std.mem.copyForwards(Dynamic, l.items.items[0..rem], l.items.items[head..]);
+                        l.items.items.len = rem;
+                        head = 0;
+                    }
+                    self.value.dict_type.unlock();
                     try self.value.dict_type.put(Dynamic.initStr("_queue_items"), Dynamic{ .value = .{ .list_type = l } });
+                    try self.value.dict_type.put(Dynamic.initStr("_queue_head"), Dynamic.initInt(@intCast(head)));
                     return item;
                 }
+                self.value.dict_type.unlock();
                 return Dynamic.initNone();
             }
         }
+        self.value.dict_type.unlock();
         if (args.len > 0) {
             if (self.value.dict_type.get(args[0])) |val| return val;
         }
@@ -116,37 +133,63 @@ pub fn dictBuiltinCall(self: Dynamic, alloc: std.mem.Allocator, args: []const Dy
         return Dynamic.initNone();
     } else if (std.mem.eql(u8, attr, "put")) {
         if (args.len > 0) {
-            if (self.value.dict_type.get(Dynamic.initStr("_queue_items"))) |items_dyn| {
+            self.value.dict_type.lock();
+            if (self.value.dict_type.getNoLock(Dynamic.initStr("_queue_items"))) |items_dyn| {
                 if (items_dyn.value == .list_type) {
                     var l = items_dyn.value.list_type;
-                    try l.items.append(alloc, args[0]);
+                    l.items.append(alloc, args[0]) catch |err| {
+                        self.value.dict_type.unlock();
+                        return err;
+                    };
+                    self.value.dict_type.unlock();
                     try self.value.dict_type.put(Dynamic.initStr("_queue_items"), Dynamic{ .value = .{ .list_type = l } });
                     return Dynamic.initNone();
                 }
             }
+            self.value.dict_type.unlock();
         }
         return Dynamic.initNone();
     } else if (std.mem.eql(u8, attr, "qsize")) {
-        if (self.value.dict_type.get(Dynamic.initStr("_queue_items"))) |items_dyn| {
+        self.value.dict_type.lock();
+        defer self.value.dict_type.unlock();
+        if (self.value.dict_type.getNoLock(Dynamic.initStr("_queue_items"))) |items_dyn| {
             if (items_dyn.value == .list_type) {
-                return Dynamic.initInt(@intCast(items_dyn.value.list_type.items.items.len));
+                var head: usize = 0;
+                if (self.value.dict_type.getNoLock(Dynamic.initStr("_queue_head"))) |hd| {
+                    if (hd.value == .i64_type and hd.value.i64_type > 0) head = @intCast(hd.value.i64_type);
+                }
+                const sz = if (items_dyn.value.list_type.items.items.len > head) items_dyn.value.list_type.items.items.len - head else 0;
+                return Dynamic.initInt(@intCast(sz));
             }
         }
         return Dynamic.initInt(0);
     } else if (std.mem.eql(u8, attr, "empty")) {
-        if (self.value.dict_type.get(Dynamic.initStr("_queue_items"))) |items_dyn| {
+        self.value.dict_type.lock();
+        defer self.value.dict_type.unlock();
+        if (self.value.dict_type.getNoLock(Dynamic.initStr("_queue_items"))) |items_dyn| {
             if (items_dyn.value == .list_type) {
-                return Dynamic.initBool(items_dyn.value.list_type.items.items.len == 0);
+                var head: usize = 0;
+                if (self.value.dict_type.getNoLock(Dynamic.initStr("_queue_head"))) |hd| {
+                    if (hd.value == .i64_type and hd.value.i64_type > 0) head = @intCast(hd.value.i64_type);
+                }
+                return Dynamic.initBool(items_dyn.value.list_type.items.items.len <= head);
             }
         }
         return Dynamic.initBool(true);
     } else if (std.mem.eql(u8, attr, "full")) {
-        if (self.value.dict_type.get(Dynamic.initStr("_queue_items"))) |items_dyn| {
+        self.value.dict_type.lock();
+        defer self.value.dict_type.unlock();
+        if (self.value.dict_type.getNoLock(Dynamic.initStr("_queue_items"))) |items_dyn| {
             if (items_dyn.value == .list_type) {
-                const maxsize_dyn = self.value.dict_type.get(Dynamic.initStr("_queue_maxsize"));
+                var head: usize = 0;
+                if (self.value.dict_type.getNoLock(Dynamic.initStr("_queue_head"))) |hd| {
+                    if (hd.value == .i64_type and hd.value.i64_type > 0) head = @intCast(hd.value.i64_type);
+                }
+                const sz = if (items_dyn.value.list_type.items.items.len > head) items_dyn.value.list_type.items.items.len - head else 0;
+                const maxsize_dyn = self.value.dict_type.getNoLock(Dynamic.initStr("_queue_maxsize"));
                 if (maxsize_dyn) |m| {
                     if (m.value == .i64_type and m.value.i64_type > 0) {
-                        return Dynamic.initBool(items_dyn.value.list_type.items.items.len >= @as(usize, @intCast(m.value.i64_type)));
+                        return Dynamic.initBool(sz >= @as(usize, @intCast(m.value.i64_type)));
                     }
                 }
             }
@@ -174,24 +217,20 @@ pub fn dictBuiltinCall(self: Dynamic, alloc: std.mem.Allocator, args: []const Dy
                     }
                 }
             } else if (arg.value == .dict_type) {
-                arg.value.dict_type.lock();
-                defer arg.value.dict_type.unlock();
-                var it = arg.value.dict_type.map.iterator();
-                while (it.next()) |entry| try self.value.dict_type.put(entry.value_ptr.key, entry.value_ptr.value);
+                try self.value.dict_type.update(arg);
             }
         }
         return Dynamic.initNone();
     } else if (std.mem.eql(u8, attr, "clear")) {
         self.value.dict_type.lock();
         defer self.value.dict_type.unlock();
+        var ki = self.value.dict_type.map.keyIterator();
+        while (ki.next()) |kp| self.value.dict_type.map.allocator.free(kp.*);
         self.value.dict_type.map.clearRetainingCapacity();
         return Dynamic.initNone();
     } else if (std.mem.eql(u8, attr, "copy")) {
-        self.value.dict_type.lock();
-        defer self.value.dict_type.unlock();
-        const new_dict = Dynamic.initDict(alloc);
-        var it = self.value.dict_type.map.iterator();
-        while (it.next()) |entry| try new_dict.value.dict_type.put(entry.value_ptr.key, entry.value_ptr.value);
+        const new_dict = try Dynamic.tryInitDict(alloc);
+        try new_dict.value.dict_type.update(self);
         return new_dict;
     } else if (std.mem.eql(u8, attr, "setdefault")) {
         if (args.len > 0) {
@@ -212,7 +251,9 @@ pub fn dictBuiltinCall(self: Dynamic, alloc: std.mem.Allocator, args: []const Dy
             const map_key = entry.key_ptr.*;
             const pair = [_]Dynamic{ k, v };
             const tuple = try @import("sequence/list.zig").Tuple.init(alloc, &pair);
-            _ = self.value.dict_type.map.remove(map_key);
+            if (self.value.dict_type.map.fetchRemove(map_key)) |kv| {
+                self.value.dict_type.map.allocator.free(kv.key);
+            }
             return Dynamic{ .value = .{ .tuple_type = tuple } };
         }
         return error.KeyError;
@@ -224,37 +265,50 @@ pub fn dictBuiltinCall(self: Dynamic, alloc: std.mem.Allocator, args: []const Dy
         if (self.value.dict_type.get(Dynamic.initStr("path"))) |path_dyn| {
             if (path_dyn.value == .str_type) {
                 const path = path_dyn.value.str_type;
-                var path_buf: [1024]u8 = undefined;
-                if (path.len >= 1023) return Dynamic.initStr("");
-                @memcpy(path_buf[0..path.len], path);
-                path_buf[path.len] = 0;
-                const f_handle = fopen(@ptrCast(&path_buf), "rb") orelse return Dynamic.initStr("");
+                if (std.mem.indexOfScalar(u8, path, 0) != null) return Dynamic.initStr("");
+                const path_z = try alloc.dupeSentinel(u8, path, 0);
+                defer alloc.free(path_z);
+                const f_handle = fopen(path_z.ptr, "rb") orelse return Dynamic.initStr("");
                 defer _ = fclose(f_handle);
                 var current_offset: usize = 0;
                 if (self.value.dict_type.get(Dynamic.initStr("offset"))) |off_dyn| {
-                    if (off_dyn.value == .i64_type) current_offset = @intCast(@max(0, off_dyn.value.i64_type));
+                    if (off_dyn.value == .i64_type and off_dyn.value.i64_type > 0) current_offset = @intCast(off_dyn.value.i64_type);
                 }
-                _ = fseek(f_handle, @intCast(current_offset), 0);
-                var read_limit: usize = 5120000;
-                if (args.len > 0 and args[0].value == .i64_type) read_limit = @intCast(@max(0, args[0].value.i64_type));
-                const buf = try alloc.alloc(u8, read_limit);
+                const off_c = std.math.cast(c_long, current_offset) orelse return Dynamic.initStr("");
+                _ = fseek(f_handle, off_c, 0);
+                const has_limit = (args.len > 0 and args[0].value == .i64_type and args[0].value.i64_type >= 0);
+                var remaining_limit: usize = if (has_limit) @min(@as(usize, @intCast(args[0].value.i64_type)), 128 * 1024 * 1024) else 128 * 1024 * 1024;
+                var out = std.ArrayList(u8).empty;
+                errdefer out.deinit(alloc);
+                var chunk_buf: [65536]u8 = undefined;
+                while (remaining_limit > 0) {
+                    const to_read = @min(chunk_buf.len, remaining_limit);
+                    const n = fread(&chunk_buf, 1, to_read, f_handle);
+                    if (n == 0) break;
+                    try out.appendSlice(alloc, chunk_buf[0..n]);
+                    remaining_limit -= n;
+                    if (n < to_read) break;
+                }
                 const mode_dyn = self.value.dict_type.get(Dynamic.initStr("mode"));
                 const is_binary = if (mode_dyn) |m| (m.value == .str_type and std.mem.indexOfScalar(u8, m.value.str_type, 'b') != null) else false;
-                const bytes_read = fread(buf.ptr, 1, read_limit, f_handle);
-                if (bytes_read == 0) return if (is_binary) Dynamic{ .value = .{ .bytes_type = "" } } else Dynamic.initStr("");
-                try self.value.dict_type.put(Dynamic.initStr("offset"), Dynamic.initInt(@intCast(current_offset + bytes_read)));
-                return if (is_binary) Dynamic{ .value = .{ .bytes_type = buf[0..bytes_read] } } else Dynamic.initStr(buf[0..bytes_read]);
+                if (out.items.len == 0) {
+                    out.deinit(alloc);
+                    return if (is_binary) Dynamic{ .value = .{ .bytes_type = "" } } else Dynamic.initStr("");
+                }
+                try self.value.dict_type.put(Dynamic.initStr("offset"), Dynamic.initInt(@intCast(current_offset + out.items.len)));
+                const data = try out.toOwnedSlice(alloc);
+                return if (is_binary) Dynamic{ .value = .{ .bytes_type = data } } else Dynamic.initStr(data);
             }
         } else if (self.value.dict_type.get(Dynamic.initStr("buf"))) |buf_dyn| {
             var pos: usize = 0;
             if (self.value.dict_type.get(Dynamic.initStr("pos"))) |pos_dyn| {
-                if (pos_dyn.value == .i64_type) pos = @intCast(@max(0, pos_dyn.value.i64_type));
+                if (pos_dyn.value == .i64_type and pos_dyn.value.i64_type > 0) pos = @intCast(pos_dyn.value.i64_type);
             }
             const slice: []const u8 = switch (buf_dyn.value) { .str_type => |s| s, .bytes_type => |b| b, else => "" };
             var limit: usize = slice.len;
             if (args.len > 0 and args[0].value == .i64_type and args[0].value.i64_type >= 0) limit = @intCast(args[0].value.i64_type);
             const start = @min(pos, slice.len);
-            const end = @min(start + limit, slice.len);
+            const end = start + @min(limit, slice.len - start);
             try self.value.dict_type.put(Dynamic.initStr("pos"), Dynamic.initInt(@intCast(end)));
             const chunk = slice[start..end];
             return if (buf_dyn.value == .bytes_type) Dynamic{ .value = .{ .bytes_type = chunk } } else Dynamic.initStr(chunk);
@@ -276,14 +330,13 @@ pub fn dictBuiltinCall(self: Dynamic, alloc: std.mem.Allocator, args: []const Dy
         if (self.value.dict_type.get(Dynamic.initStr("path"))) |path_dyn| {
             if (path_dyn.value == .str_type) {
                 const path = path_dyn.value.str_type;
-                var path_buf: [1024]u8 = undefined;
-                if (path.len >= 1023) return Dynamic.initInt(0);
-                @memcpy(path_buf[0..path.len], path);
-                path_buf[path.len] = 0;
+                if (std.mem.indexOfScalar(u8, path, 0) != null) return Dynamic.initInt(0);
+                const path_z = try alloc.dupeSentinel(u8, path, 0);
+                defer alloc.free(path_z);
                 const mode_dyn = self.value.dict_type.get(Dynamic.initStr("mode"));
                 const is_append = if (mode_dyn) |m| (m.value == .str_type and std.mem.indexOfScalar(u8, m.value.str_type, 'a') != null) else false;
                 const mode_str: [*:0]const u8 = if (is_append) "ab" else "wb";
-                const f_handle = fopen(@ptrCast(&path_buf), mode_str) orelse return Dynamic.initInt(0);
+                const f_handle = fopen(path_z.ptr, mode_str) orelse return Dynamic.initInt(0);
                 defer _ = fclose(f_handle);
                 if (args.len > 0) {
                     const data_slice: ?[]const u8 = switch (args[0].value) { .str_type => |s| s, .bytes_type => |b| b, else => null };

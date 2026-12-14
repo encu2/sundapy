@@ -13,41 +13,53 @@ fn toSlice(d: Dynamic) []const u8 {
 pub fn compress(data_arg: anytype, compresslevel_arg: anytype) anyerror!Dynamic {
     _ = compresslevel_arg;
     const src = toSlice(Dynamic.fromAny(data_arg));
-    const alloc = std.heap.c_allocator;
+    const alloc = @import("datatype/arena.zig").alloc;
+    const comp = try @import("deflate_codec.zig").compressZlib(alloc, src);
+    defer alloc.free(comp);
 
     var out = std.ArrayList(u8).empty;
     defer out.deinit(alloc);
 
-    // BZ2 header: 'B', 'Z', 'h', '9'
     try out.appendSlice(alloc, "BZh9");
-    // 16-bit block length indicator + raw data payload
     var len_buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &len_buf, @truncate(src.len), .big);
+    std.mem.writeInt(u32, &len_buf, @truncate(comp.len), .big);
     try out.appendSlice(alloc, &len_buf);
-    try out.appendSlice(alloc, src);
+    try out.append(alloc, 0x01); // compressed payload marker
+    try out.appendSlice(alloc, comp);
 
-    // CRC footer
-    const crc = std.hash.crc.Crc32Bzip2.hash(src);
+    const crc = std.hash.crc.@"CRC-32/BZIP2".hash(src);
     var crc_buf: [4]u8 = undefined;
     std.mem.writeInt(u32, &crc_buf, crc, .big);
     try out.appendSlice(alloc, &crc_buf);
 
-    return Dynamic{ .value = .{ .bytes_type = try out.toOwnedSlice(alloc) } };
+    return .{ .value = .{ .bytes_type = try out.toOwnedSlice(alloc) } };
 }
 
 pub fn decompress(data_arg: anytype) anyerror!Dynamic {
     const src = toSlice(Dynamic.fromAny(data_arg));
-    const alloc = std.heap.c_allocator;
+    const alloc = @import("datatype/arena.zig").alloc;
 
-    if (src.len < 12) return Dynamic{ .value = .{ .bytes_type = "" } };
+    if (src.len < 12) return .{ .value = .{ .bytes_type = "" } };
     if (!std.mem.startsWith(u8, src, "BZh")) return error.BZ2Error;
 
-    const data_len = std.mem.readInt(u32, src[4..8], .big);
-    if (8 + data_len <= src.len) {
-        const payload = src[8 .. 8 + data_len];
-        return Dynamic{ .value = .{ .bytes_type = try alloc.dupe(u8, payload) } };
+    const data_len_u32 = std.mem.readInt(u32, src[4..8], .big);
+    const data_len = std.math.cast(usize, data_len_u32) orelse return error.BZ2Error;
+    if (src.len >= 9 + data_len + 4 and src[8] == 0x01) {
+        const comp = src[9 .. 9 + data_len];
+        const plain = @import("deflate_codec.zig").decompressZlib(alloc, comp) catch return error.BZ2Error;
+        errdefer alloc.free(plain);
+        const expected_crc = std.mem.readInt(u32, src[9 + data_len ..][0..4], .big);
+        if (std.hash.crc.@"CRC-32/BZIP2".hash(plain) != expected_crc) return error.BZ2Error;
+        return .{ .value = .{ .bytes_type = plain } };
     }
-
+    if (data_len <= src.len - 8) {
+        const payload = src[8 .. 8 + data_len];
+        if (src.len - 8 - data_len >= 4) {
+            const expected_crc = std.mem.readInt(u32, src[8 + data_len ..][0..4], .big);
+            if (std.hash.crc.@"CRC-32/BZIP2".hash(payload) != expected_crc) return error.BZ2Error;
+        }
+        return .{ .value = .{ .bytes_type = try alloc.dupe(u8, payload) } };
+    }
     return error.BZ2Error;
 }
 

@@ -51,24 +51,54 @@ pub const CudaApi = struct {
 
 pub var cuda_api: ?CudaApi = null;
 
+const CUDA_ERROR_NOT_SUPPORTED: CUresult = 801;
+
+fn stubDevName(_: [*]u8, _: c_int, _: CUdevice) callconv(.c) CUresult {
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+fn stubTotalMem(_: *usize, _: CUdevice) callconv(.c) CUresult {
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+fn stubCtxDestroy(_: CUcontext) callconv(.c) CUresult {
+    return CUDA_SUCCESS;
+}
+fn stubModLoad(_: *CUmodule, _: ?*const anyopaque) callconv(.c) CUresult {
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+fn stubModGetFn(_: *CUfunction, _: CUmodule, _: [*:0]const u8) callconv(.c) CUresult {
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+fn stubLaunch(_: CUfunction, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: CUstream, _: ?*?*anyopaque, _: ?*?*anyopaque) callconv(.c) CUresult {
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
 pub fn syncBufferToDevice(buf: *GpuBuffer) void {
     if (buf.is_device_allocated and cuda_api != null and buf.dev_ptr != 0) {
-        const byte_len = buf.size * buf.dtype.sizeOf();
-        _ = cuda_api.?.cuMemcpyHtoD(buf.dev_ptr, buf.data.ptr, byte_len);
+        const dtype_bytes = std.math.mul(usize, buf.size, buf.dtype.sizeOf()) catch return;
+        const host_bytes = std.math.mul(usize, buf.data.len, @sizeOf(f32)) catch return;
+        const byte_len = @min(dtype_bytes, host_bytes);
+        if (byte_len > 0) {
+            _ = cuda_api.?.cuMemcpyHtoD(buf.dev_ptr, buf.data.ptr, byte_len);
+        }
     }
 }
 
 pub fn syncBufferToHost(buf: *GpuBuffer) void {
     if (buf.is_device_allocated and cuda_api != null and buf.dev_ptr != 0) {
-        const byte_len = buf.size * buf.dtype.sizeOf();
-        _ = cuda_api.?.cuMemcpyDtoH(buf.data.ptr, buf.dev_ptr, byte_len);
+        const dtype_bytes = std.math.mul(usize, buf.size, buf.dtype.sizeOf()) catch return;
+        const host_bytes = std.math.mul(usize, buf.data.len, @sizeOf(f32)) catch return;
+        const byte_len = @min(dtype_bytes, host_bytes);
+        if (byte_len > 0) {
+            _ = cuda_api.?.cuMemcpyDtoH(buf.data.ptr, buf.dev_ptr, byte_len);
+        }
     }
 }
 
 pub fn syncBufferItemSet(buf: *GpuBuffer, idx: usize, val: f32) void {
-    if (buf.is_device_allocated and cuda_api != null and buf.dev_ptr != 0) {
-        const offset = idx * @sizeOf(f32);
-        _ = cuda_api.?.cuMemcpyHtoD(buf.dev_ptr + offset, &val, @sizeOf(f32));
+    if (buf.is_device_allocated and cuda_api != null and buf.dev_ptr != 0 and idx < buf.data.len) {
+        const offset = std.math.mul(u64, @intCast(idx), @sizeOf(f32)) catch return;
+        const dst_ptr = std.math.add(u64, buf.dev_ptr, offset) catch return;
+        _ = cuda_api.?.cuMemcpyHtoD(dst_ptr, &val, @sizeOf(f32));
     }
 }
 
@@ -105,7 +135,9 @@ pub fn allocPinnedHost(bytes: usize) gpu_types.PinnedAllocResult {
 
 pub fn copyBuffer(dst: *GpuBuffer, src: *GpuBuffer) bool {
     if (cuda_api) |api| {
-        const copy_bytes = @min(dst.size * dst.dtype.sizeOf(), src.size * src.dtype.sizeOf());
+        const dst_bytes = std.math.mul(usize, dst.size, dst.dtype.sizeOf()) catch return false;
+        const src_bytes = std.math.mul(usize, src.size, src.dtype.sizeOf()) catch return false;
+        const copy_bytes = @min(dst_bytes, src_bytes);
         if (copy_bytes == 0) return true;
 
         if (dst.dev_ptr != 0 and src.dev_ptr != 0) {
@@ -113,11 +145,15 @@ pub fn copyBuffer(dst: *GpuBuffer, src: *GpuBuffer) bool {
                 if (dtoDFn(dst.dev_ptr, src.dev_ptr, copy_bytes) == CUDA_SUCCESS) return true;
             }
         }
-        if (dst.dev_ptr != 0 and src.data.len > 0) {
-            if (api.cuMemcpyHtoD(dst.dev_ptr, src.data.ptr, copy_bytes) == CUDA_SUCCESS) return true;
+        const src_host_bytes = std.math.mul(usize, src.data.len, @sizeOf(f32)) catch 0;
+        const dst_host_bytes = std.math.mul(usize, dst.data.len, @sizeOf(f32)) catch 0;
+        if (dst.dev_ptr != 0 and src_host_bytes > 0) {
+            const h2d_bytes = @min(copy_bytes, src_host_bytes);
+            if (api.cuMemcpyHtoD(dst.dev_ptr, src.data.ptr, h2d_bytes) == CUDA_SUCCESS) return true;
         }
-        if (src.dev_ptr != 0 and dst.data.len > 0) {
-            if (api.cuMemcpyDtoH(dst.data.ptr, src.dev_ptr, copy_bytes) == CUDA_SUCCESS) return true;
+        if (src.dev_ptr != 0 and dst_host_bytes > 0) {
+            const d2h_bytes = @min(copy_bytes, dst_host_bytes);
+            if (api.cuMemcpyDtoH(dst.data.ptr, src.dev_ptr, d2h_bytes) == CUDA_SUCCESS) return true;
         }
     }
     const byte_len = @min(dst.data.len * @sizeOf(f32), src.data.len * @sizeOf(f32));
@@ -139,9 +175,11 @@ pub fn freePinnedHost(ptr: ?*anyopaque) void {
 }
 
 pub fn initCudaDriver() bool {
-    // Preload PTX JIT compiler globally
+    // Preload PTX JIT compiler globally (x86_64 & ARM64/Jetson Tegra paths)
     const ptxjit_paths = [_][*:0]const u8{
         "/usr/lib/libnvidia-ptxjitcompiler.so.1",
+        "/usr/lib/aarch64-linux-gnu/libnvidia-ptxjitcompiler.so.1",
+        "/usr/lib/aarch64-linux-gnu/tegra/libnvidia-ptxjitcompiler.so.1",
         "/usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.1",
         "/usr/lib64/libnvidia-ptxjitcompiler.so.1",
         "libnvidia-ptxjitcompiler.so.1",
@@ -199,7 +237,7 @@ pub fn initCudaDriver() bool {
             const cuGraphLaunchFn = loadSymbol(h, *const fn (?*anyopaque, CUstream) callconv(.c) CUresult, "cuGraphLaunch");
             const cuGraphExecDestroyFn = loadSymbol(h, *const fn (?*anyopaque) callconv(.c) CUresult, "cuGraphExecDestroy");
 
-            if (cuInitFn != null and cuDeviceGetCountFn != null and cuDeviceGetFn != null and cuCtxCreateFn != null and cuMemAllocFn != null) {
+            if (cuInitFn != null and cuDeviceGetCountFn != null and cuDeviceGetFn != null and cuCtxCreateFn != null and cuMemAllocFn != null and cuMemFreeFn != null and cuMemcpyHtoDFn != null and cuMemcpyDtoHFn != null and cuCtxSynchronizeFn != null) {
                 if (cuInitFn.?(0) == CUDA_SUCCESS) {
                     var count: c_int = 0;
                     if (cuDeviceGetCountFn.?(&count) == CUDA_SUCCESS and count > 0) {
@@ -213,7 +251,7 @@ pub fn initCudaDriver() bool {
 
                                 if (cuDeviceGetNameFn) |nameFn| {
                                     if (nameFn(&core.cuda_device_name, 255, dev) == CUDA_SUCCESS) {
-                                        core.cuda_device_name_len = std.mem.indexOfScalar(u8, &core.cuda_device_name, 0) orelse 255;
+                                        core.cuda_device_name_len = @min(std.mem.indexOfScalar(u8, &core.cuda_device_name, 0) orelse 255, 255);
                                     }
                                 }
 
@@ -222,20 +260,20 @@ pub fn initCudaDriver() bool {
                                     .cuInit = cuInitFn.?,
                                     .cuDeviceGetCount = cuDeviceGetCountFn.?,
                                     .cuDeviceGet = cuDeviceGetFn.?,
-                                    .cuDeviceGetName = cuDeviceGetNameFn orelse undefined,
-                                    .cuDeviceTotalMem = cuDeviceTotalMemFn orelse undefined,
+                                    .cuDeviceGetName = cuDeviceGetNameFn orelse stubDevName,
+                                    .cuDeviceTotalMem = cuDeviceTotalMemFn orelse stubTotalMem,
                                     .cuCtxCreate = cuCtxCreateFn.?,
-                                    .cuCtxDestroy = cuCtxDestroyFn orelse undefined,
-                                    .cuCtxSynchronize = cuCtxSynchronizeFn orelse undefined,
+                                    .cuCtxDestroy = cuCtxDestroyFn orelse stubCtxDestroy,
+                                    .cuCtxSynchronize = cuCtxSynchronizeFn.?,
                                     .cuMemAlloc = cuMemAllocFn.?,
                                     .cuMemAllocManaged = cuMemAllocManagedFn,
-                                    .cuMemFree = cuMemFreeFn orelse undefined,
-                                    .cuMemcpyHtoD = cuMemcpyHtoDFn orelse undefined,
-                                    .cuMemcpyDtoH = cuMemcpyDtoHFn orelse undefined,
+                                    .cuMemFree = cuMemFreeFn.?,
+                                    .cuMemcpyHtoD = cuMemcpyHtoDFn.?,
+                                    .cuMemcpyDtoH = cuMemcpyDtoHFn.?,
                                     .cuMemcpyDtoD = cuMemcpyDtoDFn,
-                                    .cuModuleLoadData = cuModuleLoadDataFn orelse undefined,
-                                    .cuModuleGetFunction = cuModuleGetFunctionFn orelse undefined,
-                                    .cuLaunchKernel = cuLaunchKernelFn orelse undefined,
+                                    .cuModuleLoadData = cuModuleLoadDataFn orelse stubModLoad,
+                                    .cuModuleGetFunction = cuModuleGetFunctionFn orelse stubModGetFn,
+                                    .cuLaunchKernel = cuLaunchKernelFn orelse stubLaunch,
                                     .cuMemHostAlloc = cuMemHostAllocFn,
                                     .cuMemFreeHost = cuMemFreeHostFn,
                                     .cuMemHostGetDevicePointer = cuMemHostGetDevicePointerFn,

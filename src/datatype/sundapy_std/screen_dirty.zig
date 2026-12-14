@@ -18,7 +18,7 @@ pub const DirtyRect = struct {
     h: u16,
 };
 
-pub var dirty_bitset: [BITSET_WORDS]u64 = [_]u64{0} ** BITSET_WORDS;
+pub var dirty_bitset: [BITSET_WORDS]u64 = @splat(0);
 pub var grid_tiles_w: usize = 0;
 pub var grid_tiles_h: usize = 0;
 pub var grid_pixels_w: usize = 0;
@@ -83,11 +83,13 @@ pub fn isClean() bool {
 }
 
 pub fn markPixelRectDirty(rx: usize, ry: usize, rw: usize, rh: usize) void {
-    if (rw == 0 or rh == 0) return;
+    if (rw == 0 or rh == 0 or rx >= grid_pixels_w or ry >= grid_pixels_h) return;
+    const clamped_rw = @min(rw, grid_pixels_w - rx);
+    const clamped_rh = @min(rh, grid_pixels_h - ry);
     const t_start_x = rx / TILE_SIZE;
     const t_start_y = ry / TILE_SIZE;
-    const t_end_x = @min(grid_tiles_w, (rx + rw + TILE_SIZE - 1) / TILE_SIZE);
-    const t_end_y = @min(grid_tiles_h, (ry + rh + TILE_SIZE - 1) / TILE_SIZE);
+    const t_end_x = @min(grid_tiles_w, (rx + clamped_rw + TILE_SIZE - 1) / TILE_SIZE);
+    const t_end_y = @min(grid_tiles_h, (ry + clamped_rh + TILE_SIZE - 1) / TILE_SIZE);
 
     var ty = t_start_y;
     while (ty < t_end_y) : (ty += 1) {
@@ -104,6 +106,9 @@ pub fn computeDirtyTiles(
     width: usize,
     height: usize,
 ) usize {
+    if (width != grid_pixels_w or height != grid_pixels_h) {
+        initGrid(width, height);
+    }
     stats_total_frames += 1;
 
     if (force_full_redraw) {
@@ -118,11 +123,13 @@ pub fn computeDirtyTiles(
     var ty: usize = 0;
     while (ty < grid_tiles_h) : (ty += 1) {
         const py = ty * TILE_SIZE;
+        if (py >= height) break;
         const th = @min(TILE_SIZE, height - py);
 
         var tx: usize = 0;
         while (tx < grid_tiles_w) : (tx += 1) {
             const px = tx * TILE_SIZE;
+            if (px >= width) break;
             const tw = @min(TILE_SIZE, width - px);
 
             var tile_changed = false;
@@ -133,8 +140,8 @@ pub fn computeDirtyTiles(
 
                 var dx: usize = 0;
                 while (dx + 2 <= tw) : (dx += 2) {
-                    const c64: *const u64 = @ptrCast(@alignCast(row_curr + dx));
-                    const p64: *const u64 = @ptrCast(@alignCast(row_prev + dx));
+                    const c64: *align(4) const u64 = @ptrCast(row_curr + dx);
+                    const p64: *align(4) const u64 = @ptrCast(row_prev + dx);
                     if (c64.* != p64.*) {
                         tile_changed = true;
                         break;
@@ -179,8 +186,8 @@ pub fn getBoundingBox() ?DirtyRect {
         return DirtyRect{
             .x = 0,
             .y = 0,
-            .w = @intCast(grid_pixels_w),
-            .h = @intCast(grid_pixels_h),
+            .w = @intCast(@min(grid_pixels_w, std.math.maxInt(u16))),
+            .h = @intCast(@min(grid_pixels_h, std.math.maxInt(u16))),
         };
     }
 
@@ -204,10 +211,11 @@ pub fn getBoundingBox() ?DirtyRect {
 
     if (min_tx > max_tx or min_ty > max_ty) return null;
 
-    const x: u16 = @intCast(min_tx * TILE_SIZE);
-    const y: u16 = @intCast(min_ty * TILE_SIZE);
-    const right: u16 = @intCast(@min(grid_pixels_w, (max_tx + 1) * TILE_SIZE));
-    const bottom: u16 = @intCast(@min(grid_pixels_h, (max_ty + 1) * TILE_SIZE));
+    const max_u16: usize = std.math.maxInt(u16);
+    const x: u16 = @intCast(@min(min_tx * TILE_SIZE, max_u16));
+    const y: u16 = @intCast(@min(min_ty * TILE_SIZE, max_u16));
+    const right: u16 = @intCast(@min(@min(grid_pixels_w, (max_tx + 1) * TILE_SIZE), max_u16));
+    const bottom: u16 = @intCast(@min(@min(grid_pixels_h, (max_ty + 1) * TILE_SIZE), max_u16));
 
     return DirtyRect{
         .x = x,

@@ -4,6 +4,7 @@ const Dynamic = dynamic.Dynamic;
 const gpu_types = @import("datatype/gpu_types.zig");
 const GpuBuffer = gpu_types.GpuBuffer;
 const driver = @import("gpu_driver.zig");
+const sync = @import("gpu_sync.zig");
 
 // ============================================================================
 // VRAM & Pinned Host Memory Arena Sub-Allocator (256-Byte Aligned)
@@ -14,6 +15,34 @@ pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024 * 1024; // 64 MB
 pub const ALIGNMENT_256: usize = 256;
 pub const SLAB_CAPACITY: usize = 256;
 
+pub fn getRecommendedArenaChunkSize() usize {
+    if (@import("builtin").target.os.tag == .linux) {
+        const rc = std.os.linux.open("/proc/meminfo", .{ .ACCMODE = .RDONLY }, 0);
+        const fd_signed: isize = @bitCast(rc);
+        if (fd_signed >= 0) {
+            const fd: i32 = @intCast(fd_signed);
+            defer _ = std.os.linux.close(fd);
+            var buf: [256]u8 = undefined;
+            const n = std.os.linux.read(fd, &buf, buf.len);
+            const sn: isize = @bitCast(n);
+            if (sn > 0) {
+                if (std.mem.indexOf(u8, buf[0..@intCast(sn)], "MemTotal:")) |pos| {
+                    var idx = pos + "MemTotal:".len;
+                    const sl = buf[0..@intCast(sn)];
+                    while (idx < sl.len and (sl[idx] == ' ' or sl[idx] == '\t')) : (idx += 1) {}
+                    const start = idx;
+                    while (idx < sl.len and sl[idx] >= '0' and sl[idx] <= '9') : (idx += 1) {}
+                    if (idx > start) {
+                        const kb = std.fmt.parseInt(u64, sl[start..idx], 10) catch 0;
+                        if (kb > 0 and kb < 2 * 1024 * 1024) return 8 * 1024 * 1024;
+                    }
+                }
+            }
+        }
+    }
+    return DEFAULT_CHUNK_SIZE;
+}
+
 pub const GpuMemoryBlock = struct {
     dev_ptr: u64 = 0,
     host_slice: []f32 = &[_]f32{},
@@ -23,33 +52,37 @@ pub const GpuMemoryBlock = struct {
 
     pub fn init(size_bytes: usize) !GpuMemoryBlock {
         driver.initGpuDriver(null);
+        const aligned_sz = @max(ALIGNMENT_256, size_bytes);
         var block = GpuMemoryBlock{
-            .total_bytes = size_bytes,
+            .total_bytes = aligned_sz,
             .allocated_bytes = 0,
         };
 
         if (driver.active_backend == .cuda and driver.cuda_api != null and driver.cuda_api.?.cuMemAllocManaged != null) {
             var cu_ptr: driver.CUdeviceptr = 0;
             // CU_MEM_ATTACH_GLOBAL = 1
-            if (driver.cuda_api.?.cuMemAllocManaged.?(&cu_ptr, size_bytes, 1) == driver.CUDA_SUCCESS) {
-                const host_ptr: [*]f32 = @ptrFromInt(cu_ptr);
-                const elem_count = size_bytes / @sizeOf(f32);
-                @memset(host_ptr[0..elem_count], 0.0);
-                block.dev_ptr = cu_ptr;
-                block.host_slice = host_ptr[0..elem_count];
-                block.is_managed = true;
-                return block;
+            if (driver.cuda_api.?.cuMemAllocManaged.?(&cu_ptr, aligned_sz, 1) == driver.CUDA_SUCCESS and cu_ptr != 0) {
+                if (std.math.cast(usize, cu_ptr)) |addr| {
+                    const host_ptr: [*]f32 = @ptrFromInt(addr);
+                    const elem_count = aligned_sz / @sizeOf(f32);
+                    @memset(host_ptr[0..elem_count], 0.0);
+                    block.dev_ptr = cu_ptr;
+                    block.host_slice = host_ptr[0..elem_count];
+                    block.is_managed = true;
+                    return block;
+                }
+                driver.freeCudaDevicePtr(cu_ptr);
             }
         }
 
-        const elem_count = size_bytes / @sizeOf(f32);
+        const elem_count = aligned_sz / @sizeOf(f32);
         const host_mem = try std.heap.c_allocator.alloc(f32, elem_count);
         @memset(host_mem, 0.0);
         block.host_slice = host_mem;
 
         if (driver.active_backend == .cuda and driver.cuda_api != null) {
             var cu_ptr: driver.CUdeviceptr = 0;
-            if (driver.cuda_api.?.cuMemAlloc(&cu_ptr, size_bytes) == driver.CUDA_SUCCESS) {
+            if (driver.cuda_api.?.cuMemAlloc(&cu_ptr, aligned_sz) == driver.CUDA_SUCCESS and cu_ptr != 0) {
                 block.dev_ptr = cu_ptr;
             }
         }
@@ -58,18 +91,23 @@ pub const GpuMemoryBlock = struct {
     }
 
     pub fn canFit(self: *const GpuMemoryBlock, num_floats: usize) bool {
-        const req_bytes = num_floats * @sizeOf(f32);
-        const aligned_alloc = (self.allocated_bytes + (ALIGNMENT_256 - 1)) & ~(ALIGNMENT_256 - 1);
-        return (aligned_alloc + req_bytes <= self.total_bytes);
+        const req_bytes = std.math.mul(usize, num_floats, @sizeOf(f32)) catch return false;
+        const aligned_tmp = std.math.add(usize, self.allocated_bytes, ALIGNMENT_256 - 1) catch return false;
+        const aligned_alloc = aligned_tmp & ~(ALIGNMENT_256 - 1);
+        const end_bytes = std.math.add(usize, aligned_alloc, req_bytes) catch return false;
+        return end_bytes <= self.total_bytes;
     }
 
     pub fn allocOffset(self: *GpuMemoryBlock, num_floats: usize) ?struct { offset: usize, aligned_bytes: usize } {
-        const req_bytes = num_floats * @sizeOf(f32);
-        const aligned_alloc = (self.allocated_bytes + (ALIGNMENT_256 - 1)) & ~(ALIGNMENT_256 - 1);
-        if (aligned_alloc + req_bytes > self.total_bytes) return null;
+        const req_bytes = std.math.mul(usize, num_floats, @sizeOf(f32)) catch return null;
+        const aligned_tmp = std.math.add(usize, self.allocated_bytes, ALIGNMENT_256 - 1) catch return null;
+        const aligned_alloc = aligned_tmp & ~(ALIGNMENT_256 - 1);
+        const end_bytes = std.math.add(usize, aligned_alloc, req_bytes) catch return null;
+        if (end_bytes > self.total_bytes) return null;
 
         const float_offset = aligned_alloc / @sizeOf(f32);
-        self.allocated_bytes = aligned_alloc + req_bytes;
+        if (float_offset + num_floats > self.host_slice.len) return null;
+        self.allocated_bytes = end_bytes;
         return .{ .offset = float_offset, .aligned_bytes = aligned_alloc };
     }
 
@@ -94,6 +132,7 @@ pub const GpuArena = struct {
     slabs: std.ArrayList(*[SLAB_CAPACITY]GpuBuffer) = .empty,
     allocated_count: usize = 0,
     chunk_size: usize = DEFAULT_CHUNK_SIZE,
+    mtx: sync.FutexMutex = .{},
     is_init: bool = false,
 
     pub fn init(chunk_bytes: usize) GpuArena {
@@ -120,6 +159,9 @@ pub const GpuArena = struct {
     }
 
     pub fn allocBuffer(self: *GpuArena, num_floats: usize) !*GpuBuffer {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+
         for (self.blocks.items) |*blk| {
             if (blk.allocOffset(num_floats)) |alloc_res| {
                 const buf = try self.obtainBufferObject();
@@ -135,9 +177,11 @@ pub const GpuArena = struct {
             }
         }
 
-        const req_bytes = num_floats * @sizeOf(f32);
-        const new_chunk_size = @max(self.chunk_size, ((req_bytes + ALIGNMENT_256 + 1024) / ALIGNMENT_256) * ALIGNMENT_256);
+        const req_bytes = std.math.mul(usize, num_floats, @sizeOf(f32)) catch return error.Overflow;
+        const padded_bytes = std.math.add(usize, req_bytes, ALIGNMENT_256 + 1024) catch return error.Overflow;
+        const new_chunk_size = @max(self.chunk_size, (padded_bytes / ALIGNMENT_256) * ALIGNMENT_256);
         var new_block = try GpuMemoryBlock.init(new_chunk_size);
+        errdefer new_block.deinit();
         const alloc_res = new_block.allocOffset(num_floats) orelse return error.OutOfMemory;
         try self.blocks.append(std.heap.c_allocator, new_block);
 
@@ -154,6 +198,8 @@ pub const GpuArena = struct {
     }
 
     pub fn reset(self: *GpuArena) void {
+        self.mtx.lock();
+        defer self.mtx.unlock();
         for (self.blocks.items) |*blk| {
             blk.reset();
         }
@@ -221,10 +267,13 @@ pub const GpuArena = struct {
 };
 
 var global_arena: ?GpuArena = null;
+var global_arena_mtx: sync.FutexMutex = .{};
 
 pub fn getGlobalArena() *GpuArena {
+    global_arena_mtx.lock();
+    defer global_arena_mtx.unlock();
     if (global_arena == null) {
-        global_arena = GpuArena.init(DEFAULT_CHUNK_SIZE);
+        global_arena = GpuArena.init(getRecommendedArenaChunkSize());
     }
     return &global_arena.?;
 }

@@ -38,7 +38,7 @@ pub const TarInfo = struct {
         const iss = self.issym();
         _ = d.dictSet(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true)) catch {};
         _ = d.dictSet(Dynamic.initStr("name"), Dynamic.initStr(alloc.dupe(u8, self.name) catch self.name)) catch {};
-        _ = d.dictSet(Dynamic.initStr("size"), Dynamic.initInt(@intCast(self.size))) catch {};
+        _ = d.dictSet(Dynamic.initStr("size"), Dynamic.initInt(@intCast(@min(self.size, std.math.maxInt(i64))))) catch {};
         _ = d.dictSet(Dynamic.initStr("mtime"), Dynamic.initInt(self.mtime)) catch {};
         _ = d.dictSet(Dynamic.initStr("mode"), Dynamic.initInt(self.mode)) catch {};
         _ = d.dictSet(Dynamic.initStr("type"), Dynamic.initInt(self.typeflag)) catch {};
@@ -52,13 +52,16 @@ pub const TarInfo = struct {
     }
 };
 
-fn parseOctal(buf: []const u8) usize {
+fn parseOctal(buf: []const u8) ?usize {
     var val: usize = 0;
     for (buf) |c| {
         if (c >= '0' and c <= '7') {
-            val = (val << 3) | (c - '0');
+            val = std.math.mul(usize, val, 8) catch return null;
+            val = std.math.add(usize, val, c - '0') catch return null;
         } else if (c == 0 or c == ' ') {
             if (val > 0) break;
+        } else {
+            return null;
         }
     }
     return val;
@@ -81,7 +84,7 @@ pub const TarFile = struct {
 
     fn parseHeaders(self: *TarFile) void {
         var offset: usize = 0;
-        while (offset + 512 <= self.data.len) {
+        while (self.data.len - offset >= 512) {
             const block = self.data[offset .. offset + 512];
             var all_zero = true;
             for (block[0..100]) |c| {
@@ -91,23 +94,26 @@ pub const TarFile = struct {
 
             const name_end = std.mem.indexOfScalar(u8, block[0..100], 0) orelse 100;
             const name = block[0..name_end];
-            const mode = parseOctal(block[100..108]);
-            const size = parseOctal(block[124..136]);
-            const mtime = parseOctal(block[136..148]);
+            const mode = parseOctal(block[100..108]) orelse break;
+            const size = parseOctal(block[124..136]) orelse break;
+            const mtime = parseOctal(block[136..148]) orelse break;
             const typeflag = block[156];
 
             const member = TarInfo{
                 .name = self.alloc.dupe(u8, name) catch name,
                 .size = size,
-                .mtime = @intCast(mtime),
-                .mode = @intCast(mode),
+                .mtime = @intCast(@min(mtime, std.math.maxInt(i64))),
+                .mode = @intCast(@min(mode, std.math.maxInt(u32))),
                 .typeflag = typeflag,
                 .offset = offset + 512,
             };
             self.members.append(self.alloc, member) catch break;
 
-            const blocks = (size + 511) / 512;
-            offset += (1 + blocks) * 512;
+            const blocks = (size / 512) + @intFromBool((size % 512) != 0);
+            const data_bytes = std.math.mul(usize, blocks, 512) catch break;
+            const advance = std.math.add(usize, 512, data_bytes) catch break;
+            if (advance > self.data.len - offset) break;
+            offset += advance;
         }
     }
 
@@ -116,7 +122,7 @@ pub const TarFile = struct {
         for (self.members.items) |m| {
             list.append(self.alloc, Dynamic.initStr(m.name)) catch {};
         }
-        return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+        return Dynamic.initList(list);
     }
 
     pub fn getmembers(self: *const TarFile) Dynamic {
@@ -124,7 +130,7 @@ pub const TarFile = struct {
         for (self.members.items) |m| {
             list.append(self.alloc, m.toDynamic(self.alloc)) catch {};
         }
-        return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+        return Dynamic.initList(list);
     }
 
     pub fn extractfile(self: *const TarFile, name_arg: anytype) Dynamic {
@@ -132,7 +138,7 @@ pub const TarFile = struct {
         const target = if (arg_d.value == .dict_type) toSlice((arg_d.dictGet(Dynamic.initStr("name")) catch null) orelse Dynamic.initStr("")) else toSlice(arg_d);
         for (self.members.items) |m| {
             if (std.mem.eql(u8, m.name, target)) {
-                if (m.offset + m.size <= self.data.len) {
+                if (m.offset <= self.data.len and m.size <= self.data.len - m.offset) {
                     const slice = self.data[m.offset .. m.offset + m.size];
                     var d = Dynamic.initDict(self.alloc);
                     _ = d.dictSet(Dynamic.initStr("buf"), Dynamic{ .value = .{ .bytes_type = slice } }) catch {};
@@ -147,21 +153,24 @@ pub const TarFile = struct {
 
 pub fn is_tarfile(name_arg: anytype) bool {
     const p = toSlice(Dynamic.fromAny(name_arg));
+    if (p.len == 0 or std.mem.indexOfScalar(u8, p, 0) != null) return false;
     const alloc = std.heap.c_allocator;
     var threaded = std.Io.Threaded.init(alloc, .{});
     defer threaded.deinit();
     const io = threaded.io();
     var dir = std.Io.Dir.cwd();
-    const content = dir.readFileAlloc(io, p, alloc, @enumFromInt(16 * 1024 * 1024)) catch return false;
-    defer alloc.free(content);
-    if (content.len < 512) return false;
-    const magic = content[257..263];
-    return std.mem.startsWith(u8, magic, "ustar");
+    var f = dir.openFile(io, p, .{}) catch return false;
+    defer f.close(io);
+    var hdr: [512]u8 = undefined;
+    const n = f.readPositionalAll(io, &hdr, 0) catch return false;
+    if (n < 512) return false;
+    return std.mem.startsWith(u8, hdr[257..263], "ustar");
 }
 
 pub fn open(name_arg: anytype, mode_arg: anytype) anyerror!Dynamic {
     _ = mode_arg;
     const p = toSlice(Dynamic.fromAny(name_arg));
+    if (p.len == 0 or std.mem.indexOfScalar(u8, p, 0) != null) return error.ValueError;
     const alloc = std.heap.c_allocator;
 
     var threaded = std.Io.Threaded.init(alloc, .{});
@@ -169,6 +178,7 @@ pub fn open(name_arg: anytype, mode_arg: anytype) anyerror!Dynamic {
     const io = threaded.io();
     var dir = std.Io.Dir.cwd();
     const content = dir.readFileAlloc(io, p, alloc, @enumFromInt(256 * 1024 * 1024)) catch return error.OSError;
+    errdefer alloc.free(content);
 
     const tf = try alloc.create(TarFile);
     tf.* = TarFile.init(alloc, content);
@@ -183,39 +193,28 @@ pub fn open(name_arg: anytype, mode_arg: anytype) anyerror!Dynamic {
     return d;
 }
 
+fn getTarPtr(args: []const Dynamic) ?*TarFile {
+    if (args.len == 0 or args[0].value != .dict_type) return null;
+    const ptr_dyn = (args[0].dictGet(Dynamic.initStr("_ptr")) catch null) orelse return null;
+    if (ptr_dyn.value == .py_obj_type and ptr_dyn.value.py_obj_type != null) {
+        return @ptrCast(@alignCast(ptr_dyn.value.py_obj_type));
+    }
+    return null;
+}
 
 fn dyn_getnames(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (args.len > 0 and args[0].value == .dict_type) {
-        if (args[0].dictGet(Dynamic.initStr("_ptr")) catch null) |ptr_dyn| {
-            if (ptr_dyn.value == .py_obj_type) {
-                const tf: *TarFile = @ptrCast(@alignCast(ptr_dyn.value.py_obj_type));
-                return tf.getnames();
-            }
-        }
-    }
+    if (getTarPtr(args)) |tf| return tf.getnames();
     return Dynamic.initNone();
 }
 
 fn dyn_getmembers(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (args.len > 0 and args[0].value == .dict_type) {
-        if (args[0].dictGet(Dynamic.initStr("_ptr")) catch null) |ptr_dyn| {
-            if (ptr_dyn.value == .py_obj_type) {
-                const tf: *TarFile = @ptrCast(@alignCast(ptr_dyn.value.py_obj_type));
-                return tf.getmembers();
-            }
-        }
-    }
+    if (getTarPtr(args)) |tf| return tf.getmembers();
     return Dynamic.initNone();
 }
 
 fn dyn_extractfile(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (args.len > 1 and args[0].value == .dict_type) {
-        if (args[0].dictGet(Dynamic.initStr("_ptr")) catch null) |ptr_dyn| {
-            if (ptr_dyn.value == .py_obj_type) {
-                const tf: *TarFile = @ptrCast(@alignCast(ptr_dyn.value.py_obj_type));
-                return tf.extractfile(args[1]);
-            }
-        }
+    if (args.len > 1) {
+        if (getTarPtr(args)) |tf| return tf.extractfile(args[1]);
     }
     return Dynamic.initNone();
 }

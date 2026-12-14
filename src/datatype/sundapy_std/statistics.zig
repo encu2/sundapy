@@ -356,6 +356,7 @@ fn fn_linear_regression(alloc: std.mem.Allocator, args: []const Dynamic, kw: ?Dy
     dt.put(Dynamic.initStr("intercept"), Dynamic.initFloat(intercept)) catch {};
     dt.put(Dynamic.initStr("__getitem__"), .{ .value = .{ .func_type_slice = struct {
         fn f(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+            if (ag.len < 2 or ag[0].value != .dict_type) return error.IndexError;
             const idx = ag[1].toInt();
             if (idx == 0 or idx == -2) return ag[0].value.dict_type.get(Dynamic.initStr("slope")) orelse Dynamic.initFloat(0.0);
             if (idx == 1 or idx == -1) return ag[0].value.dict_type.get(Dynamic.initStr("intercept")) orelse Dynamic.initFloat(0.0);

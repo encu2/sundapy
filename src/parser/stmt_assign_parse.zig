@@ -6,7 +6,7 @@ const TokenType = lexer.TokenType;
 
 pub fn isAugAssignOp(t: TokenType) bool {
     return switch (t) {
-        .PlusEq, .MinusEq, .StarEq, .SlashEq, .PercentEq, .AmpersandEq, .PipeEq, .CaretEq, .LShiftEq, .RShiftEq, .SlashSlashEq, .StarStarEq => true,
+        .PlusEq, .MinusEq, .StarEq, .SlashEq, .PercentEq, .AmpersandEq, .PipeEq, .CaretEq, .LShiftEq, .RShiftEq, .SlashSlashEq, .StarStarEq, .AtEq => true,
         else => false,
     };
 }
@@ -15,7 +15,7 @@ pub fn augAssignOpToBinOp(t: TokenType) []const u8 {
     return switch (t) {
         .PlusEq => "+", .MinusEq => "-", .StarEq => "*", .SlashEq => "/", .PercentEq => "%",
         .AmpersandEq => "&", .PipeEq => "|", .CaretEq => "^", .LShiftEq => "<<", .RShiftEq => ">>",
-        .SlashSlashEq => "//", .StarStarEq => "**",
+        .SlashSlashEq => "//", .StarStarEq => "**", .AtEq => "@=",
         else => "+",
     };
 }
@@ -23,7 +23,7 @@ pub fn augAssignOpToBinOp(t: TokenType) []const u8 {
 pub fn parseCommaTuple(self: *Parser, first: *ast.Node) !*ast.Node {
     var items = std.ArrayList(*ast.Node).empty;
     try items.append(self.allocator, first);
-    while (self.current.type != .Newline and self.current.type != .Semicolon and self.current.type != .EOF and self.current.type != .Dedent) {
+    while (self.current.type != .Newline and self.current.type != .Semicolon and self.current.type != .EOF and self.current.type != .Dedent and self.current.type != .Colon) {
         try items.append(self.allocator, try self.parseExpr(.none));
         if (!self.match(.Comma)) break;
     }
@@ -46,7 +46,7 @@ pub fn parseTupleAssign(self: *Parser, targets: std.ArrayList(*ast.Node)) anyerr
     const first_val = try self.parseExpr(.none);
     try rhs_items.append(self.allocator, first_val);
     if (self.match(.Comma)) {
-        while (self.current.type != .Newline and self.current.type != .Semicolon and self.current.type != .EOF and self.current.type != .Dedent) {
+        while (self.current.type != .Newline and self.current.type != .Semicolon and self.current.type != .EOF and self.current.type != .Dedent and self.current.type != .Colon) {
             try rhs_items.append(self.allocator, try self.parseExpr(.none));
             if (!self.match(.Comma)) break;
         }
@@ -82,7 +82,7 @@ pub fn parseAssignmentOrChained(self: *Parser, first_target: *ast.Node) anyerror
         var targets = std.ArrayList(*ast.Node).empty;
         try targets.append(self.allocator, first_target);
         try targets.append(self.allocator, val);
-        while (self.current.type != .Newline and self.current.type != .Semicolon and self.current.type != .EOF and self.current.type != .Dedent) {
+        while (self.current.type != .Newline and self.current.type != .Semicolon and self.current.type != .EOF and self.current.type != .Dedent and self.current.type != .Colon) {
             val = try self.parseExpr(.none);
             if (self.match(.Comma)) {
                 var rhs_items: std.ArrayList(*ast.Node) = .empty;
@@ -105,31 +105,36 @@ pub fn parseAssignmentOrChained(self: *Parser, first_target: *ast.Node) anyerror
         return node;
     }
 
+    const f_span = ast.nodeSpan(first_target);
     try self.consumeStmtEnd();
     const node = try self.allocator.create(ast.Node);
     switch (first_target.*) {
         .identifier => |id| {
-            node.* = .{ .assign = .{ .target = id.name, .type_ann = null, .value = val } };
+            node.* = .{ .assign = .{ .target = id.name, .type_ann = null, .value = val, .span = f_span } };
             return node;
         },
         .getattr => |g| {
-            node.* = .{ .setattr = .{ .target = g.target, .attr = g.attr, .value = val } };
+            node.* = .{ .setattr = .{ .target = g.target, .attr = g.attr, .value = val, .span = f_span } };
             return node;
         },
         .subscript => |s| {
-            node.* = .{ .subscript_assign = .{ .target = s.target, .index = s.index, .value = val } };
+            node.* = .{ .subscript_assign = .{ .target = s.target, .index = s.index, .value = val, .span = f_span } };
             return node;
         },
         .tuple_expr => |t| {
-            node.* = .{ .tuple_assign = .{ .targets = t.items, .value = val } };
+            node.* = .{ .tuple_assign = .{ .targets = t.items, .value = val, .span = f_span } };
             return node;
         },
         .list_expr => |l| {
-            node.* = .{ .tuple_assign = .{ .targets = l.items, .value = val } };
+            node.* = .{ .tuple_assign = .{ .targets = l.items, .value = val, .span = f_span } };
+            return node;
+        },
+        .slice => |s| {
+            node.* = .{ .slice_assign = .{ .target = s.target, .start = s.start, .stop = s.stop, .step = s.step, .value = val, .span = f_span } };
             return node;
         },
         else => {
-            node.* = .{ .assign = .{ .target = "", .type_ann = null, .value = val } };
+            node.* = .{ .assign = .{ .target = "", .type_ann = null, .value = val, .span = f_span } };
             return node;
         },
     }

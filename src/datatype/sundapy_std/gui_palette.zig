@@ -4,6 +4,7 @@
 // ============================================================================
 
 const std = @import("std");
+const sync = @import("gpu_sync.zig");
 
 pub const ColorRGB = struct {
     r: f32,
@@ -155,27 +156,33 @@ pub fn generateRetroEgaPalette() PaletteTable {
 // Shared Palette Registry (Deduplication Store)
 pub const MAX_SHARED_PALETTES: usize = 64;
 
+var palette_mtx: sync.FutexMutex = .{};
+
 pub const SharedPaletteRegistry = struct {
     palettes: [MAX_SHARED_PALETTES]PaletteTable = undefined,
-    hashes: [MAX_SHARED_PALETTES]u64 = [_]u64{0} ** MAX_SHARED_PALETTES,
+    hashes: [MAX_SHARED_PALETTES]u64 = @splat(0),
     count: usize = 0,
     initialized: bool = false,
 
     pub fn getGlobal() *SharedPaletteRegistry {
-        if (!global_registry.initialized) {
-            global_registry.initDefaults();
+        if (!@atomicLoad(bool, &global_registry.initialized, .acquire)) {
+            palette_mtx.lock();
+            defer palette_mtx.unlock();
+            if (!global_registry.initialized) {
+                global_registry.initDefaults();
+            }
         }
         return &global_registry;
     }
 
     pub fn initDefaults(self: *SharedPaletteRegistry) void {
         self.count = 0;
-        _ = self.intern(generateDefaultVgaPalette());
-        _ = self.intern(generateRetroEgaPalette());
-        self.initialized = true;
+        _ = self.internLocked(generateDefaultVgaPalette());
+        _ = self.internLocked(generateRetroEgaPalette());
+        @atomicStore(bool, &self.initialized, true, .release);
     }
 
-    pub fn intern(self: *SharedPaletteRegistry, table: PaletteTable) u16 {
+    fn internLocked(self: *SharedPaletteRegistry, table: PaletteTable) u16 {
         const h = computePaletteHash(&table);
         var i: usize = 0;
         while (i < self.count) : (i += 1) {
@@ -189,14 +196,22 @@ pub const SharedPaletteRegistry = struct {
             const slot = self.count;
             self.palettes[slot] = table;
             self.hashes[slot] = h;
-            self.count += 1;
+            @atomicStore(usize, &self.count, slot + 1, .release);
             return @intCast(slot);
         }
         return 0; // Fallback to slot 0 if full
     }
 
+    pub fn intern(self: *SharedPaletteRegistry, table: PaletteTable) u16 {
+        palette_mtx.lock();
+        defer palette_mtx.unlock();
+        if (!@atomicLoad(bool, &self.initialized, .acquire)) self.initDefaults();
+        return self.internLocked(table);
+    }
+
     pub fn get(self: *const SharedPaletteRegistry, id: u16) *const PaletteTable {
-        if (id < self.count) {
+        const cur_count = @atomicLoad(usize, &self.count, .acquire);
+        if (id < cur_count) {
             return &self.palettes[id];
         }
         return &self.palettes[0];
@@ -214,7 +229,8 @@ pub fn getSharedPalette(id: u16) *const PaletteTable {
 }
 
 pub fn getSharedPaletteCount() usize {
-    return SharedPaletteRegistry.getGlobal().count;
+    const reg = SharedPaletteRegistry.getGlobal();
+    return @atomicLoad(usize, &reg.count, .acquire);
 }
 
 // Fast Color Quantization using Euclidean Color Distance

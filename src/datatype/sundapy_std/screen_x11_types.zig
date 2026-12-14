@@ -56,9 +56,17 @@ pub fn readXauthCookie(allocator: std.mem.Allocator, cookie_out: *[16]u8) bool {
 
     const data = allocator.alloc(u8, 16384) catch return false;
     defer allocator.free(data);
-    const bytes = std.os.linux.read(@intCast(fd), data.ptr, data.len);
-    if (bytes <= 0) return false;
-    const file_bytes = data[0..@intCast(bytes)];
+    var total_read: usize = 0;
+    while (total_read < data.len) {
+        const rc: isize = @bitCast(std.os.linux.read(@intCast(fd), data[total_read..].ptr, data.len - total_read));
+        if (rc > 0) {
+            total_read += @intCast(rc);
+        } else if (rc == -4) {
+            continue;
+        } else break;
+    }
+    if (total_read == 0) return false;
+    const file_bytes = data[0..total_read];
 
     var pos: usize = 0;
     while (pos + 10 < file_bytes.len) {
@@ -93,14 +101,31 @@ pub fn readXauthCookie(allocator: std.mem.Allocator, cookie_out: *[16]u8) bool {
 pub fn readFull(fd: std.posix.fd_t, buf: []u8) bool {
     var total: usize = 0;
     while (total < buf.len) {
-        const n = std.os.linux.read(fd, buf[total..].ptr, buf.len - total);
-        if (n <= 0) return false;
-        total += @intCast(n);
+        const rc: isize = @bitCast(std.os.linux.read(fd, buf[total..].ptr, buf.len - total));
+        if (rc > 0) {
+            total += @intCast(rc);
+        } else if (rc == -4 or rc == -11) {
+            continue;
+        } else return false;
+    }
+    return true;
+}
+
+pub fn writeFull(fd: std.posix.fd_t, data: []const u8) bool {
+    var total: usize = 0;
+    while (total < data.len) {
+        const rc: isize = @bitCast(std.os.linux.write(fd, data[total..].ptr, data.len - total));
+        if (rc > 0) {
+            total += @intCast(rc);
+        } else if (rc == -4 or rc == -11) {
+            continue;
+        } else return false;
     }
     return true;
 }
 
 pub fn internAtom(fd: std.posix.fd_t, atom_name: []const u8) ?u32 {
+    if (atom_name.len > 116) return null;
     const pad: usize = (4 - (atom_name.len % 4)) % 4;
     const req_len: u16 = @intCast((8 + atom_name.len + pad) / 4);
     var buf: [128]u8 = undefined;
@@ -113,8 +138,7 @@ pub fn internAtom(fd: std.posix.fd_t, atom_name: []const u8) ?u32 {
     std.mem.writeInt(u16, buf[6..8], 0, .little);
     @memcpy(buf[8 .. 8 + atom_name.len], atom_name);
 
-    const w_rc = std.os.linux.write(fd, &buf, @as(usize, req_len) * 4);
-    if (w_rc <= 0) return null;
+    if (!writeFull(fd, buf[0 .. @as(usize, req_len) * 4])) return null;
 
     var rep: [32]u8 = undefined;
     if (!readFull(fd, &rep)) return null;

@@ -16,7 +16,8 @@ fn extractSlice(d: Dynamic) []const u8 {
 }
 
 fn encode64(src: []const u8, table: []const u8, alloc: std.mem.Allocator) ![]const u8 {
-    const out_len = ((src.len + 2) / 3) * 4;
+    const groups = src.len / 3 + @intFromBool(src.len % 3 != 0);
+    const out_len = try std.math.mul(usize, groups, 4);
     if (out_len == 0) return "";
     const out = try alloc.alloc(u8, out_len);
 
@@ -48,14 +49,14 @@ fn encode64(src: []const u8, table: []const u8, alloc: std.mem.Allocator) ![]con
 }
 
 const b64_decode_lut = blk: {
-    var t: [256]u8 = [_]u8{0xff} ** 256;
+    var t: [256]u8 = @splat(0xff);
     for (b64_std_chars, 0..) |c, i| t[c] = @intCast(i);
     break :blk t;
 };
 
 fn decode64(src: []const u8, alt_plus: u8, alt_slash: u8, alloc: std.mem.Allocator) ![]const u8 {
     if (src.len == 0) return "";
-    const max_len = (src.len * 3) / 4 + 4;
+    const max_len = try std.math.add(usize, (src.len / 4) * 3, 4);
     const out = try alloc.alloc(u8, max_len);
     errdefer alloc.free(out);
 
@@ -157,7 +158,8 @@ pub fn b16encode(s: anytype) anyerror!Dynamic {
     const src = extractSlice(Dynamic.fromAny(s));
     const alloc = std.heap.c_allocator;
     const hex_chars = "0123456789ABCDEF";
-    const out = try alloc.alloc(u8, src.len * 2);
+    const out_len = try std.math.mul(usize, src.len, 2);
+    const out = try alloc.alloc(u8, out_len);
     for (src, 0..) |byte, i| {
         out[i * 2] = hex_chars[byte >> 4];
         out[i * 2 + 1] = hex_chars[byte & 0x0f];
@@ -182,14 +184,15 @@ pub fn b16decode(s: anytype) anyerror!Dynamic {
 pub fn b32encode(s: anytype) anyerror!Dynamic {
     const src = extractSlice(Dynamic.fromAny(s));
     const alloc = std.heap.c_allocator;
-    const out_len = ((src.len + 4) / 5) * 8;
+    const groups = src.len / 5 + @intFromBool(src.len % 5 != 0);
+    const out_len = try std.math.mul(usize, groups, 8);
     if (out_len == 0) return Dynamic{ .value = .{ .bytes_type = "" } };
     const out = try alloc.alloc(u8, out_len);
 
     var in_idx: usize = 0;
     var out_idx: usize = 0;
     while (in_idx < src.len) {
-        var chunk: [5]u8 = [_]u8{0} ** 5;
+        var chunk: [5]u8 = @splat(0);
         const take = @min(5, src.len - in_idx);
         @memcpy(chunk[0..take], src[in_idx .. in_idx + take]);
         in_idx += take;
@@ -222,7 +225,8 @@ pub fn b32decode(s: anytype) anyerror!Dynamic {
     }
     if (slice.len == 0) return Dynamic{ .value = .{ .bytes_type = "" } };
 
-    var out = try std.ArrayList(u8).initCapacity(alloc, (slice.len * 5) / 8 + 5);
+    const init_cap = try std.math.add(usize, (slice.len / 8) * 5, 5);
+    var out = try std.ArrayList(u8).initCapacity(alloc, init_cap);
     defer out.deinit(alloc);
 
     var buf: u40 = 0;

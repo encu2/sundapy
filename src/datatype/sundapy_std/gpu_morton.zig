@@ -46,15 +46,15 @@ pub inline fn compact1By2(n: u32) u32 {
 
 pub fn morton_encode_2d(x_dyn: Dynamic, y_dyn: Dynamic) anyerror!Dynamic {
     if (x_dyn.value != .i64_type or y_dyn.value != .i64_type) return error.TypeError;
-    const x: u32 = @intCast(@max(0, x_dyn.value.i64_type));
-    const y: u32 = @intCast(@max(0, y_dyn.value.i64_type));
+    const x: u32 = @intCast(@min(@as(i64, 0xFFFF), @max(0, x_dyn.value.i64_type)));
+    const y: u32 = @intCast(@min(@as(i64, 0xFFFF), @max(0, y_dyn.value.i64_type)));
     const code = part1By1(x) | (part1By1(y) << 1);
     return Dynamic.initInt(@intCast(code));
 }
 
 pub fn morton_decode_2d(code_dyn: Dynamic) anyerror!Dynamic {
     if (code_dyn.value != .i64_type) return error.TypeError;
-    const code: u32 = @intCast(@max(0, code_dyn.value.i64_type));
+    const code: u32 = @intCast(@min(@as(i64, std.math.maxInt(u32)), @max(0, code_dyn.value.i64_type)));
     const x = compact1By1(code);
     const y = compact1By1(code >> 1);
 
@@ -66,16 +66,16 @@ pub fn morton_decode_2d(code_dyn: Dynamic) anyerror!Dynamic {
 
 pub fn morton_encode_3d(x_dyn: Dynamic, y_dyn: Dynamic, z_dyn: Dynamic) anyerror!Dynamic {
     if (x_dyn.value != .i64_type or y_dyn.value != .i64_type or z_dyn.value != .i64_type) return error.TypeError;
-    const x: u32 = @intCast(@max(0, x_dyn.value.i64_type));
-    const y: u32 = @intCast(@max(0, y_dyn.value.i64_type));
-    const z: u32 = @intCast(@max(0, z_dyn.value.i64_type));
+    const x: u32 = @intCast(@min(@as(i64, 0x3FF), @max(0, x_dyn.value.i64_type)));
+    const y: u32 = @intCast(@min(@as(i64, 0x3FF), @max(0, y_dyn.value.i64_type)));
+    const z: u32 = @intCast(@min(@as(i64, 0x3FF), @max(0, z_dyn.value.i64_type)));
     const code = part1By2(x) | (part1By2(y) << 1) | (part1By2(z) << 2);
     return Dynamic.initInt(@intCast(code));
 }
 
 pub fn morton_decode_3d(code_dyn: Dynamic) anyerror!Dynamic {
     if (code_dyn.value != .i64_type) return error.TypeError;
-    const code: u32 = @intCast(@max(0, code_dyn.value.i64_type));
+    const code: u32 = @intCast(@min(@as(i64, std.math.maxInt(u32)), @max(0, code_dyn.value.i64_type)));
     const x = compact1By2(code);
     const y = compact1By2(code >> 1);
     const z = compact1By2(code >> 2);
@@ -93,15 +93,16 @@ pub fn morton_swizzle_2d(src_dyn: Dynamic, dst_dyn: Dynamic, w_dyn: Dynamic, h_d
 
     const src: *GpuBuffer = @ptrCast(@alignCast(src_dyn.value.gpu_buffer_type));
     const dst: *GpuBuffer = @ptrCast(@alignCast(dst_dyn.value.gpu_buffer_type));
-    const w: usize = @intCast(@max(1, w_dyn.value.i64_type));
-    const h: usize = @intCast(@max(1, h_dyn.value.i64_type));
+    const w: usize = @intCast(@min(@as(i64, 65536), @max(1, w_dyn.value.i64_type)));
+    const h: usize = @intCast(@min(@as(i64, 65536), @max(1, h_dyn.value.i64_type)));
 
     for (0..h) |y| {
         for (0..w) |x| {
             const linear_idx = y * w + x;
-            if (linear_idx >= src.size) continue;
+            if (linear_idx >= @min(src.size, src.data.len)) continue;
+            if (x > 0xFFFF or y > 0xFFFF) continue;
             const morton_idx: usize = @intCast(part1By1(@intCast(x)) | (part1By1(@intCast(y)) << 1));
-            if (morton_idx < dst.size) {
+            if (morton_idx < @min(dst.size, dst.data.len)) {
                 dst.data[morton_idx] = src.data[linear_idx];
             }
         }
@@ -116,15 +117,16 @@ pub fn morton_unswizzle_2d(src_dyn: Dynamic, dst_dyn: Dynamic, w_dyn: Dynamic, h
 
     const src: *GpuBuffer = @ptrCast(@alignCast(src_dyn.value.gpu_buffer_type));
     const dst: *GpuBuffer = @ptrCast(@alignCast(dst_dyn.value.gpu_buffer_type));
-    const w: usize = @intCast(@max(1, w_dyn.value.i64_type));
-    const h: usize = @intCast(@max(1, h_dyn.value.i64_type));
+    const w: usize = @intCast(@min(@as(i64, 65536), @max(1, w_dyn.value.i64_type)));
+    const h: usize = @intCast(@min(@as(i64, 65536), @max(1, h_dyn.value.i64_type)));
 
     for (0..h) |y| {
         for (0..w) |x| {
             const linear_idx = y * w + x;
-            if (linear_idx >= dst.size) continue;
+            if (linear_idx >= @min(dst.size, dst.data.len)) continue;
+            if (x > 0xFFFF or y > 0xFFFF) continue;
             const morton_idx: usize = @intCast(part1By1(@intCast(x)) | (part1By1(@intCast(y)) << 1));
-            if (morton_idx < src.size) {
+            if (morton_idx < @min(src.size, src.data.len)) {
                 dst.data[linear_idx] = src.data[morton_idx];
             }
         }
@@ -141,12 +143,15 @@ pub fn aos_to_soa(src_dyn: Dynamic, dst_dyn: Dynamic, count_dyn: Dynamic, channe
     const dst: *GpuBuffer = @ptrCast(@alignCast(dst_dyn.value.gpu_buffer_type));
     const count: usize = @intCast(@max(1, count_dyn.value.i64_type));
     const channels: usize = @intCast(@max(1, channels_dyn.value.i64_type));
+    _ = std.math.mul(usize, count, channels) catch return error.Overflow;
+    const src_lim = @min(src.size, src.data.len);
+    const dst_lim = @min(dst.size, dst.data.len);
 
     for (0..count) |elem| {
         for (0..channels) |ch| {
             const aos_idx = elem * channels + ch;
             const soa_idx = ch * count + elem;
-            if (aos_idx < src.size and soa_idx < dst.size) {
+            if (aos_idx < src_lim and soa_idx < dst_lim) {
                 dst.data[soa_idx] = src.data[aos_idx];
             }
         }
@@ -163,12 +168,15 @@ pub fn soa_to_aos(src_dyn: Dynamic, dst_dyn: Dynamic, count_dyn: Dynamic, channe
     const dst: *GpuBuffer = @ptrCast(@alignCast(dst_dyn.value.gpu_buffer_type));
     const count: usize = @intCast(@max(1, count_dyn.value.i64_type));
     const channels: usize = @intCast(@max(1, channels_dyn.value.i64_type));
+    _ = std.math.mul(usize, count, channels) catch return error.Overflow;
+    const src_lim = @min(src.size, src.data.len);
+    const dst_lim = @min(dst.size, dst.data.len);
 
     for (0..count) |elem| {
         for (0..channels) |ch| {
             const aos_idx = elem * channels + ch;
             const soa_idx = ch * count + elem;
-            if (aos_idx < dst.size and soa_idx < src.size) {
+            if (aos_idx < dst_lim and soa_idx < src_lim) {
                 dst.data[aos_idx] = src.data[soa_idx];
             }
         }

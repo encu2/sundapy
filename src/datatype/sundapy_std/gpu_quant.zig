@@ -169,24 +169,36 @@ pub const Int8Params = struct {
 
 pub fn compute_int8_params(slice: []const f32) Int8Params {
     if (slice.len == 0) return .{ .scale = 1.0, .zero_point = 0 };
-    var min_val: f32 = slice[0];
-    var max_val: f32 = slice[0];
+    var min_val: f32 = if (std.math.isFinite(slice[0])) slice[0] else 0.0;
+    var max_val: f32 = min_val;
+    var initialized = std.math.isFinite(slice[0]);
     for (slice[1..]) |v| {
+        if (!std.math.isFinite(v)) continue;
+        if (!initialized) {
+            min_val = v;
+            max_val = v;
+            initialized = true;
+            continue;
+        }
         if (v < min_val) min_val = v;
         if (v > max_val) max_val = v;
     }
+    if (!initialized) return .{ .scale = 1.0, .zero_point = 0 };
     const range = max_val - min_val;
-    if (range < 1e-7) return .{ .scale = 1.0, .zero_point = 0 };
+    if (!std.math.isFinite(range) or range < 1e-7) return .{ .scale = 1.0, .zero_point = 0 };
     const scale = range / 255.0;
-    const zp_f = -min_val / scale - 128.0;
-    const zp: i8 = @intCast(std.math.clamp(@as(i64, @intFromFloat(@round(zp_f))), -128, 127));
+    const zp_f = @round(-min_val / scale - 128.0);
+    if (!std.math.isFinite(zp_f)) return .{ .scale = scale, .zero_point = 0 };
+    const clamped = std.math.clamp(zp_f, -128.0, 127.0);
+    const zp: i8 = @intFromFloat(clamped);
     return .{ .scale = scale, .zero_point = zp };
 }
 
 pub inline fn quantize_int8(val: f32, scale: f32, zero_point: i8) i8 {
-    if (scale <= 1e-9) return 0;
+    if (!std.math.isFinite(val) or !std.math.isFinite(scale) or scale <= 1e-9) return 0;
     const scaled = @round(val / scale) + @as(f32, @floatFromInt(zero_point));
-    return @intCast(std.math.clamp(@as(i64, @intFromFloat(scaled)), -128, 127));
+    if (!std.math.isFinite(scaled)) return 0;
+    return @intFromFloat(std.math.clamp(scaled, -128.0, 127.0));
 }
 
 pub inline fn dequantize_int8(q: i8, scale: f32, zero_point: i8) f32 {
@@ -196,63 +208,65 @@ pub inline fn dequantize_int8(q: i8, scale: f32, zero_point: i8) f32 {
 // --- Vector Batch Encoders / Decoders ---
 
 pub fn quantize_slice_f16(src: []const f32, dst: []u8) void {
-    const out: [*]u16 = @ptrCast(@alignCast(dst.ptr));
-    for (src, 0..) |v, i| {
-        out[i] = f32_to_f16(v);
+    const n = @min(src.len, dst.len / 2);
+    for (0..n) |i| {
+        std.mem.writeInt(u16, dst[i * 2 ..][0..2], f32_to_f16(src[i]), .little);
     }
 }
 
 pub fn dequantize_slice_f16(src: []const u8, dst: []f32) void {
-    const in: [*]const u16 = @ptrCast(@alignCast(src.ptr));
-    for (dst, 0..) |*out, i| {
-        out.* = f16_to_f32(in[i]);
+    const n = @min(src.len / 2, dst.len);
+    for (0..n) |i| {
+        dst[i] = f16_to_f32(std.mem.readInt(u16, src[i * 2 ..][0..2], .little));
     }
 }
 
 pub fn quantize_slice_bf16(src: []const f32, dst: []u8) void {
-    const out: [*]u16 = @ptrCast(@alignCast(dst.ptr));
-    for (src, 0..) |v, i| {
-        out[i] = f32_to_bf16(v);
+    const n = @min(src.len, dst.len / 2);
+    for (0..n) |i| {
+        std.mem.writeInt(u16, dst[i * 2 ..][0..2], f32_to_bf16(src[i]), .little);
     }
 }
 
 pub fn dequantize_slice_bf16(src: []const u8, dst: []f32) void {
-    const in: [*]const u16 = @ptrCast(@alignCast(src.ptr));
-    for (dst, 0..) |*out, i| {
-        out.* = bf16_to_f32(in[i]);
+    const n = @min(src.len / 2, dst.len);
+    for (0..n) |i| {
+        dst[i] = bf16_to_f32(std.mem.readInt(u16, src[i * 2 ..][0..2], .little));
     }
 }
 
 pub fn quantize_slice_int8(src: []const f32, dst: []u8, scale: f32, zero_point: i8) void {
-    const out: [*]i8 = @ptrCast(dst.ptr);
-    for (src, 0..) |v, i| {
-        out[i] = quantize_int8(v, scale, zero_point);
+    const n = @min(src.len, dst.len);
+    for (0..n) |i| {
+        dst[i] = @bitCast(quantize_int8(src[i], scale, zero_point));
     }
 }
 
 pub fn dequantize_slice_int8(src: []const u8, dst: []f32, scale: f32, zero_point: i8) void {
-    const in: [*]const i8 = @ptrCast(src.ptr);
-    for (dst, 0..) |*out, i| {
-        out.* = dequantize_int8(in[i], scale, zero_point);
+    const n = @min(src.len, dst.len);
+    for (0..n) |i| {
+        dst[i] = dequantize_int8(@bitCast(src[i]), scale, zero_point);
     }
 }
 
 pub fn quantize_slice_fp8(src: []const f32, dst: []u8, is_e4m3: bool) void {
+    const n = @min(src.len, dst.len);
     if (is_e4m3) {
-        for (src, 0..) |v, i| {
-            dst[i] = f32_to_fp8_e4m3(v);
+        for (0..n) |i| {
+            dst[i] = f32_to_fp8_e4m3(src[i]);
         }
     } else {
-        for (src, 0..) |v, i| {
-            dst[i] = f32_to_fp8_e5m2(v);
+        for (0..n) |i| {
+            dst[i] = f32_to_fp8_e5m2(src[i]);
         }
     }
 }
 
 pub fn dequantize_slice_fp8(src: []const u8, dst: []f32, is_e4m3: bool) void {
+    const n = @min(src.len, dst.len);
     if (is_e4m3) {
-        for (dst, 0..) |*out, i| {
-            out.* = fp8_e4m3_to_f32(src[i]);
+        for (0..n) |i| {
+            dst[i] = fp8_e4m3_to_f32(src[i]);
         }
     } else {
         for (dst, 0..) |*out, i| {

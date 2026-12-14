@@ -42,7 +42,7 @@ pub fn dumps(obj: anytype) anyerror!Dynamic {
 pub fn dumps_indent(obj: anytype, indent_arg: anytype) anyerror!Dynamic {
     const dyn_obj = Dynamic.fromAny(obj);
     const ind_dyn = Dynamic.fromAny(indent_arg);
-    const indent_spaces: usize = if (ind_dyn.value == .i64_type) @intCast(@max(0, ind_dyn.value.i64_type)) else 0;
+    const indent_spaces: usize = if (ind_dyn.value == .i64_type) @intCast(@min(@max(0, ind_dyn.value.i64_type), 64)) else 0;
 
     const alloc = std.heap.c_allocator;
     var list = std.ArrayList(u8).empty;

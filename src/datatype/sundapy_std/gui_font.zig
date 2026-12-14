@@ -120,7 +120,7 @@ pub var custom_glyphs: [32]u64 = [_]u64{
     0x000000183C7E0000, // 5: Arrow Up
     0x00003C3C3C3C0000, // 6: Square bullet
     0x00183C7E7E3C1800, // 7: Circle bullet
-} ++ ([_]u64{0} ** 24);
+} ++ @as([24]u64, @splat(0));
 
 pub fn registerCustomGlyph(index: u5, glyph: u64) void {
     custom_glyphs[index] = glyph;
@@ -190,7 +190,9 @@ pub fn draw_text_fast(
     g: f32,
     b: f32,
 ) void {
-    draw_text_clipped(buf, w, h, str, @intCast(x), @intCast(y), scale, r, g, b, null);
+    const xi: i32 = @intCast(@min(x, @as(usize, std.math.maxInt(i32))));
+    const yi: i32 = @intCast(@min(y, @as(usize, std.math.maxInt(i32))));
+    draw_text_clipped(buf, w, h, str, xi, yi, scale, r, g, b, null);
 }
 
 pub fn draw_text_clipped(
@@ -206,15 +208,19 @@ pub fn draw_text_clipped(
     b: f32,
     clip: ?ClipRect,
 ) void {
-    const sc = @max(1, scale);
+    const sc = @min(@max(1, scale), 256);
     const char_step: i32 = @intCast(8 * sc);
-    const screen_clip = ClipRect.init(0, 0, @intCast(w), @intCast(h));
+    const sw: i32 = @intCast(@min(w, @as(usize, std.math.maxInt(i32))));
+    const sh: i32 = @intCast(@min(h, @as(usize, std.math.maxInt(i32))));
+    const screen_clip = ClipRect.init(0, 0, sw, sh);
     const effective_clip = if (clip) |c| c.intersect(screen_clip) orelse return else screen_clip;
+    if (@as(i64, y) + char_step <= effective_clip.y or y >= effective_clip.bottom()) return;
 
     for (str, 0..) |ch, i| {
-        const char_x = x + @as(i32, @intCast(i)) * char_step;
-        if (char_x + char_step <= effective_clip.x or char_x >= effective_clip.right()) continue;
-        if (y + char_step <= effective_clip.y or y >= effective_clip.bottom()) continue;
+        const char_x64 = @as(i64, x) + (@as(i64, @intCast(@min(i, 65536))) * @as(i64, char_step));
+        if (char_x64 >= effective_clip.right()) break;
+        if (char_x64 + char_step <= effective_clip.x) continue;
+        const char_x: i32 = @intCast(char_x64);
 
         const glyph = getPackedGlyph(ch);
         if (glyph == 0) continue;
@@ -269,12 +275,12 @@ pub fn draw_text(
 ) anyerror!Dynamic {
     if (buf_dyn.value != .gpu_buffer_type or str_dyn.value != .str_type) return Dynamic.initNone();
     const buf: *GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
-    const w: usize = if (w_dyn.value == .i64_type) @intCast(w_dyn.value.i64_type) else 256;
-    const h: usize = if (h_dyn.value == .i64_type) @intCast(h_dyn.value.i64_type) else 240;
+    const w: usize = if (w_dyn.value == .i64_type) @intCast(std.math.clamp(w_dyn.value.i64_type, 1, 16384)) else 256;
+    const h: usize = if (h_dyn.value == .i64_type) @intCast(std.math.clamp(h_dyn.value.i64_type, 1, 16384)) else 240;
     const s = str_dyn.value.str_type;
-    const x: i32 = if (x_dyn.value == .i64_type) @intCast(x_dyn.value.i64_type) else 0;
-    const y: i32 = if (y_dyn.value == .i64_type) @intCast(y_dyn.value.i64_type) else 0;
-    const sc: usize = if (scale_dyn.value == .i64_type) @intCast(@max(1, scale_dyn.value.i64_type)) else 1;
+    const x: i32 = if (x_dyn.value == .i64_type) @intCast(std.math.clamp(x_dyn.value.i64_type, std.math.minInt(i32), std.math.maxInt(i32))) else 0;
+    const y: i32 = if (y_dyn.value == .i64_type) @intCast(std.math.clamp(y_dyn.value.i64_type, std.math.minInt(i32), std.math.maxInt(i32))) else 0;
+    const sc: usize = if (scale_dyn.value == .i64_type) @intCast(std.math.clamp(scale_dyn.value.i64_type, 1, 256)) else 1;
     const r: f32 = if (r_dyn.value == .float_type) @floatCast(r_dyn.value.float_type) else 255.0;
     const g: f32 = if (g_dyn.value == .float_type) @floatCast(g_dyn.value.float_type) else 255.0;
     const b: f32 = if (b_dyn.value == .float_type) @floatCast(b_dyn.value.float_type) else 255.0;

@@ -8,10 +8,14 @@ pub const GpuBuffer = gpu_types.GpuBuffer;
 // SundaPy GUI Engine - 2D Drawing Primitives & Surface Operations
 // ============================================================================
 
+inline fn clampDim(v: i64) usize {
+    return @intCast(std.math.clamp(v, 1, 16384));
+}
+
 pub fn create_surface(w_dyn: Dynamic, h_dyn: Dynamic) anyerror!Dynamic {
-    const w: usize = if (w_dyn.value == .i64_type) @intCast(@max(1, w_dyn.value.i64_type)) else 256;
-    const h: usize = if (h_dyn.value == .i64_type) @intCast(@max(1, h_dyn.value.i64_type)) else 240;
-    const total_pixels = w * h * 3;
+    const w: usize = if (w_dyn.value == .i64_type) clampDim(w_dyn.value.i64_type) else 256;
+    const h: usize = if (h_dyn.value == .i64_type) clampDim(h_dyn.value.i64_type) else 240;
+    const total_pixels = (try std.math.mul(usize, w, h)) * 3;
     const total_dyn = Dynamic.initInt(@intCast(total_pixels));
     return @import("gpu.zig").alloc(total_dyn);
 }
@@ -67,10 +71,10 @@ pub fn draw_pixel(
 ) anyerror!Dynamic {
     if (buf_dyn.value != .gpu_buffer_type) return Dynamic.initNone();
     const buf: *GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
-    const w: usize = if (w_dyn.value == .i64_type) @intCast(w_dyn.value.i64_type) else 1920;
-    const h: usize = if (h_dyn.value == .i64_type) @intCast(h_dyn.value.i64_type) else 1080;
-    const x: i64 = if (x_dyn.value == .i64_type) x_dyn.value.i64_type else if (x_dyn.value == .float_type) @as(i64, @intFromFloat(x_dyn.value.float_type)) else 0;
-    const y: i64 = if (y_dyn.value == .i64_type) y_dyn.value.i64_type else if (y_dyn.value == .float_type) @as(i64, @intFromFloat(y_dyn.value.float_type)) else 0;
+    const w: usize = if (w_dyn.value == .i64_type) clampDim(w_dyn.value.i64_type) else 1920;
+    const h: usize = if (h_dyn.value == .i64_type) clampDim(h_dyn.value.i64_type) else 1080;
+    const x: i64 = if (x_dyn.value == .i64_type) x_dyn.value.i64_type else if (x_dyn.value == .float_type and std.math.isFinite(x_dyn.value.float_type)) @intFromFloat(std.math.clamp(x_dyn.value.float_type, -1e9, 1e9)) else 0;
+    const y: i64 = if (y_dyn.value == .i64_type) y_dyn.value.i64_type else if (y_dyn.value == .float_type and std.math.isFinite(y_dyn.value.float_type)) @intFromFloat(std.math.clamp(y_dyn.value.float_type, -1e9, 1e9)) else 0;
     const r: f32 = if (r_dyn.value == .float_type) @floatCast(r_dyn.value.float_type) else if (r_dyn.value == .i64_type) @floatFromInt(r_dyn.value.i64_type) else 255.0;
     const g: f32 = if (g_dyn.value == .float_type) @floatCast(g_dyn.value.float_type) else if (g_dyn.value == .i64_type) @floatFromInt(g_dyn.value.i64_type) else 255.0;
     const b: f32 = if (b_dyn.value == .float_type) @floatCast(b_dyn.value.float_type) else if (b_dyn.value == .i64_type) @floatFromInt(b_dyn.value.i64_type) else 255.0;
@@ -101,8 +105,8 @@ pub fn draw_rect(
 ) anyerror!Dynamic {
     if (buf_dyn.value != .gpu_buffer_type) return Dynamic.initNone();
     const buf: *GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
-    const w: usize = if (w_dyn.value == .i64_type) @intCast(w_dyn.value.i64_type) else 256;
-    const h: usize = if (h_dyn.value == .i64_type) @intCast(h_dyn.value.i64_type) else 240;
+    const w: usize = if (w_dyn.value == .i64_type) clampDim(w_dyn.value.i64_type) else 256;
+    const h: usize = if (h_dyn.value == .i64_type) clampDim(h_dyn.value.i64_type) else 240;
     const rx = if (x_dyn.value == .i64_type) x_dyn.value.i64_type else 0;
     const ry = if (y_dyn.value == .i64_type) y_dyn.value.i64_type else 0;
     const rw = if (rw_dyn.value == .i64_type) rw_dyn.value.i64_type else 16;
@@ -138,16 +142,20 @@ pub fn draw_rect(
                 }
             }
         }
-    } else {
-        var px = rx;
-        while (px < rx + rw) : (px += 1) {
+    } else if (rw > 0 and rh > 0) {
+        const x0 = @max(0, rx);
+        const x1 = @min(@as(i64, @intCast(w)), rx +| rw);
+        const y0 = @max(0, ry);
+        const y1 = @min(@as(i64, @intCast(h)), ry +| rh);
+        var px = x0;
+        while (px < x1) : (px += 1) {
             draw_pixel_fast(buf, w, h, px, ry, r, g, b);
-            draw_pixel_fast(buf, w, h, px, ry + rh - 1, r, g, b);
+            draw_pixel_fast(buf, w, h, px, ry +| rh - 1, r, g, b);
         }
-        var py = ry;
-        while (py < ry + rh) : (py += 1) {
+        var py = y0;
+        while (py < y1) : (py += 1) {
             draw_pixel_fast(buf, w, h, rx, py, r, g, b);
-            draw_pixel_fast(buf, w, h, rx + rw - 1, py, r, g, b);
+            draw_pixel_fast(buf, w, h, rx +| rw - 1, py, r, g, b);
         }
     }
     return Dynamic.initNone();
@@ -167,8 +175,8 @@ pub fn draw_line(
 ) anyerror!Dynamic {
     if (buf_dyn.value != .gpu_buffer_type) return Dynamic.initNone();
     const buf: *GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
-    const w: usize = if (w_dyn.value == .i64_type) @intCast(w_dyn.value.i64_type) else 256;
-    const h: usize = if (h_dyn.value == .i64_type) @intCast(h_dyn.value.i64_type) else 240;
+    const w: usize = if (w_dyn.value == .i64_type) clampDim(w_dyn.value.i64_type) else 256;
+    const h: usize = if (h_dyn.value == .i64_type) clampDim(h_dyn.value.i64_type) else 240;
     var x0 = if (x0_dyn.value == .i64_type) x0_dyn.value.i64_type else 0;
     var y0 = if (y0_dyn.value == .i64_type) y0_dyn.value.i64_type else 0;
     const x1 = if (x1_dyn.value == .i64_type) x1_dyn.value.i64_type else 0;
@@ -177,23 +185,25 @@ pub fn draw_line(
     const g: f32 = if (g_dyn.value == .float_type) @floatCast(g_dyn.value.float_type) else 255.0;
     const b: f32 = if (b_dyn.value == .float_type) @floatCast(b_dyn.value.float_type) else 255.0;
 
-    const dx = @abs(x1 - x0);
-    const dy = -@as(i64, @intCast(@abs(y1 - y0)));
+    const dx: i128 = @intCast(@abs(@as(i128, x1) - @as(i128, x0)));
+    const dy: i128 = -@as(i128, @intCast(@abs(@as(i128, y1) - @as(i128, y0))));
     const sx: i64 = if (x0 < x1) 1 else -1;
     const sy: i64 = if (y0 < y1) 1 else -1;
-    var err = @as(i64, @intCast(dx)) + dy;
+    var err: i128 = dx + dy;
+    var steps: usize = 0;
+    const max_steps: usize = (w + h) * 4 + 65536;
 
-    while (true) {
+    while (steps < max_steps) : (steps += 1) {
         draw_pixel_fast(buf, w, h, x0, y0, r, g, b);
         if (x0 == x1 and y0 == y1) break;
         const e2 = 2 * err;
         if (e2 >= dy) {
             err += dy;
-            x0 += sx;
+            x0 +|= sx;
         }
-        if (e2 <= @as(i64, @intCast(dx))) {
-            err += @as(i64, @intCast(dx));
-            y0 += sy;
+        if (e2 <= dx) {
+            err += dx;
+            y0 +|= sy;
         }
     }
     return Dynamic.initNone();
@@ -213,24 +223,26 @@ pub fn draw_circle(
 ) anyerror!Dynamic {
     if (buf_dyn.value != .gpu_buffer_type) return Dynamic.initNone();
     const buf: *GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
-    const w: usize = if (w_dyn.value == .i64_type) @intCast(w_dyn.value.i64_type) else 256;
-    const h: usize = if (h_dyn.value == .i64_type) @intCast(h_dyn.value.i64_type) else 240;
+    const w: usize = if (w_dyn.value == .i64_type) clampDim(w_dyn.value.i64_type) else 256;
+    const h: usize = if (h_dyn.value == .i64_type) clampDim(h_dyn.value.i64_type) else 240;
     const cx = if (cx_dyn.value == .i64_type) cx_dyn.value.i64_type else 0;
     const cy = if (cy_dyn.value == .i64_type) cy_dyn.value.i64_type else 0;
-    const rad = if (radius_dyn.value == .i64_type) radius_dyn.value.i64_type else 10;
+    const rad = if (radius_dyn.value == .i64_type) std.math.clamp(radius_dyn.value.i64_type, 0, 16384) else 10;
     const r: f32 = if (r_dyn.value == .float_type) @floatCast(r_dyn.value.float_type) else 255.0;
     const g: f32 = if (g_dyn.value == .float_type) @floatCast(g_dyn.value.float_type) else 255.0;
     const b: f32 = if (b_dyn.value == .float_type) @floatCast(b_dyn.value.float_type) else 255.0;
     const fill = if (fill_dyn.value == .bool_type) fill_dyn.value.bool_type else true;
 
     if (fill) {
-        var dy = -rad;
-        while (dy <= rad) : (dy += 1) {
-            var dx = -rad;
-            while (dx <= rad) : (dx += 1) {
-                if (dx * dx + dy * dy <= rad * rad) {
-                    draw_pixel_fast(buf, w, h, cx + dx, cy + dy, r, g, b);
-                }
+        const y0 = @max(-rad, -cy);
+        const y1 = @min(rad, @as(i64, @intCast(h)) - 1 - cy);
+        const x0 = @max(-rad, -cx);
+        const x1 = @min(rad, @as(i64, @intCast(w)) - 1 - cx);
+        var dy = y0;
+        while (dy <= y1) : (dy += 1) {
+            var dx = x0;
+            while (dx <= x1) : (dx += 1) {
+                if (dx * dx + dy * dy <= rad * rad) draw_pixel_fast(buf, w, h, cx + dx, cy + dy, r, g, b);
             }
         }
     } else {
@@ -259,24 +271,16 @@ pub fn draw_circle(
 }
 
 pub fn blit_surface(
-    dst_dyn: Dynamic,
-    dst_w_dyn: Dynamic,
-    dst_h_dyn: Dynamic,
-    src_dyn: Dynamic,
-    src_w_dyn: Dynamic,
-    src_h_dyn: Dynamic,
-    dx_dyn: Dynamic,
-    dy_dyn: Dynamic,
-    colorkey_dyn: Dynamic,
-    alpha_dyn: Dynamic,
+    dst_dyn: Dynamic, dst_w_dyn: Dynamic, dst_h_dyn: Dynamic, src_dyn: Dynamic, src_w_dyn: Dynamic,
+    src_h_dyn: Dynamic, dx_dyn: Dynamic, dy_dyn: Dynamic, colorkey_dyn: Dynamic, alpha_dyn: Dynamic,
 ) anyerror!Dynamic {
     if (dst_dyn.value != .gpu_buffer_type or src_dyn.value != .gpu_buffer_type) return Dynamic.initNone();
     const dst: *GpuBuffer = @ptrCast(@alignCast(dst_dyn.value.gpu_buffer_type));
     const src: *GpuBuffer = @ptrCast(@alignCast(src_dyn.value.gpu_buffer_type));
-    const dw: usize = if (dst_w_dyn.value == .i64_type) @intCast(dst_w_dyn.value.i64_type) else 256;
-    const dh: usize = if (dst_h_dyn.value == .i64_type) @intCast(dst_h_dyn.value.i64_type) else 240;
-    const sw: usize = if (src_w_dyn.value == .i64_type) @intCast(src_w_dyn.value.i64_type) else 16;
-    const sh: usize = if (src_h_dyn.value == .i64_type) @intCast(src_h_dyn.value.i64_type) else 16;
+    const dw: usize = if (dst_w_dyn.value == .i64_type) clampDim(dst_w_dyn.value.i64_type) else 256;
+    const dh: usize = if (dst_h_dyn.value == .i64_type) clampDim(dst_h_dyn.value.i64_type) else 240;
+    const sw: usize = if (src_w_dyn.value == .i64_type) clampDim(src_w_dyn.value.i64_type) else 16;
+    const sh: usize = if (src_h_dyn.value == .i64_type) clampDim(src_h_dyn.value.i64_type) else 16;
     const dx = if (dx_dyn.value == .i64_type) dx_dyn.value.i64_type else 0;
     const dy = if (dy_dyn.value == .i64_type) dy_dyn.value.i64_type else 0;
     const alpha: f32 = if (alpha_dyn.value == .float_type) @floatCast(alpha_dyn.value.float_type) else 1.0;
@@ -341,7 +345,9 @@ pub fn rgb_to_bgr(src_dyn: Dynamic, dst_dyn: Dynamic, count_dyn: Dynamic) anyerr
     if (src_dyn.value != .gpu_buffer_type or dst_dyn.value != .gpu_buffer_type) return Dynamic.initNone();
     const src: *GpuBuffer = @ptrCast(@alignCast(src_dyn.value.gpu_buffer_type));
     const dst: *GpuBuffer = @ptrCast(@alignCast(dst_dyn.value.gpu_buffer_type));
-    const count: usize = if (count_dyn.value == .i64_type) @intCast(count_dyn.value.i64_type) else @min(src.data.len, dst.data.len) / 3;
+    const max_cnt = @min(src.data.len, dst.data.len) / 3;
+    const req: usize = if (count_dyn.value == .i64_type) @intCast(@max(0, count_dyn.value.i64_type)) else max_cnt;
+    const count: usize = @min(req, max_cnt);
 
     var i: usize = 0;
     while (i < count) : (i += 1) {
@@ -358,31 +364,27 @@ pub fn rgb_to_bgr(src_dyn: Dynamic, dst_dyn: Dynamic, count_dyn: Dynamic) anyerr
 }
 
 pub fn draw_rect_slice(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) anyerror!Dynamic {
-    _ = alloc;
-    _ = kwargs;
+    _ = .{ alloc, kwargs };
     if (args.len < 10) return Dynamic.initNone();
     const fill = if (args.len > 10) args[10] else Dynamic.initBool(true);
     return draw_rect(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9], fill);
 }
 
 pub fn draw_line_slice(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) anyerror!Dynamic {
-    _ = alloc;
-    _ = kwargs;
+    _ = .{ alloc, kwargs };
     if (args.len < 10) return Dynamic.initNone();
     return draw_line(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9]);
 }
 
 pub fn draw_circle_slice(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) anyerror!Dynamic {
-    _ = alloc;
-    _ = kwargs;
+    _ = .{ alloc, kwargs };
     if (args.len < 9) return Dynamic.initNone();
     const fill = if (args.len > 9) args[9] else Dynamic.initBool(true);
     return draw_circle(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], fill);
 }
 
 pub fn blit_surface_slice(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) anyerror!Dynamic {
-    _ = alloc;
-    _ = kwargs;
+    _ = .{ alloc, kwargs };
     if (args.len < 8) return Dynamic.initNone();
     const ckey = if (args.len > 8) args[8] else Dynamic.initNone();
     const alpha = if (args.len > 9) args[9] else Dynamic.initFloat(1.0);

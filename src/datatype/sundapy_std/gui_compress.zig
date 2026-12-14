@@ -9,11 +9,11 @@ const fpc = @import("gpu_codec_fpc.zig");
 const builtin = @import("builtin");
 
 fn get_time_ns() i64 {
-    if (builtin.os.tag == .linux) {
+    if (builtin.target.os.tag == .linux) {
         var ts: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
         return @as(i64, ts.sec) * 1_000_000_000 + @as(i64, ts.nsec);
-    } else if (builtin.os.tag == .windows) {
+    } else if (builtin.target.os.tag == .windows) {
         return @as(i64, @intCast(std.os.windows.QueryPerformanceCounter() catch 0));
     } else {
         return 1_000_000;
@@ -64,9 +64,9 @@ pub fn compressSurfaceRle(allocator: std.mem.Allocator, data: []const f32) ![]u8
         std.mem.writeInt(u16, &len_bytes, @intCast(run_len), .little);
         try out.appendSlice(allocator, &len_bytes);
 
-        const ru: u8 = @intFromFloat(std.math.clamp(r, 0.0, 255.0));
-        const gu: u8 = @intFromFloat(std.math.clamp(g, 0.0, 255.0));
-        const bu: u8 = @intFromFloat(std.math.clamp(b, 0.0, 255.0));
+        const ru: u8 = if (std.math.isFinite(r)) @intFromFloat(std.math.clamp(r, 0.0, 255.0)) else 0;
+        const gu: u8 = if (std.math.isFinite(g)) @intFromFloat(std.math.clamp(g, 0.0, 255.0)) else 0;
+        const bu: u8 = if (std.math.isFinite(b)) @intFromFloat(std.math.clamp(b, 0.0, 255.0)) else 0;
         try out.append(allocator, ru);
         try out.append(allocator, gu);
         try out.append(allocator, bu);
@@ -122,7 +122,10 @@ pub fn compressSurface(allocator: std.mem.Allocator, surface_dyn: Dynamic, codec
     else
         0.0;
 
-    const obj = try allocator.create(CompressedSurfaceObj);
+    const obj = allocator.create(CompressedSurfaceObj) catch |e| {
+        allocator.free(comp_payload);
+        return e;
+    };
     obj.* = .{
         .allocator = allocator,
         .codec = codec_str,
@@ -131,6 +134,7 @@ pub fn compressSurface(allocator: std.mem.Allocator, surface_dyn: Dynamic, codec
         .compressed_bytes = comp_payload,
         .ratio = ratio,
     };
+    errdefer obj.deinit();
 
     var dict = Dynamic.initDict(allocator);
     try dict.value.dict_type.put(Dynamic.initStr("codec"), Dynamic.initStr(codec_str));
@@ -146,15 +150,19 @@ pub fn decompressSurface(allocator: std.mem.Allocator, comp_dyn: Dynamic, out_dy
     if (comp_dyn.value != .dict_type) return error.TypeError;
     const handle_dyn = comp_dyn.value.dict_type.get(Dynamic.initStr("handle")) orelse return error.InvalidData;
     if (handle_dyn.value != .i64_type) return error.TypeError;
+    if (handle_dyn.value.i64_type <= 0) return error.InvalidData;
 
     const obj: *CompressedSurfaceObj = @ptrFromInt(@as(usize, @intCast(handle_dyn.value.i64_type)));
 
+    var owned_out: bool = false;
     var out_buf: *GpuBuffer = undefined;
     if (out_dyn != null and out_dyn.?.value == .gpu_buffer_type) {
         out_buf = @ptrCast(@alignCast(out_dyn.?.value.gpu_buffer_type));
     } else {
         out_buf = try GpuBuffer.init(allocator, obj.original_size);
+        owned_out = true;
     }
+    errdefer if (owned_out) out_buf.deinit();
 
     if (std.mem.eql(u8, obj.codec, "fpc")) {
         try fpc.decompressInto(obj.compressed_bytes, out_buf.data);

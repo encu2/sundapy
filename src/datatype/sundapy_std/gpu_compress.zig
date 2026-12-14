@@ -96,11 +96,13 @@ pub fn decompressDataInto(codec: CodecType, comp_bytes: []const u8, out_data: []
         .sparse => {
             @memset(out_data, 0.0);
             if (comp_bytes.len >= 24) {
-                const cols: usize = @intCast(std.mem.readInt(u64, comp_bytes[8..16], .little));
-                const nnz: usize = @intCast(std.mem.readInt(u64, comp_bytes[16..24], .little));
-                const words_per_row = (cols + 63) / 64;
-                const bm_len = words_per_row * 8;
-                if (24 + bm_len + nnz * 4 <= comp_bytes.len) {
+                const cols = std.math.cast(usize, std.mem.readInt(u64, comp_bytes[8..16], .little)) orelse return error.InvalidData;
+                const nnz = std.math.cast(usize, std.mem.readInt(u64, comp_bytes[16..24], .little)) orelse return error.InvalidData;
+                const words_per_row = if (cols == 0) 0 else ((cols - 1) / 64) + 1;
+                const bm_len = std.math.mul(usize, words_per_row, 8) catch return error.InvalidData;
+                const val_bytes_len = std.math.mul(usize, nnz, 4) catch return error.InvalidData;
+                const total_req = std.math.add(usize, 24, std.math.add(usize, bm_len, val_bytes_len) catch return error.InvalidData) catch return error.InvalidData;
+                if (total_req <= comp_bytes.len) {
                     var v_idx: usize = 0;
                     for (0..words_per_row) |w| {
                         var mask = std.mem.readInt(u64, comp_bytes[24 + w * 8 .. 32 + w * 8][0..8], .little);
@@ -144,8 +146,9 @@ pub fn compress(buf_dyn: Dynamic, codec_dyn: ?Dynamic) anyerror!Dynamic {
     }
 
     const compressed_payload = try compressData(std.heap.c_allocator, buf.data, c_type);
-    const comp_obj = try CompressedBuffer.init(std.heap.c_allocator, c_type, buf.size, compressed_payload);
-    budget.recordCompression(buf.size * @sizeOf(f32), compressed_payload.len);
+    errdefer std.heap.c_allocator.free(compressed_payload);
+    const comp_obj = try CompressedBuffer.init(std.heap.c_allocator, c_type, buf.data.len, compressed_payload);
+    budget.recordCompression(buf.data.len * @sizeOf(f32), compressed_payload.len);
 
     return comp_obj.asDynamic();
 }
@@ -158,6 +161,7 @@ pub fn decompress(comp_dyn: Dynamic, out_dyn: ?Dynamic) anyerror!Dynamic {
     if (comp_dyn.value == .dict_type) {
         if (comp_dyn.value.dict_type.get(Dynamic.initStr("handle"))) |h_dyn| {
             if (h_dyn.value == .i64_type) {
+                if (h_dyn.value.i64_type <= 0) return error.InvalidData;
                 const ptr: usize = @intCast(h_dyn.value.i64_type);
                 const c_buf: *CompressedBuffer = @ptrFromInt(ptr);
                 codec = c_buf.codec;
@@ -169,12 +173,15 @@ pub fn decompress(comp_dyn: Dynamic, out_dyn: ?Dynamic) anyerror!Dynamic {
 
     if (orig_len == 0 and comp_bytes.len == 0) return error.InvalidData;
 
+    var owned_out: bool = false;
     var out_buf: *GpuBuffer = undefined;
     if (out_dyn != null and out_dyn.?.value == .gpu_buffer_type) {
         out_buf = @ptrCast(@alignCast(out_dyn.?.value.gpu_buffer_type));
     } else {
         out_buf = try GpuBuffer.init(std.heap.c_allocator, orig_len);
+        owned_out = true;
     }
+    errdefer if (owned_out) out_buf.deinit();
 
     try decompressDataInto(codec, comp_bytes, out_buf.data);
     budget.recordDecompression(orig_len * @sizeOf(f32), comp_bytes.len);
@@ -312,6 +319,7 @@ pub const benchmark_compression = bench.benchmark_compression;
 pub fn bufferCompressHook(buf: *GpuBuffer, codec_str: []const u8) anyerror!void {
     const c_type = CodecType.fromString(codec_str) orelse .fpc;
     const comp_bytes = try compressData(buf.allocator, buf.data, c_type);
+    errdefer if (buf.compression_info == null) buf.allocator.free(comp_bytes);
 
     if (buf.compression_info == null) {
         buf.compression_info = try buf.allocator.create(CompressionInfo);
@@ -324,7 +332,7 @@ pub fn bufferCompressHook(buf: *GpuBuffer, codec_str: []const u8) anyerror!void 
     }
     ci.raw_payload = comp_bytes;
     ci.compressed_bytes = comp_bytes.len;
-    ci.original_bytes = buf.size * buf.dtype.sizeOf();
+    ci.original_bytes = buf.data.len * @sizeOf(f32);
     ci.is_compressed = true;
     ci.scheme = c_type.name();
 

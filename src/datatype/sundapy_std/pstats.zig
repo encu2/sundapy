@@ -44,6 +44,7 @@ pub const Stats = struct {
         for (filenames) |fn_d| {
             if (fn_d.value == .str_type) {
                 const path = fn_d.value.str_type;
+                if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) continue;
                 const content = std.Io.Dir.cwd().readFileAlloc(io, path, self.alloc, @enumFromInt(1024 * 1024)) catch continue;
                 self.alloc.free(content);
                 self.entries.append(self.alloc, .{
@@ -111,7 +112,7 @@ pub const Stats = struct {
     }
 };
 
-var last_stats: ?*Stats = null;
+var last_stats: std.atomic.Value(?*Stats) = .init(null);
 
 fn resolveStats(args: []const Dynamic) ?*Stats {
     if (args.len > 0 and args[0].value == .dict_type) {
@@ -121,7 +122,7 @@ fn resolveStats(args: []const Dynamic) ?*Stats {
             }
         }
     }
-    return last_stats;
+    return last_stats.load(.acquire);
 }
 
 fn dyn_stats_add(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
@@ -165,10 +166,10 @@ fn dyn_stats_dump_stats(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic
 
 pub fn createStats(filenames: []const Dynamic) Dynamic {
     const alloc = std.heap.c_allocator;
-    const s = alloc.create(Stats) catch unreachable;
+    const s = alloc.create(Stats) catch return Dynamic.initNone();
     s.* = Stats.init(alloc);
     s.add(filenames);
-    last_stats = s;
+    last_stats.store(s, .release);
 
     var d = Dynamic.initDict(alloc);
     _ = d.dictSet(Dynamic.initStr("add"), Dynamic{ .value = .{ .func_type_slice = dyn_stats_add } }) catch {};

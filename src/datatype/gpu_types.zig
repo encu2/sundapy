@@ -55,28 +55,26 @@ pub const GpuDtype = enum {
 
     pub fn sizeOf(self: GpuDtype) usize {
         return switch (self) {
-            .f32 => 4,
-            .f64 => 8,
-            .i32 => 4,
-            .i64 => 8,
-            .u8, .int8, .fp8_e4m3, .fp8_e5m2, .fp4_e2m1 => 1,
+            .f32, .i32 => 4,
+            .f64, .i64 => 8,
             .f16, .bf16 => 2,
+            .u8, .int8, .fp8_e4m3, .fp8_e5m2, .fp4_e2m1 => 1,
         };
     }
 
     pub fn name(self: GpuDtype) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn pep3118Format(self: GpuDtype) [*:0]const u8 {
         return switch (self) {
-            .f32 => "f32",
-            .f64 => "f64",
-            .i32 => "i32",
-            .i64 => "i64",
-            .u8 => "u8",
-            .f16 => "f16",
-            .bf16 => "bf16",
-            .int8 => "int8",
-            .fp8_e4m3 => "fp8_e4m3",
-            .fp8_e5m2 => "fp8_e5m2",
-            .fp4_e2m1 => "fp4_e2m1",
+            .f32 => "f",
+            .f64 => "d",
+            .i32 => "i",
+            .i64 => "q",
+            .int8 => "b",
+            .f16 => "e",
+            else => "B",
         };
     }
 
@@ -132,6 +130,37 @@ pub const GpuBuffer = struct {
     sparse_vm_ptr: ?*anyopaque = null,
     graph_ptr: ?*anyopaque = null,
     slab_slot_ptr: ?*anyopaque = null,
+    device_id: i32 = 0,
+    buffer_export_count: u32 = 0,
+
+    pub const Pep3118View = struct {
+        buf: [*]u8,
+        len: usize,
+        itemsize: usize,
+        format: [*:0]const u8,
+        readonly: bool = false,
+        owner: *GpuBuffer,
+        pub fn release(self: *Pep3118View) void {
+            self.owner.releaseBufferProtocol();
+        }
+    };
+
+    pub fn hostByteSlice(self: *GpuBuffer) []u8 {
+        self.toHost();
+        const byte_len = @min(self.size * self.dtype.sizeOf(), self.data.len * @sizeOf(f32));
+        return @as([*]u8, @ptrCast(self.data.ptr))[0..byte_len];
+    }
+
+    pub fn acquireBufferProtocol(self: *GpuBuffer) Pep3118View {
+        const bytes = self.hostByteSlice();
+        self.buffer_export_count +|= 1;
+        return .{ .buf = bytes.ptr, .len = bytes.len, .itemsize = self.dtype.sizeOf(), .format = self.dtype.pep3118Format(), .owner = self };
+    }
+
+    pub fn releaseBufferProtocol(self: *GpuBuffer) void {
+        if (self.buffer_export_count > 0) self.buffer_export_count -= 1;
+        self.toDevice();
+    }
 
     pub fn init(allocator: std.mem.Allocator, size: usize) !*GpuBuffer {
         return initWithDtype(allocator, size, .f32);
@@ -194,19 +223,13 @@ pub const GpuBuffer = struct {
     }
 
     pub fn deinit(self: *GpuBuffer) void {
-        if (budget_unregister_fn) |bunreg| {
-            bunreg(self);
-        }
+        if (budget_unregister_fn) |bunreg| bunreg(self);
         if (self.is_sparse_vm and self.sparse_vm_ptr != null) {
-            if (buffer_sparse_deinit_fn) |sdeinit| {
-                sdeinit(self.sparse_vm_ptr.?);
-            }
+            if (buffer_sparse_deinit_fn) |sdeinit| sdeinit(self.sparse_vm_ptr.?);
             self.sparse_vm_ptr = null;
         }
         if (self.is_graph and self.graph_ptr != null) {
-            if (buffer_graph_deinit_fn) |gdeinit| {
-                gdeinit(self.graph_ptr.?);
-            }
+            if (buffer_graph_deinit_fn) |gdeinit| gdeinit(self.graph_ptr.?);
             self.graph_ptr = null;
         }
         if (buffer_free_fn) |free_fn| {
@@ -222,9 +245,7 @@ pub const GpuBuffer = struct {
             self.compression_info = null;
         }
         if (self.is_pinned) {
-            if (buffer_pinned_free_fn) |pfree| {
-                pfree(self.data.ptr);
-            }
+            if (buffer_pinned_free_fn) |pfree| pfree(self.data.ptr);
         } else if (self.is_suballocated) {
             if (buffer_slab_free_fn) |sfree| {
                 if (self.data.len > 0) sfree(@ptrCast(self.data.ptr));
@@ -301,6 +322,8 @@ pub fn bufferGetAttribute(ptr: *anyopaque, attr: []const u8) Dynamic {
     const buf: *GpuBuffer = @ptrCast(@alignCast(ptr));
     if (std.mem.eql(u8, attr, "size")) return Dynamic.initInt(@intCast(buf.size));
     if (std.mem.eql(u8, attr, "ndim")) return Dynamic.initInt(@intCast(buf.ndim));
+    if (std.mem.eql(u8, attr, "device_id")) return Dynamic.initInt(buf.device_id);
+    if (std.mem.eql(u8, attr, "buffer_exports")) return Dynamic.initInt(@intCast(buf.buffer_export_count));
     if (std.mem.eql(u8, attr, "dev_ptr") or std.mem.eql(u8, attr, "ptr")) return Dynamic.initInt(@intCast(buf.dev_ptr));
     if (std.mem.eql(u8, attr, "dtype")) return Dynamic.initStr(buf.dtype.name());
     if (std.mem.eql(u8, attr, "itemsize")) return Dynamic.initInt(@intCast(buf.dtype.sizeOf()));
@@ -361,29 +384,17 @@ pub fn setBufferAttribute(buf: *GpuBuffer, attr: []const u8, val: Dynamic) bool 
             return true;
         }
     } else if (std.mem.eql(u8, attr, "shape")) {
-        if (val.value == .list_type) {
-            const items = val.value.list_type.items.items;
-            buf.ndim = @min(4, items.len);
-            for (items, 0..) |item, i| {
-                if (i >= 4) break;
-                if (item.value == .i64_type) {
-                    buf.shape[i] = @intCast(@max(1, item.value.i64_type));
-                }
-            }
-            recalculateStrides(buf);
-            return true;
-        } else if (val.value == .tuple_type) {
-            const items = val.value.tuple_type.items;
-            buf.ndim = @min(4, items.len);
-            for (items, 0..) |item, i| {
-                if (i >= 4) break;
-                if (item.value == .i64_type) {
-                    buf.shape[i] = @intCast(@max(1, item.value.i64_type));
-                }
-            }
-            recalculateStrides(buf);
-            return true;
+        const items: []const Dynamic = switch (val.value) {
+            .list_type => |l| l.items.items,
+            .tuple_type => |t| t.items,
+            else => return false,
+        };
+        buf.ndim = @min(4, items.len);
+        for (items[0..buf.ndim], 0..) |item, i| {
+            if (item.value == .i64_type) buf.shape[i] = @intCast(@max(1, item.value.i64_type));
         }
+        recalculateStrides(buf);
+        return true;
     }
     return false;
 }

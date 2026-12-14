@@ -62,7 +62,7 @@ class _LinkDirective:
     #@link: raylib, m
     import raylib
     ```
-    Bekerja secara native dengan fitur **Direct C Header Import** (`@cImport`).
+    Bekerja secara native dengan fitur **Direct C Header Import** (`zig translate-c`).
     """
     pass
 

@@ -16,14 +16,27 @@ fn toI64(d: Dynamic) i64 {
     };
 }
 
+const sync = @import("datatype/dynamic/sync.zig");
 var cache_map: ?std.StringHashMap([]const []const u8) = null;
+var cache_lock: sync.Mutex = .{};
+
+fn lockCache() void {
+    cache_lock.lock();
+}
 
 fn getOrLoadLines(fn_str: []const u8) ?[]const []const u8 {
+    if (fn_str.len == 0 or std.mem.indexOfScalar(u8, fn_str, 0) != null) return null;
     const alloc = std.heap.c_allocator;
+
+    lockCache();
     if (cache_map == null) {
         cache_map = std.StringHashMap([]const []const u8).init(alloc);
     }
-    if (cache_map.?.get(fn_str)) |lines| return lines;
+    if (cache_map.?.get(fn_str)) |lines| {
+        cache_lock.unlock();
+        return lines;
+    }
+    cache_lock.unlock();
 
     var threaded = std.Io.Threaded.init(alloc, .{});
     defer threaded.deinit();
@@ -37,11 +50,31 @@ fn getOrLoadLines(fn_str: []const u8) ?[]const []const u8 {
     var it = std.mem.splitScalar(u8, trimmed, '\n');
     while (it.next()) |line| {
         const line_nl = std.fmt.allocPrint(alloc, "{s}\n", .{line}) catch continue;
-        list.append(alloc, line_nl) catch continue;
+        list.append(alloc, line_nl) catch {
+            alloc.free(line_nl);
+            continue;
+        };
     }
-    const owned = list.toOwnedSlice(alloc) catch return null;
+    const owned = list.toOwnedSlice(alloc) catch {
+        for (list.items) |l| alloc.free(l);
+        list.deinit(alloc);
+        return null;
+    };
+
+    lockCache();
+    defer cache_lock.unlock();
+    if (cache_map == null) {
+        cache_map = std.StringHashMap([]const []const u8).init(alloc);
+    }
+    if (cache_map.?.get(fn_str)) |existing| {
+        for (owned) |l| alloc.free(l);
+        alloc.free(owned);
+        return existing;
+    }
     const key_dup = alloc.dupe(u8, fn_str) catch return owned;
-    cache_map.?.put(key_dup, owned) catch {};
+    cache_map.?.put(key_dup, owned) catch {
+        alloc.free(key_dup);
+    };
     return owned;
 }
 
@@ -50,7 +83,7 @@ pub fn getline(filename_arg: anytype, lineno_arg: anytype) Dynamic {
     const target_line = toI64(Dynamic.fromAny(lineno_arg));
     if (target_line <= 0) return Dynamic.initStr("");
     const lines = getOrLoadLines(fn_str) orelse return Dynamic.initStr("");
-    const idx: usize = @intCast(target_line - 1);
+    const idx = std.math.cast(usize, target_line - 1) orelse return Dynamic.initStr("");
     if (idx >= lines.len) return Dynamic.initStr("");
     return Dynamic.initStr(lines[idx]);
 }
@@ -67,7 +100,16 @@ pub fn getlines(filename_arg: anytype) Dynamic {
 }
 
 pub fn clearcache() void {
+    const alloc = std.heap.c_allocator;
+    lockCache();
+    defer cache_lock.unlock();
     if (cache_map) |*m| {
+        var it = m.iterator();
+        while (it.next()) |entry| {
+            alloc.free(entry.key_ptr.*);
+            for (entry.value_ptr.*) |l| alloc.free(l);
+            alloc.free(entry.value_ptr.*);
+        }
         m.clearRetainingCapacity();
     }
 }

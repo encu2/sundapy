@@ -14,11 +14,11 @@ pub const BreakpointState = struct {
     hits: i64 = 0,
 };
 
-var bp_counter: i64 = 0;
+var bp_counter: std.atomic.Value(usize) = .init(0);
 
 pub fn Breakpoint(file_arg: anytype, line_arg: anytype) Dynamic {
     const alloc = std.heap.c_allocator;
-    bp_counter += 1;
+    const bp_num: i64 = @intCast(bp_counter.fetchAdd(1, .acq_rel) +% 1);
     const f_d = Dynamic.fromAny(file_arg);
     const fn_str: []const u8 = switch (f_d.value) {
         .str_type => |s| s,
@@ -28,7 +28,7 @@ pub fn Breakpoint(file_arg: anytype, line_arg: anytype) Dynamic {
     const line_num = Dynamic.fromAny(line_arg).toInt();
 
     var d = Dynamic.initDict(alloc);
-    _ = d.setDynamicItem(Dynamic.initStr("number"), Dynamic.initInt(bp_counter)) catch {};
+    _ = d.setDynamicItem(Dynamic.initStr("number"), Dynamic.initInt(bp_num)) catch {};
     _ = d.setDynamicItem(Dynamic.initStr("file"), Dynamic.initStr(alloc.dupe(u8, fn_str) catch fn_str)) catch {};
     _ = d.setDynamicItem(Dynamic.initStr("line"), Dynamic.initInt(line_num)) catch {};
     _ = d.setDynamicItem(Dynamic.initStr("temporary"), Dynamic.initBool(false)) catch {};
@@ -95,6 +95,11 @@ pub const BdbState = struct {
     pub fn set_break(self: *BdbState, filename: []const u8, lineno: i64) void {
         var gop = self.breaks.getOrPut(filename) catch return;
         if (!gop.found_existing) {
+            const key_dup = self.alloc.dupe(u8, filename) catch {
+                _ = self.breaks.remove(filename);
+                return;
+            };
+            gop.key_ptr.* = key_dup;
             gop.value_ptr.* = std.ArrayList(i64).empty;
         }
         gop.value_ptr.append(self.alloc, lineno) catch {};

@@ -12,7 +12,7 @@ const TIOCSPTLCK: u32 = 0x40045431;
 const TIOCSCTTY: u32 = 0x540E;
 
 fn openPtyPair() !struct { master: i32, slave: i32 } {
-    const m_rc = linux.openat(linux.AT.FDCWD, "/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true }, 0);
+    const m_rc = linux.openat(linux.AT.FDCWD, "/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, 0);
     if (@as(isize, @bitCast(m_rc)) < 0) return error.OSError;
     const master_fd: i32 = @intCast(m_rc);
     errdefer _ = linux.close(master_fd);
@@ -26,8 +26,8 @@ fn openPtyPair() !struct { master: i32, slave: i32 } {
     if (@as(isize, @bitCast(ptn_rc)) < 0) return error.OSError;
 
     var path_buf: [32]u8 = undefined;
-    const path_z = std.fmt.bufPrintZ(&path_buf, "/dev/pts/{d}", .{pty_num}) catch return error.OSError;
-    const s_rc = linux.openat(linux.AT.FDCWD, path_z.ptr, .{ .ACCMODE = .RDWR, .NOCTTY = true }, 0);
+    const path_z = std.mem.printSentinel(&path_buf, "/dev/pts/{d}", .{pty_num}, 0) catch return error.OSError;
+    const s_rc = linux.openat(linux.AT.FDCWD, path_z.ptr, .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, 0);
     if (@as(isize, @bitCast(s_rc)) < 0) return error.OSError;
     const slave_fd: i32 = @intCast(s_rc);
 

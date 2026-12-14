@@ -13,9 +13,9 @@ pub fn make_node(node_name: []const u8, fields: anytype) Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
     _ = d.dictSet(Dynamic.initStr("_type"), Dynamic.initStr(alloc.dupe(u8, node_name) catch node_name)) catch {};
-    inline for (std.meta.fields(@TypeOf(fields))) |f| {
-        const val = @field(fields, f.name);
-        _ = d.dictSet(Dynamic.initStr(alloc.dupe(u8, f.name) catch f.name), Dynamic.fromAny(val)) catch {};
+    inline for (@typeInfo(@TypeOf(fields)).@"struct".field_names) |field_name| {
+        const val = @field(fields, field_name);
+        _ = d.dictSet(Dynamic.initStr(alloc.dupe(u8, field_name) catch field_name), Dynamic.fromAny(val)) catch {};
     }
     return d;
 }
@@ -42,11 +42,16 @@ pub fn parse(source_arg: anytype, filename_arg: anytype, mode_arg: anytype) anye
 
     var root = Dynamic.initDict(alloc);
     _ = root.dictSet(Dynamic.initStr("_type"), Dynamic.initStr("Module")) catch {};
-    _ = root.dictSet(Dynamic.initStr("body"), Dynamic{ .value = .{ .list_type = .{ .items = body_list } } }) catch {};
+    _ = root.dictSet(Dynamic.initStr("body"), Dynamic.initList(body_list)) catch {};
     return root;
 }
 
 pub fn dump(node_arg: anytype) Dynamic {
+    return dumpDepth(node_arg, 0);
+}
+
+fn dumpDepth(node_arg: anytype, depth: usize) Dynamic {
+    if (depth > 256) return Dynamic.initStr("...");
     const d = Dynamic.fromAny(node_arg);
     const alloc = std.heap.c_allocator;
 
@@ -58,15 +63,24 @@ pub fn dump(node_arg: anytype) Dynamic {
         str.appendSlice(alloc, if (type_name.len > 0) type_name else "AST") catch return Dynamic.initStr("AST()");
         str.append(alloc, '(') catch return Dynamic.initStr("AST()");
 
-        var first = true;
+        const Snap = struct { key: Dynamic, value: Dynamic };
+        var snap = std.ArrayList(Snap).empty;
+        defer snap.deinit(alloc);
+        d.value.dict_type.lock();
         var map_it = d.value.dict_type.map.iterator();
         while (map_it.next()) |entry| {
-            const k = toSlice(entry.value_ptr.key);
+            snap.append(alloc, .{ .key = entry.value_ptr.key, .value = entry.value_ptr.value }) catch break;
+        }
+        d.value.dict_type.unlock();
+
+        var first = true;
+        for (snap.items) |entry| {
+            const k = toSlice(entry.key);
             if (std.mem.eql(u8, k, "_type")) continue;
             if (!first) str.appendSlice(alloc, ", ") catch break;
             str.appendSlice(alloc, k) catch break;
             str.append(alloc, '=') catch break;
-            const child_dump = dump(entry.value_ptr.value);
+            const child_dump = dumpDepth(entry.value, depth + 1);
             str.appendSlice(alloc, toSlice(child_dump)) catch break;
             first = false;
         }
@@ -77,7 +91,7 @@ pub fn dump(node_arg: anytype) Dynamic {
         str.append(alloc, '[') catch return Dynamic.initStr("[]");
         for (d.value.list_type.items.items, 0..) |item, idx| {
             if (idx > 0) str.appendSlice(alloc, ", ") catch break;
-            const item_dump = dump(item);
+            const item_dump = dumpDepth(item, depth + 1);
             str.appendSlice(alloc, toSlice(item_dump)) catch break;
         }
         str.append(alloc, ']') catch {};
@@ -91,21 +105,30 @@ pub fn walk(node_arg: anytype) Dynamic {
     const d = Dynamic.fromAny(node_arg);
     const alloc = std.heap.c_allocator;
     var list = std.ArrayList(Dynamic).empty;
-    collect_nodes(d, &list, alloc);
-    return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+    collect_nodes(d, &list, alloc, 0);
+    return Dynamic.initList(list);
 }
 
-fn collect_nodes(d: Dynamic, list: *std.ArrayList(Dynamic), alloc: std.mem.Allocator) void {
+fn collect_nodes(d: Dynamic, list: *std.ArrayList(Dynamic), alloc: std.mem.Allocator, depth: usize) void {
+    if (depth > 256) return;
     if (d.value == .dict_type) {
         list.append(alloc, d) catch {};
+        var snap = std.ArrayList(struct { key: Dynamic, value: Dynamic }).empty;
+        defer snap.deinit(alloc);
+        d.value.dict_type.lock();
         var map_it = d.value.dict_type.map.iterator();
         while (map_it.next()) |entry| {
-            if (std.mem.eql(u8, toSlice(entry.value_ptr.key), "_type")) continue;
-            collect_nodes(entry.value_ptr.value, list, alloc);
+            snap.append(alloc, .{ .key = entry.value_ptr.key, .value = entry.value_ptr.value }) catch break;
+        }
+        d.value.dict_type.unlock();
+
+        for (snap.items) |entry| {
+            if (std.mem.eql(u8, toSlice(entry.key), "_type")) continue;
+            collect_nodes(entry.value, list, alloc, depth + 1);
         }
     } else if (d.value == .list_type) {
         for (d.value.list_type.items.items) |item| {
-            collect_nodes(item, list, alloc);
+            collect_nodes(item, list, alloc, depth + 1);
         }
     }
 }
@@ -116,6 +139,8 @@ pub fn iter_child_nodes(node_arg: anytype) Dynamic {
     var list = std.ArrayList(Dynamic).empty;
 
     if (d.value == .dict_type) {
+        d.value.dict_type.lock();
+        defer d.value.dict_type.unlock();
         var map_it = d.value.dict_type.map.iterator();
         while (map_it.next()) |entry| {
             if (std.mem.eql(u8, toSlice(entry.value_ptr.key), "_type")) continue;
@@ -130,7 +155,7 @@ pub fn iter_child_nodes(node_arg: anytype) Dynamic {
             }
         }
     }
-    return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+    return Dynamic.initList(list);
 }
 
 pub fn literal_eval(expr_arg: anytype) anyerror!Dynamic {
@@ -145,7 +170,7 @@ pub fn literal_eval(expr_arg: anytype) anyerror!Dynamic {
     if (std.fmt.parseInt(i64, s, 0) catch null) |i| return Dynamic.initInt(i);
     if (std.fmt.parseFloat(f64, s) catch null) |f| return Dynamic.initFloat(f);
 
-    if ((s[0] == '"' and s[s.len - 1] == '"') or (s[0] == '\'' and s[s.len - 1] == '\'')) {
+    if (s.len >= 2 and ((s[0] == '"' and s[s.len - 1] == '"') or (s[0] == '\'' and s[s.len - 1] == '\''))) {
         return Dynamic.initStr(s[1 .. s.len - 1]);
     }
     return @import("json.zig").loads(d);

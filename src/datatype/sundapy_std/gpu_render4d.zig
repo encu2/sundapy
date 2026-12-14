@@ -85,7 +85,8 @@ fn rowWorker(p: RowPayload) void {
                 dist_traveled += @max(d * 0.75, 0.01);
             }
 
-            const out_idx = (py * p.w + px) * 3;
+            const out_idx = (py * p.w + px) *| 3;
+            if (out_idx +| 2 >= p.buf.data.len) continue;
             if (hit) {
                 const nx = hit_x;
                 const ny = hit_y;

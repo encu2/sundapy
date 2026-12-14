@@ -155,6 +155,7 @@ fn makeLruWrapper(alloc: std.mem.Allocator, user_fn: Dynamic, maxsize: Dynamic, 
 
     dt.put(Dynamic.initStr("__call__"), .{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, ag: []const Dynamic, kw: ?Dynamic) anyerror!Dynamic {
+            if (ag.len < 1 or ag[0].value != .dict_type) return error.TypeError;
             const s = ag[0].value.dict_type;
             const ufn = s.get(Dynamic.initStr("__wrapped__")) orelse return error.TypeError;
             const ms_dyn = s.get(Dynamic.initStr("_maxsize")) orelse Dynamic.initNone();
@@ -168,8 +169,19 @@ fn makeLruWrapper(alloc: std.mem.Allocator, user_fn: Dynamic, maxsize: Dynamic, 
             }
             const k_str = try makeCacheKey(std.heap.c_allocator, cargs, kw, is_typed);
             const k_dyn = Dynamic.initStr(k_str);
-            const store = s.get(Dynamic.initStr("_store")).?;
-            var order = s.get(Dynamic.initStr("_order")).?.value.list_type.items;
+            const store = s.get(Dynamic.initStr("_store")) orelse {
+                std.heap.c_allocator.free(k_str);
+                return error.TypeError;
+            };
+            const order_dyn = s.get(Dynamic.initStr("_order")) orelse {
+                std.heap.c_allocator.free(k_str);
+                return error.TypeError;
+            };
+            if (store.value != .dict_type or order_dyn.value != .list_type) {
+                std.heap.c_allocator.free(k_str);
+                return error.TypeError;
+            }
+            var order = order_dyn.value.list_type.items;
 
             if (store.value.dict_type.get(k_dyn)) |cached| {
                 const hits = (s.get(Dynamic.initStr("_hits")) orelse Dynamic.initInt(0)).toInt() + 1;
@@ -187,15 +199,22 @@ fn makeLruWrapper(alloc: std.mem.Allocator, user_fn: Dynamic, maxsize: Dynamic, 
             }
             const misses = (s.get(Dynamic.initStr("_misses")) orelse Dynamic.initInt(0)).toInt() + 1;
             s.put(Dynamic.initStr("_misses"), Dynamic.initInt(misses)) catch {};
-            const val = try ufn.builtin_call(al, cargs, kw);
+            const val = ufn.builtin_call(al, cargs, kw) catch |err| {
+                std.heap.c_allocator.free(k_str);
+                return err;
+            };
             if (!ms_dyn.isNone()) {
-                const cap: usize = @intCast(ms_dyn.toInt());
+                const cap: usize = @intCast(@min(@as(u64, std.math.maxInt(usize)), @as(u64, @intCast(ms_dyn.toInt()))));
                 if (order.items.len >= cap and order.items.len > 0) {
                     const oldest = order.orderedRemove(0);
                     _ = store.value.dict_type.remove(oldest);
+                    if (oldest.value == .str_type) std.heap.c_allocator.free(oldest.value.str_type);
                 }
             }
-            try store.value.dict_type.put(k_dyn, val);
+            store.value.dict_type.put(k_dyn, val) catch |err| {
+                std.heap.c_allocator.free(k_str);
+                return err;
+            };
             try order.append(std.heap.c_allocator, k_dyn);
             s.put(Dynamic.initStr("_order"), Dynamic.initList(order)) catch {};
             return val;
@@ -204,6 +223,7 @@ fn makeLruWrapper(alloc: std.mem.Allocator, user_fn: Dynamic, maxsize: Dynamic, 
 
     dt.put(Dynamic.initStr("cache_info"), .{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+            if (ag.len < 1 or ag[0].value != .dict_type) return error.TypeError;
             const s = ag[0].value.dict_type;
             const hits = s.get(Dynamic.initStr("_hits")) orelse Dynamic.initInt(0);
             const misses = s.get(Dynamic.initStr("_misses")) orelse Dynamic.initInt(0);
@@ -217,33 +237,38 @@ fn makeLruWrapper(alloc: std.mem.Allocator, user_fn: Dynamic, maxsize: Dynamic, 
             idt.put(Dynamic.initStr("currsize"), cs) catch {};
             idt.put(Dynamic.initStr("__getitem__"), .{ .value = .{ .func_type_slice = struct {
                 fn gi(_: std.mem.Allocator, ga: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+                    if (ga.len < 2 or ga[0].value != .dict_type) return error.TypeError;
                     var idx = ga[1].toInt(); if (idx < 0) idx += 4;
                     const d = ga[0].value.dict_type;
-                    return if (idx == 0) d.get(Dynamic.initStr("hits")).?
-                    else if (idx == 1) d.get(Dynamic.initStr("misses")).?
-                    else if (idx == 2) d.get(Dynamic.initStr("maxsize")).?
-                    else if (idx == 3) d.get(Dynamic.initStr("currsize")).?
-                    else error.IndexError;
+                    const key = if (idx == 0) "hits" else if (idx == 1) "misses" else if (idx == 2) "maxsize" else if (idx == 3) "currsize" else return error.IndexError;
+                    return d.get(Dynamic.initStr(key)) orelse error.KeyError;
                 }
             }.gi } }) catch {};
-            idt.put(Dynamic.initStr("__str__"), .{ .value = .{ .func_type_slice = struct {
+            const str_fn = struct {
                 fn st(sa: std.mem.Allocator, sga: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+                    if (sga.len < 1 or sga[0].value != .dict_type) return error.TypeError;
                     const d = sga[0].value.dict_type;
+                    const ms_d = d.get(Dynamic.initStr("maxsize")) orelse Dynamic.initNone();
                     return Dynamic.initStr(try std.fmt.allocPrint(sa, "CacheInfo(hits={d}, misses={d}, maxsize={s}, currsize={d})", .{
-                        d.get(Dynamic.initStr("hits")).?.toInt(), d.get(Dynamic.initStr("misses")).?.toInt(),
-                        d.get(Dynamic.initStr("maxsize")).?.builtin_str(sa).value.str_type, d.get(Dynamic.initStr("currsize")).?.toInt(),
+                        (d.get(Dynamic.initStr("hits")) orelse Dynamic.initInt(0)).toInt(), (d.get(Dynamic.initStr("misses")) orelse Dynamic.initInt(0)).toInt(),
+                        ms_d.builtin_str(sa).value.str_type, (d.get(Dynamic.initStr("currsize")) orelse Dynamic.initInt(0)).toInt(),
                     }));
                 }
-            }.st } }) catch {};
-            idt.put(Dynamic.initStr("__repr__"), idt.get(Dynamic.initStr("__str__")).?) catch {};
+            }.st;
+            idt.put(Dynamic.initStr("__str__"), .{ .value = .{ .func_type_slice = str_fn } }) catch {};
+            idt.put(Dynamic.initStr("__repr__"), .{ .value = .{ .func_type_slice = str_fn } }) catch {};
             return info;
         }
     }.f } }) catch {};
 
     dt.put(Dynamic.initStr("cache_clear"), .{ .value = .{ .func_type_slice = struct {
         fn f(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+            if (ag.len < 1 or ag[0].value != .dict_type) return error.TypeError;
             const s = ag[0].value.dict_type;
-            if (s.get(Dynamic.initStr("_store"))) |st| st.value.dict_type.map.clearRetainingCapacity();
+            if (s.get(Dynamic.initStr("_store"))) |st| if (st.value == .dict_type) st.value.dict_type.map.clearRetainingCapacity();
+            if (s.get(Dynamic.initStr("_order"))) |ord| if (ord.value == .list_type) {
+                for (ord.value.list_type.items.items) |k| if (k.value == .str_type) std.heap.c_allocator.free(k.value.str_type);
+            };
             s.put(Dynamic.initStr("_order"), Dynamic.initList(std.ArrayList(Dynamic).empty)) catch {};
             s.put(Dynamic.initStr("_hits"), Dynamic.initInt(0)) catch {};
             s.put(Dynamic.initStr("_misses"), Dynamic.initInt(0)) catch {};
@@ -305,13 +330,13 @@ fn fn_total_ordering(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) a
         const dt = cls.value.dict_type;
         if (dt.get(Dynamic.initStr("__lt__")) != null) {
             if (dt.get(Dynamic.initStr("__gt__")) == null) dt.put(Dynamic.initStr("__gt__"), .{ .value = .{ .func_type_slice = struct {
-                fn f(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(!ag[0].lt(ag[1]).toBool() and !ag[0].eq(ag[1]).toBool()); }
+                fn f(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (ag.len < 2) return error.TypeError; return Dynamic.initBool(!ag[0].lt(ag[1]).toBool() and !ag[0].eq(ag[1]).toBool()); }
             }.f } }) catch {};
             if (dt.get(Dynamic.initStr("__le__")) == null) dt.put(Dynamic.initStr("__le__"), .{ .value = .{ .func_type_slice = struct {
-                fn f(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(ag[0].lt(ag[1]).toBool() or ag[0].eq(ag[1]).toBool()); }
+                fn f(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (ag.len < 2) return error.TypeError; return Dynamic.initBool(ag[0].lt(ag[1]).toBool() or ag[0].eq(ag[1]).toBool()); }
             }.f } }) catch {};
             if (dt.get(Dynamic.initStr("__ge__")) == null) dt.put(Dynamic.initStr("__ge__"), .{ .value = .{ .func_type_slice = struct {
-                fn f(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(!ag[0].lt(ag[1]).toBool()); }
+                fn f(_: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (ag.len < 2) return error.TypeError; return Dynamic.initBool(!ag[0].lt(ag[1]).toBool()); }
             }.f } }) catch {};
         }
     }
@@ -325,17 +350,19 @@ fn fn_cmp_to_key(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) a
     factory.value.dict_type.put(Dynamic.initStr("_cmp"), args[0]) catch {};
     factory.value.dict_type.put(Dynamic.initStr("__call__"), .{ .value = .{ .func_type_slice = struct {
         fn makeKey(al: std.mem.Allocator, ag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            if (ag.len < 2) return error.TypeError;
-            const cmp_fn = ag[0].value.dict_type.get(Dynamic.initStr("_cmp")).?;
+            if (ag.len < 2 or ag[0].value != .dict_type) return error.TypeError;
+            const cmp_fn = ag[0].value.dict_type.get(Dynamic.initStr("_cmp")) orelse return error.TypeError;
             const k = Dynamic.initDict(al); const kdt = k.value.dict_type;
             kdt.put(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true)) catch {};
             kdt.put(Dynamic.initStr("obj"), ag[1]) catch {};
             kdt.put(Dynamic.initStr("_cmp"), cmp_fn) catch {};
             const C = struct {
                 fn eval(ca: std.mem.Allocator, cag: []const Dynamic) !i64 {
+                    if (cag.len < 2 or cag[0].value != .dict_type or cag[1].value != .dict_type) return error.TypeError;
                     const s = cag[0].value.dict_type; const o = cag[1].value.dict_type;
-                    const pair = [_]Dynamic{ s.get(Dynamic.initStr("obj")).?, o.get(Dynamic.initStr("obj")).? };
-                    return (try s.get(Dynamic.initStr("_cmp")).?.builtin_call(ca, &pair, null)).toInt();
+                    const pair = [_]Dynamic{ s.get(Dynamic.initStr("obj")) orelse return error.TypeError, o.get(Dynamic.initStr("obj")) orelse return error.TypeError };
+                    const cf = s.get(Dynamic.initStr("_cmp")) orelse return error.TypeError;
+                    return (try cf.builtin_call(ca, &pair, null)).toInt();
                 }
                 fn lt(ca: std.mem.Allocator, cag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool((try eval(ca, cag)) < 0); }
                 fn gt(ca: std.mem.Allocator, cag: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool((try eval(ca, cag)) > 0); }

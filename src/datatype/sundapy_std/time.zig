@@ -15,19 +15,31 @@ fn dynToF64(d: Dynamic) f64 {
 }
 
 fn clockNs(clk: std.os.linux.clockid_t) i64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(clk, &ts);
-    return @as(i64, ts.sec) * 1_000_000_000 + @as(i64, ts.nsec);
+    var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
+    const rc = std.os.linux.clock_gettime(clk, &ts);
+    if (std.os.linux.errno(rc) != .SUCCESS) return 0;
+    return @as(i64, ts.sec) *| 1_000_000_000 +| @as(i64, ts.nsec);
 }
 
 pub fn sleep(seconds: anytype) anyerror!Dynamic {
-    const sec = @max(0.0, dynToF64(Dynamic.fromAny(seconds)));
-    const ns = @as(u64, @intFromFloat(sec * 1e9));
-    const req = std.os.linux.timespec{
-        .sec = @as(isize, @intCast(ns / 1_000_000_000)),
-        .nsec = @as(isize, @intCast(ns % 1_000_000_000)),
+    const raw_sec = dynToF64(Dynamic.fromAny(seconds));
+    if (std.math.isNan(raw_sec) or std.math.isInf(raw_sec)) return error.ValueError;
+    const sec = @max(0.0, raw_sec);
+    if (sec == 0.0) return Dynamic.initNone();
+    const max_sec: f64 = @floatFromInt(std.math.maxInt(i32));
+    const clamped_sec = @min(sec, max_sec);
+    const sec_floor = @floor(clamped_sec);
+    const frac_ns = @min(999_999_999.0, @max(0.0, @round((clamped_sec - sec_floor) * 1e9)));
+    var req = std.os.linux.timespec{
+        .sec = @as(isize, @intFromFloat(sec_floor)),
+        .nsec = @as(isize, @intFromFloat(frac_ns)),
     };
-    _ = std.os.linux.nanosleep(&req, null);
+    var rem = std.os.linux.timespec{ .sec = 0, .nsec = 0 };
+    while (true) {
+        const rc = std.os.linux.nanosleep(&req, &rem);
+        if (std.os.linux.errno(rc) != .INTR) break;
+        req = rem;
+    }
     return Dynamic.initNone();
 }
 
@@ -93,13 +105,14 @@ fn isLeap(y: i64) bool {
 
 // Howard Hinnant civil-from-days cleanroom Gregorian inverse
 pub fn epochToTm(epoch_sec: i64) Tm {
-    const days = @divFloor(epoch_sec, 86400);
-    const rem = @mod(epoch_sec, 86400);
-    const hour = @divFloor(rem, 3600);
-    const min = @divFloor(@mod(rem, 3600), 60);
-    const sec = @mod(rem, 60);
+    const es: i128 = epoch_sec;
+    const days = @divFloor(es, 86400);
+    const rem = @mod(es, 86400);
+    const hour: i64 = @intCast(@divFloor(rem, 3600));
+    const min: i64 = @intCast(@divFloor(@mod(rem, 3600), 60));
+    const sec: i64 = @intCast(@mod(rem, 60));
     // 1970-01-01 was Thursday (Python wday: Mon=0 -> Thu=3)
-    const wday = @mod(days + 3, 7);
+    const wday: i64 = @intCast(@mod(days + 3, 7));
 
     const z = days + 719468;
     const era = @divFloor(if (z >= 0) z else z - 146096, 146097);
@@ -108,28 +121,30 @@ pub fn epochToTm(epoch_sec: i64) Tm {
     var y = yoe + era * 400;
     const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
     const mp = @divFloor(5 * doy + 2, 153);
-    const d = doy - @divFloor(153 * mp + 2, 5) + 1;
-    const m = if (mp < 10) mp + 3 else mp - 9;
+    const d: i64 = @intCast(doy - @divFloor(153 * mp + 2, 5) + 1);
+    const m: i64 = @intCast(if (mp < 10) mp + 3 else mp - 9);
     if (m <= 2) y += 1;
 
+    const year_i64: i64 = @intCast(std.math.clamp(y, std.math.minInt(i64), std.math.maxInt(i64)));
     const mdays_norm = [_]i64{ 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
     var yday = mdays_norm[@intCast(m - 1)] + d;
-    if (m > 2 and isLeap(y)) yday += 1;
+    if (m > 2 and isLeap(year_i64)) yday += 1;
 
-    return .{ .year = y, .mon = m, .mday = d, .hour = hour, .min = min, .sec = sec, .wday = wday, .yday = yday, .isdst = 0 };
+    return .{ .year = year_i64, .mon = m, .mday = d, .hour = hour, .min = min, .sec = sec, .wday = wday, .yday = yday, .isdst = 0 };
 }
 
 fn tmToEpoch(tm: Tm) i64 {
-    var y = tm.year;
-    const m = tm.mon;
+    var y: i128 = tm.year;
+    const m: i128 = tm.mon;
     if (m <= 2) y -= 1;
     const era = @divFloor(if (y >= 0) y else y - 399, 400);
     const yoe = y - era * 400;
     const mp = if (m > 2) m - 3 else m + 9;
-    const doy = @divFloor(153 * mp + 2, 5) + tm.mday - 1;
+    const doy = @divFloor(153 * mp + 2, 5) + @as(i128, tm.mday) - 1;
     const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
     const days = era * 146097 + doe - 719468;
-    return days * 86400 + tm.hour * 3600 + tm.min * 60 + tm.sec;
+    const total = days * 86400 + @as(i128, tm.hour) * 3600 + @as(i128, tm.min) * 60 + @as(i128, tm.sec);
+    return @intCast(std.math.clamp(total, std.math.minInt(i64), std.math.maxInt(i64)));
 }
 
 fn makeStructTime(alloc: std.mem.Allocator, tm: Tm) Dynamic {
@@ -155,11 +170,14 @@ fn makeStructTime(alloc: std.mem.Allocator, tm: Tm) Dynamic {
     }.f } }) catch {};
     _ = d.dictSet(Dynamic.initStr("__getitem__"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            if (a.len < 2) return error.IndexError;
-            const tup = (a[0].value.dict_type.get(Dynamic.initStr("_tuple")) orelse return error.IndexError).value.tuple_type;
+            if (a.len < 2 or a[0].value != .dict_type) return error.IndexError;
+            const tup_dyn = a[0].value.dict_type.get(Dynamic.initStr("_tuple")) orelse return error.IndexError;
+            if (tup_dyn.value != .tuple_type) return error.IndexError;
+            const tup = tup_dyn.value.tuple_type;
             var idx = a[1].toInt();
-            if (idx < 0) idx += 9;
-            if (idx < 0 or idx >= 9) return error.IndexError;
+            const n: i64 = @intCast(tup.items.len);
+            if (idx < 0) idx += n;
+            if (idx < 0 or idx >= n) return error.IndexError;
             return tup.items[@intCast(idx)];
         }
     }.f } }) catch {};
@@ -193,8 +211,16 @@ fn extractTm(d: Dynamic) Tm {
     return epochToTm(@divFloor(clockNs(.REALTIME), 1_000_000_000));
 }
 
+fn safeSecFromArg(arg: Dynamic) !i64 {
+    const f = @floor(dynToF64(arg));
+    if (std.math.isNan(f) or std.math.isInf(f)) return error.ValueError;
+    const min_f: f64 = @floatFromInt(std.math.minInt(i64) + 1024);
+    const max_f: f64 = @floatFromInt(std.math.maxInt(i64) - 1024);
+    return @intFromFloat(std.math.clamp(f, min_f, max_f));
+}
+
 fn fn_gmtime(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    const sec: i64 = if (args.len > 0 and args[0].value != .none_type) @intFromFloat(@floor(dynToF64(args[0]))) else @divFloor(clockNs(.REALTIME), 1_000_000_000);
+    const sec: i64 = if (args.len > 0 and args[0].value != .none_type) try safeSecFromArg(args[0]) else @divFloor(clockNs(.REALTIME), 1_000_000_000);
     return makeStructTime(alloc, epochToTm(sec));
 }
 
@@ -264,7 +290,7 @@ fn fn_asctime(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anye
 }
 
 fn fn_ctime(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    const sec: i64 = if (args.len > 0 and args[0].value != .none_type) @intFromFloat(@floor(dynToF64(args[0]))) else @divFloor(clockNs(.REALTIME), 1_000_000_000);
+    const sec: i64 = if (args.len > 0 and args[0].value != .none_type) try safeSecFromArg(args[0]) else @divFloor(clockNs(.REALTIME), 1_000_000_000);
     return Dynamic.initStr(try formatAsc(alloc, epochToTm(sec)));
 }
 

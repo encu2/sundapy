@@ -1,7 +1,9 @@
 const std = @import("std");
+const types = @import("types.zig");
 const zip_mod = @import("zip.zig");
 const env_mod = @import("env.zig");
 const security = @import("security.zig");
+const TargetEnv = types.TargetEnv;
 
 fn cleanDirTree(io: std.Io, dir: std.Io.Dir) void {
     var it = dir.iterate();
@@ -32,7 +34,7 @@ fn buildWheelWithPip(
     allocator: std.mem.Allocator,
     io: std.Io,
     target: []const u8,
-    environ_map: ?*const std.process.Environ.Map,
+    env: TargetEnv,
     tmp_wheel_dir: []const u8,
 ) !?[]const u8 {
     const cwd = std.Io.Dir.cwd();
@@ -44,19 +46,33 @@ fn buildWheelWithPip(
     defer if (allocated_target) |at| allocator.free(at);
 
     if (std.mem.startsWith(u8, target, "~/")) {
-        const home_opt: ?[]const u8 = if (environ_map) |em| em.get("HOME") else null;
+        const home_opt: ?[]const u8 = if (env.environ_map) |em| em.get("HOME") else null;
         if (home_opt) |home| {
             allocated_target = std.fmt.allocPrint(allocator, "{s}{s}", .{ home, target[1..] }) catch null;
             if (allocated_target) |at| resolved_target = at;
         }
     }
 
+    const py_cmd = if (env.py_exec.len > 0) env.py_exec else "python3";
     var res = std.process.run(allocator, io, .{
         .argv = &[_][]const u8{
-            "python3", "-m", "pip", "wheel", "--no-deps", "--no-cache-dir", "--no-build-isolation", "-w", tmp_wheel_dir, resolved_target,
+            py_cmd, "-m", "pip", "wheel", "--no-deps", "--no-cache-dir", "--no-build-isolation", "-w", tmp_wheel_dir, resolved_target,
         },
-        .environ_map = environ_map,
+        .environ_map = env.environ_map,
     }) catch null;
+
+    if ((res == null or res.?.term != .exited or res.?.term.exited != 0) and !std.mem.eql(u8, py_cmd, "python3")) {
+        if (res) |r| {
+            allocator.free(r.stdout);
+            allocator.free(r.stderr);
+        }
+        res = std.process.run(allocator, io, .{
+            .argv = &[_][]const u8{
+                "python3", "-m", "pip", "wheel", "--no-deps", "--no-cache-dir", "--no-build-isolation", "-w", tmp_wheel_dir, resolved_target,
+            },
+            .environ_map = env.environ_map,
+        }) catch null;
+    }
 
     if (res == null or res.?.term != .exited or res.?.term.exited != 0) {
         if (res) |r| {
@@ -65,9 +81,9 @@ fn buildWheelWithPip(
         }
         res = std.process.run(allocator, io, .{
             .argv = &[_][]const u8{
-                "python3", "-m", "pip", "wheel", "--no-deps", "--no-cache-dir", "-w", tmp_wheel_dir, resolved_target,
+                py_cmd, "-m", "pip", "wheel", "--no-deps", "--no-cache-dir", "-w", tmp_wheel_dir, resolved_target,
             },
-            .environ_map = environ_map,
+            .environ_map = env.environ_map,
         }) catch null;
     }
 
@@ -105,7 +121,7 @@ pub fn buildAndInstallSdist(
     allocator: std.mem.Allocator,
     io: std.Io,
     pkg: []const u8,
-    environ_map: ?*const std.process.Environ.Map,
+    env: TargetEnv,
 ) !bool {
     if (!security.validatePackageName(pkg)) {
         std.debug.print("Error: Invalid or insecure package name: '{s}'\n", .{pkg});
@@ -116,20 +132,21 @@ pub fn buildAndInstallSdist(
     std.debug.print("  [*] Attempting to build wheel via host Python...\n", .{});
 
     const tmp_wheel_dir = ".cache/pyLibrary/.tmp_wheel";
-    const whl_name = (try buildWheelWithPip(allocator, io, pkg, environ_map, tmp_wheel_dir)) orelse return false;
+    const cwd = std.Io.Dir.cwd();
+    defer {
+        cleanDir(io, tmp_wheel_dir);
+        cwd.deleteDir(io, tmp_wheel_dir) catch {};
+    }
+    const whl_name = (try buildWheelWithPip(allocator, io, pkg, env, tmp_wheel_dir)) orelse return false;
     defer allocator.free(whl_name);
 
     const whl_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ tmp_wheel_dir, whl_name });
     defer allocator.free(whl_path);
+    defer cwd.deleteFile(io, whl_path) catch {};
 
     std.debug.print("  [+] Successfully built wheel: {s}\n", .{whl_name});
     std.debug.print("  [+] Extracting {s} into .cache/pyLibrary/...\n", .{whl_name});
     try zip_mod.extractZipFile(io, whl_path, ".cache/pyLibrary");
-
-    const cwd = std.Io.Dir.cwd();
-    cwd.deleteFile(io, whl_path) catch {};
-    cleanDir(io, tmp_wheel_dir);
-    cwd.deleteDir(io, tmp_wheel_dir) catch {};
 
     return true;
 }
@@ -138,7 +155,7 @@ pub fn buildAndInstallLocalProject(
     allocator: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
-    environ_map: ?*const std.process.Environ.Map,
+    env: TargetEnv,
 ) ![][]const u8 {
     if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) {
         return error.InvalidLocalProjectPath;
@@ -148,22 +165,23 @@ pub fn buildAndInstallLocalProject(
     std.debug.print("  [*] Building wheel via host Python...\n", .{});
 
     const tmp_wheel_dir = ".cache/pyLibrary/.tmp_wheel";
-    const whl_name = (try buildWheelWithPip(allocator, io, path, environ_map, tmp_wheel_dir)) orelse {
+    const cwd = std.Io.Dir.cwd();
+    defer {
+        cleanDir(io, tmp_wheel_dir);
+        cwd.deleteDir(io, tmp_wheel_dir) catch {};
+    }
+    const whl_name = (try buildWheelWithPip(allocator, io, path, env, tmp_wheel_dir)) orelse {
         return error.LocalProjectBuildFailed;
     };
     defer allocator.free(whl_name);
 
     const whl_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ tmp_wheel_dir, whl_name });
     defer allocator.free(whl_path);
+    defer cwd.deleteFile(io, whl_path) catch {};
 
     std.debug.print("  [+] Successfully built wheel: {s}\n", .{whl_name});
     std.debug.print("  [+] Extracting {s} into .cache/pyLibrary/...\n", .{whl_name});
     try zip_mod.extractZipFile(io, whl_path, ".cache/pyLibrary");
-
-    const cwd = std.Io.Dir.cwd();
-    cwd.deleteFile(io, whl_path) catch {};
-    cleanDir(io, tmp_wheel_dir);
-    cwd.deleteDir(io, tmp_wheel_dir) catch {};
 
     const dist_name = if (std.mem.indexOfScalar(u8, whl_name, '-')) |dash_idx|
         whl_name[0..dash_idx]
@@ -176,7 +194,7 @@ pub fn buildAndInstallLocalProject(
     }
 
     var deps_list = std.ArrayList([]const u8).empty;
-    try parseExtractedMetadataDeps(allocator, io, dist_name, &deps_list);
+    try parseExtractedMetadataDepsForTargetEnv(allocator, io, dist_name, &deps_list, env);
 
     if (deps_list.items.len > 0) {
         std.debug.print("  [+] Discovered {d} dependencies for '{s}'.\n", .{ deps_list.items.len, dist_name });
@@ -190,6 +208,34 @@ pub fn parseExtractedMetadataDeps(
     io: std.Io,
     pkg: []const u8,
     deps: *std.ArrayList([]const u8),
+) !void {
+    return parseExtractedMetadataDepsForEnv(allocator, io, pkg, deps, "linux", 314);
+}
+
+pub fn parseExtractedMetadataDepsForEnv(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    pkg: []const u8,
+    deps: *std.ArrayList([]const u8),
+    os: []const u8,
+    py_ver_num: u32,
+) !void {
+    return parseExtractedMetadataDepsForTargetEnv(allocator, io, pkg, deps, .{
+        .py_tag = "cp314",
+        .abi_tag = "cp314",
+        .py_ver_num = py_ver_num,
+        .is_free_threaded = false,
+        .arch = "x86_64",
+        .os = os,
+    });
+}
+
+pub fn parseExtractedMetadataDepsForTargetEnv(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    pkg: []const u8,
+    deps: *std.ArrayList([]const u8),
+    env: TargetEnv,
 ) !void {
     const cwd = std.Io.Dir.cwd();
     var dir = cwd.openDir(io, ".cache/pyLibrary", .{ .iterate = true }) catch return;
@@ -226,7 +272,7 @@ pub fn parseExtractedMetadataDeps(
                     const spec = std.mem.trim(u8, trimmed[14..], " \t");
                     if (std.mem.indexOfScalar(u8, spec, ';')) |semi_idx| {
                         const marker = spec[semi_idx + 1 ..];
-                        if (!env_mod.isMarkerSupported(marker, "linux")) continue;
+                        if (!env_mod.evaluateMarker(marker, env)) continue;
                     }
                     if (env_mod.parseRequirementLine(spec)) |dep_name| {
                         try env_mod.appendUnique(allocator, deps, dep_name);

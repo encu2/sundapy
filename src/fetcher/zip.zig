@@ -71,8 +71,8 @@ pub fn extractEntry(
     switch (self.compression_method) {
         .store => {
             stream.interface.streamExact64(&file_writer.interface, self.uncompressed_size) catch |err| switch (err) {
-                error.ReadFailed => return stream.err.?,
-                error.WriteFailed => return file_writer.err.?,
+                error.ReadFailed => return stream.err orelse err,
+                error.WriteFailed => return file_writer.err orelse err,
                 error.EndOfStream => return error.ZipDecompressTruncated,
             };
         },
@@ -80,8 +80,8 @@ pub fn extractEntry(
             var flate_buffer: [std.compress.flate.max_window_len]u8 = undefined;
             var decompress: std.compress.flate.Decompress = .init(&stream.interface, .raw, &flate_buffer);
             decompress.reader.streamExact64(&file_writer.interface, self.uncompressed_size) catch |err| switch (err) {
-                error.ReadFailed => return stream.err.?,
-                error.WriteFailed => return file_writer.err orelse decompress.err.?,
+                error.ReadFailed => return decompress.err orelse (stream.err orelse err),
+                error.WriteFailed => return file_writer.err orelse err,
                 error.EndOfStream => return error.ZipDecompressTruncated,
             };
         },
@@ -109,10 +109,24 @@ pub fn extractZipFile(io: std.Io, zip_path: []const u8, dest_dir_path: []const u
 
     while (try iter.next()) |entry| {
         entry_count += 1;
-        total_uncompressed += entry.uncompressed_size;
+        total_uncompressed = std.math.add(u64, total_uncompressed, entry.uncompressed_size) catch {
+            return security.SecurityError.ArchiveTooLarge;
+        };
         try security.validateArchiveLimits(entry_count, total_uncompressed);
         try extractEntry(entry, &reader, &filename_buf, dest_dir);
     }
+}
+
+fn dirHasTopLevelExt(io: std.Io, dir: std.Io.Dir, mod_name: []const u8) bool {
+    if (mod_name.len == 0) return false;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (!std.mem.startsWith(u8, entry.name, mod_name)) continue;
+        if (entry.name.len <= mod_name.len or entry.name[mod_name.len] != '.') continue;
+        if (std.mem.endsWith(u8, entry.name, ".so") or std.mem.endsWith(u8, entry.name, ".pyd")) return true;
+    }
+    return false;
 }
 
 pub fn checkExtractedHasSo(allocator: std.mem.Allocator, io: std.Io, base_dir: []const u8, pkg: []const u8) bool {
@@ -163,9 +177,7 @@ pub fn checkExtractedHasSo(allocator: std.mem.Allocator, io: std.Io, base_dir: [
                         while (lines.next()) |line| {
                             const mod_name = std.mem.trim(u8, line, " \t\r\n");
                             if (mod_name.len == 0) continue;
-                            var s_buf: [256]u8 = undefined;
-                            const sp = std.fmt.bufPrint(&s_buf, "{s}.so", .{mod_name}) catch continue;
-                            if (dir.access(io, sp, .{})) |_| return true else |_| {}
+                            if (dirHasTopLevelExt(io, dir, mod_name)) return true;
                             if (dir.openDir(io, mod_name, .{ .iterate = true })) |m_sub| {
                                 var ms = m_sub;
                                 defer ms.close(io);
@@ -178,9 +190,7 @@ pub fn checkExtractedHasSo(allocator: std.mem.Allocator, io: std.Io, base_dir: [
         }
     }
 
-    var check_buf: [256]u8 = undefined;
-    const so_path = std.fmt.bufPrint(&check_buf, "{s}.so", .{norm}) catch return false;
-    if (dir.access(io, so_path, .{})) |_| return true else |_| {}
+    if (dirHasTopLevelExt(io, dir, norm)) return true;
 
     var pkg_sub = dir.openDir(io, norm, .{ .iterate = true }) catch return false;
     defer pkg_sub.close(io);

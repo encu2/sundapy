@@ -41,11 +41,12 @@ pub const LOG_PERROR: i64 = 0x20;
 
 const SockAddrUn = extern struct {
     family: u16 = 1,
-    path: [108]u8 = [_]u8{0} ** 108,
+    path: [108]u8 = @splat(0),
 };
 
-var mtx: std.atomic.Mutex = .unlocked;
-var ident_buf: [128]u8 = [_]u8{'s', 'u', 'n', 'd', 'a', 'p', 'y'} ++ ([_]u8{0} ** 121);
+const sync = @import("datatype/dynamic/sync.zig");
+var mtx: sync.Mutex = .{};
+var ident_buf: [128]u8 = [_]u8{'s', 'u', 'n', 'd', 'a', 'p', 'y'} ++ @as([121]u8, @splat(0));
 var ident_len: usize = 7;
 var cur_logopt: i64 = 0;
 var cur_facility: i64 = LOG_USER;
@@ -53,7 +54,7 @@ var cur_mask: i64 = 0xFF;
 var sock_fd: i32 = -1;
 
 inline fn lock() void {
-    while (!mtx.tryLock()) std.atomic.spinLoopHint();
+    mtx.lock();
 }
 
 inline fn kwGet(kwargs: ?Dynamic, key: []const u8) ?Dynamic {
@@ -66,7 +67,8 @@ inline fn kwGet(kwargs: ?Dynamic, key: []const u8) ?Dynamic {
 inline fn asI64(d: Dynamic) !i64 {
     return switch (d.value) {
         .i64_type => |v| v, .i32_type => |v| v, .i16_type => |v| v, .i8_type => |v| v,
-        .u64_type => |v| @intCast(v), .u32_type => |v| v, .u16_type => |v| v, .u8_type => |v| v,
+        .u64_type => |v| if (v <= std.math.maxInt(i64)) @intCast(v) else error.Overflow,
+        .u32_type => |v| v, .u16_type => |v| v, .u8_type => |v| v,
         .bool_type => |v| if (v) 1 else 0,
         else => error.TypeError,
     };
@@ -74,7 +76,7 @@ inline fn asI64(d: Dynamic) !i64 {
 
 fn ensureSocketLocked() i32 {
     if (sock_fd >= 0) return sock_fd;
-    const rc = linux.socket(1, 2 | 0o4000 | 0o2000000, 0);
+    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
     if (@as(isize, @bitCast(rc)) >= 0) {
         sock_fd = @intCast(rc);
     }
@@ -97,7 +99,9 @@ fn fn_openlog(_: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) any
             if (id_d.value != .str_type) return error.TypeError;
             const s = id_d.value.str_type;
             const n = @min(s.len, ident_buf.len);
-            @memcpy(ident_buf[0..n], s[0..n]);
+            for (s[0..n], 0..) |c, idx| {
+                ident_buf[idx] = if (c == 0 or c == '\r' or c == '\n') ' ' else c;
+            }
             ident_len = n;
         }
     }
@@ -168,13 +172,17 @@ fn fn_syslog(_: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) anye
         }
     }
 
-    const pkt = std.fmt.bufPrint(&pkt_buf, "<{d}>{s}", .{ full_pri, body }) catch body;
+    const pri_prefix = std.fmt.bufPrint(&pkt_buf, "<{d}>", .{full_pri}) catch "<14>";
+    const rem = pkt_buf.len - pri_prefix.len;
+    const copy_len = @min(body.len, rem);
+    @memcpy(pkt_buf[pri_prefix.len .. pri_prefix.len + copy_len], body[0..copy_len]);
+    const pkt = pkt_buf[0 .. pri_prefix.len + copy_len];
     const fd = ensureSocketLocked();
     if (fd >= 0) {
         var addr = SockAddrUn{};
         const dev_log = "/dev/log";
         @memcpy(addr.path[0..dev_log.len], dev_log);
-        _ = linux.sendto(fd, pkt.ptr, pkt.len, 0x4040, @ptrCast(&addr), @sizeOf(SockAddrUn));
+        _ = linux.sendto(fd, pkt.ptr, pkt.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, @ptrCast(&addr), @sizeOf(SockAddrUn));
     }
     return Dynamic.initNone();
 }

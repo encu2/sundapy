@@ -3,13 +3,22 @@ const dynamic = @import("datatype/dynamic.zig");
 const Dynamic = dynamic.Dynamic;
 const hashlib = @import("hashlib.zig");
 
-fn extractSlice(d: Dynamic) []const u8 {
+const DigestSlice = struct {
+    slice: []const u8,
+    is_bytes: bool,
+};
+
+fn extractDigestSlice(d: Dynamic) ?DigestSlice {
     return switch (d.value) {
-        .str_type => |s| s,
-        .bytes_type => |b| b,
-        .bytearray_type => |ba| ba.list.items,
-        else => "",
+        .str_type => |s| .{ .slice = s, .is_bytes = false },
+        .bytes_type => |b| .{ .slice = b, .is_bytes = true },
+        .bytearray_type => |ba| .{ .slice = ba.list.items, .is_bytes = true },
+        else => null,
     };
+}
+
+fn extractSlice(d: Dynamic) []const u8 {
+    return if (extractDigestSlice(d)) |ds| ds.slice else "";
 }
 
 fn toHex(out: []const u8, alloc: std.mem.Allocator) ![]const u8 {
@@ -42,20 +51,30 @@ pub const HMAC = struct {
         }
 
         const proto = hashlib.Hash.initAlgo(kind);
-        const b_size: usize = @intCast(proto.block_size);
+        const b_size: usize = @min(@as(usize, @intCast(proto.block_size)), 128);
+        var k_buf: [128]u8 = @splat(0);
+        defer std.crypto.secureZero(u8, &k_buf);
 
-        var k_buf: [128]u8 = [_]u8{0} ** 128;
         if (key_bytes.len > b_size) {
             var kh = hashlib.Hash.initAlgo(kind);
             kh.update(Dynamic{ .value = .{ .bytes_type = key_bytes } });
-            const d = kh.digest().value.bytes_type;
-            @memcpy(k_buf[0..d.len], d);
+            const d_dyn = kh.digest() catch Dynamic{ .value = .{ .bytes_type = "" } };
+            const d = d_dyn.value.bytes_type;
+            if (d.len > 0) {
+                defer {
+                    std.crypto.secureZero(u8, @constCast(d));
+                    @import("datatype/arena.zig").alloc.free(d);
+                }
+                @memcpy(k_buf[0..@min(d.len, k_buf.len)], d[0..@min(d.len, k_buf.len)]);
+            }
         } else {
             @memcpy(k_buf[0..key_bytes.len], key_bytes);
         }
 
-        var ipad: [128]u8 = undefined;
-        var opad: [128]u8 = undefined;
+        var ipad: [128]u8 = @splat(0);
+        var opad: [128]u8 = @splat(0);
+        defer std.crypto.secureZero(u8, &ipad);
+        defer std.crypto.secureZero(u8, &opad);
         for (0..b_size) |i| {
             ipad[i] = k_buf[i] ^ 0x36;
             opad[i] = k_buf[i] ^ 0x5c;
@@ -80,19 +99,24 @@ pub const HMAC = struct {
         self.inner.update(msg);
     }
 
-    pub fn digest(self: *const HMAC) Dynamic {
+    pub fn digest(self: *const HMAC) anyerror!Dynamic {
         var in_copy = self.inner;
-        const inner_digest = in_copy.digest();
+        const inner_digest = try in_copy.digest();
+        defer {
+            const b = @constCast(inner_digest.value.bytes_type);
+            std.crypto.secureZero(u8, b);
+            @import("datatype/arena.zig").alloc.free(b);
+        }
         var out_copy = self.outer;
         out_copy.update(inner_digest);
         return out_copy.digest();
     }
 
-    pub fn hexdigest(self: *const HMAC) Dynamic {
-        const d = self.digest();
-        const alloc = std.heap.c_allocator;
-        const hex_str = toHex(d.value.bytes_type, alloc) catch unreachable;
-        return Dynamic.initStr(hex_str);
+    pub fn hexdigest(self: *const HMAC) anyerror!Dynamic {
+        const d = try self.digest();
+        const alloc = @import("datatype/arena.zig").alloc;
+        defer alloc.free(d.value.bytes_type);
+        return Dynamic.initStr(try toHex(d.value.bytes_type, alloc));
     }
 
     pub fn copy(self: *const HMAC) HMAC {
@@ -101,10 +125,10 @@ pub const HMAC = struct {
 };
 
 pub fn new(key: anytype, msg: anytype, digestmod: anytype) anyerror!HMAC {
-    const k_slice = extractSlice(Dynamic.fromAny(key));
+    const k_info = extractDigestSlice(Dynamic.fromAny(key)) orelse return error.TypeError;
     const dmod_dyn = Dynamic.fromAny(digestmod);
     const dmod_str = if (dmod_dyn.isNone()) "sha256" else extractSlice(dmod_dyn);
-    var h = HMAC.initHmac(k_slice, if (dmod_str.len == 0) "sha256" else dmod_str);
+    var h = HMAC.initHmac(k_info.slice, if (dmod_str.len == 0) "sha256" else dmod_str);
     const msg_dyn = Dynamic.fromAny(msg);
     if (!msg_dyn.isNone()) {
         h.update(msg_dyn);
@@ -118,13 +142,19 @@ pub fn digest(key: anytype, msg: anytype, digestmod: anytype) anyerror!Dynamic {
 }
 
 pub fn compare_digest(a: anytype, b: anytype) bool {
-    const a_slice = extractSlice(Dynamic.fromAny(a));
-    const b_slice = extractSlice(Dynamic.fromAny(b));
+    const a_info = extractDigestSlice(Dynamic.fromAny(a)) orelse return false;
+    const b_info = extractDigestSlice(Dynamic.fromAny(b)) orelse return false;
+    if (a_info.is_bytes != b_info.is_bytes) return false;
+    const a_slice = a_info.slice;
+    const b_slice = b_info.slice;
     if (a_slice.len != b_slice.len) return false;
+    const pa: [*]const volatile u8 = a_slice.ptr;
+    const pb: [*]const volatile u8 = b_slice.ptr;
     var diff: u8 = 0;
-    for (a_slice, 0..) |byte, i| {
-        diff |= byte ^ b_slice[i];
+    for (0..a_slice.len) |i| {
+        diff |= pa[i] ^ pb[i];
     }
+    std.mem.doNotOptimizeAway(&diff);
     return diff == 0;
 }
 

@@ -2,9 +2,12 @@ const std = @import("std");
 const dynamic = @import("datatype/dynamic.zig");
 const Dynamic = dynamic.Dynamic;
 
+const MAX_JSON_DEPTH: usize = 512;
+
 pub const Parser = struct {
     src: []const u8,
     pos: usize = 0,
+    depth: usize = 0,
     alloc: std.mem.Allocator,
 
     fn skipWhitespace(self: *Parser) void {
@@ -89,12 +92,24 @@ pub const Parser = struct {
                     'r' => try buf.append(self.alloc, '\r'),
                     't' => try buf.append(self.alloc, '\t'),
                     'u' => {
-                        if (self.pos + 4 > self.src.len) return error.UnexpectedEof;
+                        if (self.src.len - self.pos < 4) return error.UnexpectedEof;
                         const hex = self.src[self.pos .. self.pos + 4];
                         self.pos += 4;
-                        const codepoint = std.fmt.parseInt(u21, hex, 16) catch return error.JsonSyntaxError;
+                        const code1 = std.fmt.parseInt(u21, hex, 16) catch return error.JsonSyntaxError;
+                        var cp: u21 = code1;
+                        if (code1 >= 0xD800 and code1 <= 0xDBFF) {
+                            if (self.src.len - self.pos < 6 or self.src[self.pos] != '\\' or self.src[self.pos + 1] != 'u') {
+                                return error.JsonSyntaxError;
+                            }
+                            const lo = std.fmt.parseInt(u21, self.src[self.pos + 2 .. self.pos + 6], 16) catch return error.JsonSyntaxError;
+                            if (lo < 0xDC00 or lo > 0xDFFF) return error.JsonSyntaxError;
+                            self.pos += 6;
+                            cp = 0x10000 + ((code1 - 0xD800) << 10) + (lo - 0xDC00);
+                        } else if (code1 >= 0xDC00 and code1 <= 0xDFFF) {
+                            return error.JsonSyntaxError;
+                        }
                         var utf8_buf: [4]u8 = undefined;
-                        const len = std.unicode.utf8Encode(codepoint, &utf8_buf) catch return error.JsonSyntaxError;
+                        const len = std.unicode.utf8Encode(cp, &utf8_buf) catch return error.JsonSyntaxError;
                         try buf.appendSlice(self.alloc, utf8_buf[0..len]);
                     },
                     else => try buf.append(self.alloc, esc),
@@ -107,6 +122,9 @@ pub const Parser = struct {
     }
 
     fn parseArray(self: *Parser) anyerror!Dynamic {
+        if (self.depth >= MAX_JSON_DEPTH) return error.JsonDepthError;
+        self.depth += 1;
+        defer self.depth -= 1;
         _ = self.consume(); // eat '['
         var list = std.ArrayList(Dynamic).empty;
         errdefer list.deinit(self.alloc);
@@ -137,6 +155,9 @@ pub const Parser = struct {
     }
 
     fn parseObject(self: *Parser) anyerror!Dynamic {
+        if (self.depth >= MAX_JSON_DEPTH) return error.JsonDepthError;
+        self.depth += 1;
+        defer self.depth -= 1;
         _ = self.consume(); // eat '{'
         var dict_dyn = Dynamic.initDict(self.alloc);
 
@@ -235,5 +256,6 @@ pub fn decode(src: []const u8, alloc: std.mem.Allocator) !Dynamic {
     var p = Parser{ .src = src, .alloc = alloc };
     const val = try p.parseValue();
     p.skipWhitespace();
+    if (p.pos != p.src.len) return error.JsonSyntaxError;
     return val;
 }

@@ -12,6 +12,7 @@ fn toSlice(d: Dynamic) []const u8 {
 pub fn URLError(reason_arg: Dynamic) anyerror!Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
+    _ = d.setSubscript(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true));
     _ = d.setSubscript(Dynamic.initStr("reason"), reason_arg);
     const pair = [_]Dynamic{reason_arg};
     _ = d.setSubscript(Dynamic.initStr("args"), Dynamic.initTuple(alloc, &pair));

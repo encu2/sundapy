@@ -12,6 +12,7 @@ fn toSlice(d: Dynamic) []const u8 {
 pub fn Fault(faultCode_arg: Dynamic, faultString_arg: Dynamic) anyerror!Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
+    _ = d.setSubscript(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true));
     _ = d.setSubscript(Dynamic.initStr("faultCode"), faultCode_arg);
     _ = d.setSubscript(Dynamic.initStr("faultString"), faultString_arg);
 
@@ -34,6 +35,7 @@ pub fn Fault(faultCode_arg: Dynamic, faultString_arg: Dynamic) anyerror!Dynamic 
 pub fn Binary(data_arg: Dynamic) anyerror!Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
+    _ = d.setSubscript(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true));
     _ = d.setSubscript(Dynamic.initStr("data"), data_arg);
 
     const decode_fn = Dynamic{ .value = .{ .func_type_slice = struct {
@@ -51,6 +53,7 @@ pub fn Binary(data_arg: Dynamic) anyerror!Dynamic {
 pub fn DateTime(value_arg: Dynamic) anyerror!Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
+    _ = d.setSubscript(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true));
     _ = d.setSubscript(Dynamic.initStr("value"), value_arg);
 
     const decode_fn = Dynamic{ .value = .{ .func_type_slice = struct {
@@ -68,6 +71,7 @@ pub fn DateTime(value_arg: Dynamic) anyerror!Dynamic {
 pub fn ServerProxy(uri_arg: Dynamic) anyerror!Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
+    _ = d.setSubscript(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true));
     _ = d.setSubscript(Dynamic.initStr("_uri"), uri_arg);
 
     // Generic RPC call handler

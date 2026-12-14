@@ -20,14 +20,15 @@ pub const TileType = enum(u8) {
 };
 
 pub fn checkTileEqual(a: [*]const u32, b: [*]const u32, w: usize, h: usize, sa: usize, sb: usize) bool {
+    if (w == 0 or h == 0) return true;
     var y: usize = 0;
     while (y < h) : (y += 1) {
         const ra = a + y * sa;
         const rb = b + y * sb;
         var x: usize = 0;
         while (x + 2 <= w) : (x += 2) {
-            const p64_a: *const u64 = @ptrCast(@alignCast(ra + x));
-            const p64_b: *const u64 = @ptrCast(@alignCast(rb + x));
+            const p64_a: *align(4) const u64 = @ptrCast(ra + x);
+            const p64_b: *align(4) const u64 = @ptrCast(rb + x);
             if (p64_a.* != p64_b.*) return false;
         }
         while (x < w) : (x += 1) {
@@ -38,6 +39,7 @@ pub fn checkTileEqual(a: [*]const u32, b: [*]const u32, w: usize, h: usize, sa: 
 }
 
 pub fn checkTileSolid(src: [*]const u32, w: usize, h: usize, stride: usize) ?u32 {
+    if (w == 0 or h == 0) return null;
     const first = src[0];
     const first64: u64 = (@as(u64, first) << 32) | @as(u64, first);
     var y: usize = 0;
@@ -45,7 +47,7 @@ pub fn checkTileSolid(src: [*]const u32, w: usize, h: usize, stride: usize) ?u32
         const row = src + y * stride;
         var x: usize = 0;
         while (x + 2 <= w) : (x += 2) {
-            const p64: *const u64 = @ptrCast(@alignCast(row + x));
+            const p64: *align(4) const u64 = @ptrCast(row + x);
             if (p64.* != first64) return null;
         }
         while (x < w) : (x += 1) {
@@ -137,7 +139,7 @@ pub fn compressTilePalette4(src: [*]const u32, w: usize, h: usize, stride: usize
 }
 
 pub fn compressTileRle(src: [*]const u32, w: usize, h: usize, stride: usize, out: []u8) usize {
-    if (out.len < 5) return 0;
+    if (w == 0 or h == 0 or out.len < 5) return 0;
     var out_pos: usize = 0;
     var val: u32 = src[0];
     var len: u16 = 0;
@@ -171,7 +173,7 @@ pub fn compressTileRle(src: [*]const u32, w: usize, h: usize, stride: usize, out
 }
 
 pub fn compressTileDeltaRle(c: [*]const u32, p: [*]const u32, w: usize, h: usize, sc: usize, sp: usize, out: []u8) usize {
-    if (out.len < 5) return 0;
+    if (w == 0 or h == 0 or out.len < 5) return 0;
     var out_pos: usize = 0;
     var delta: u32 = c[0] ^ p[0];
     var len: u16 = 0;
@@ -206,6 +208,7 @@ pub fn compressTileDeltaRle(c: [*]const u32, p: [*]const u32, w: usize, h: usize
 }
 
 pub fn decompressTile(t: TileType, in: []const u8, prev: ?[*]const u32, dst: [*]u32, w: usize, h: usize, d_str: usize, p_str: usize) void {
+    if (w == 0 or h == 0) return;
     switch (t) {
         .clean => if (prev) |p| {
             for (0..h) |y| @memcpy(@as([*]u8, @ptrCast(dst + y * d_str))[0 .. w * 4], @as([*]const u8, @ptrCast(p + y * p_str))[0 .. w * 4]);
@@ -289,9 +292,9 @@ pub fn decompressTile(t: TileType, in: []const u8, prev: ?[*]const u32, dst: [*]
 }
 
 test "tile codecs roundtrip test" {
-    var src = [_]u32{0xFF112233} ** 256;
+    var src: [256]u32 = @splat(0xFF112233);
     for (0..128) |i| src[i] = 0xFFAABBCC;
-    var dst = [_]u32{0} ** 256;
+    var dst: [256]u32 = @splat(0);
     var out_buf: [1024]u8 = undefined;
 
     const p2_len = compressTilePalette2(&src, 16, 16, 16, &out_buf);

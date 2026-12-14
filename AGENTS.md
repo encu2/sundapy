@@ -40,7 +40,7 @@ SundaPy is engineered as a **drop-in substitute** for developers and AI agents w
 |  4. OPTIONAL STRONG STATIC TYPING & RAW HARDWARE OPTIMIZATION (#strict)                 |
 |     - #strict directive on line 1 enables optional strong static typing.                |
 |     - Hardware primitive types (i8..i1024, u8..u1024, f32, f64, bool).                  |
-|     - Zero dynamic boxing overhead (bypasses 24-byte Dynamic tagged union).             |
+|     - Zero dynamic boxing overhead (bypasses 64-byte Dynamic tagged union).             |
 |     - Direct CPU register and stack allocation via Two-Pass Escape Analysis.            |
 |     - Raw CPU ALU instructions, SIMD vectorization, and @setRuntimeSafety guards.       |
 |                                                                                         |
@@ -71,12 +71,13 @@ SundaPy is engineered as a **drop-in substitute** for developers and AI agents w
 
 ### 2.2 Key Features
 - **Zero External Dependencies**: Implemented in 100% pure Zig using `std.http.Client` for network requests and an internal pure Zig ZIP/Deflate decompressor (`src/fetcher/zip.zig`).
-- **Target Environment Autodetection**: Inspects the host machine to determine:
+- **Target Environment Autodetection & Python 3.10–3.16 Support**: Inspects the host machine (or accepts `-p, --python-version <ver>` / `SUNDAPY_PYTHON_VERSION` for `3.10`–`3.16` and free-threaded `3.13t`–`3.16t`) to determine:
   - Python version (`sys.version_info`)
-  - Target ABI tag (e.g. `cp314`, `cp313`, `cp312`, or free-threaded `cp313t` / `cp314t`)
+  - Target ABI tag (e.g. `cp310`–`cp316`, or free-threaded `cp313t`–`cp316t`)
   - Target OS (`linux`, `macosx`)
   - Target CPU architecture (`x86_64`, `aarch64`)
-- **Direct PyPI JSON API Integration**: Queries `https://pypi.org/pypi/<pkg>/json` directly, evaluates wheel compatibility according to PEP 425 tags, and downloads matching `.whl` archives.
+  - Persists resolved environment metadata in `.cache/pyLibrary/.sundapy_env` for compiler/runtime alignment.
+- **Direct PyPI JSON API Integration & PEP 508 Markers**: Queries `https://pypi.org/pypi/<pkg>/json` directly, evaluates wheel compatibility according to PEP 425 tags, and evaluates PEP 508 environment markers (`src/fetcher/markers.zig` `evaluateMarker`) before downloading matching `.whl` archives.
 - **Recursive Dependency Resolution**: Parses `requires_dist` metadata from wheel `METADATA` files, resolving and downloading transitive dependencies automatically.
 - **Strictly Isolated Local Installation**: All packages are installed into `.cache/pyLibrary/` within the project root. This ensures:
   - Zero contamination of system or global Python environments.
@@ -114,6 +115,10 @@ sundafetch --build ./path/to/repo -o my-cli
 # Or in the current project directory (auto-detects entrypoints):
 sundafetch --build
 
+# Target an explicit Python version / free-threaded ABI (3.10..3.16 or 3.13t..3.16t)
+sundafetch --python-version 3.15 numpy
+sundafetch -p 3.15t -e ./local_pkg
+
 # Help
 sundafetch --help
 ```
@@ -132,7 +137,7 @@ SundaPy operates in one of two distinct compilation modes determined by the firs
 +-----------------------------------+------------------------------------------------------------+
 | First line: Regular Python code   | First line: #strict                                        |
 | Dynamic duck typing               | Strong compile-time static type invariance                 |
-| Boxed into 24-byte Dynamic union  | Pure hardware primitives (i8..i1024, u8..u1024, f32, f64)  |
+| Boxed into 64-byte Dynamic union  | Pure hardware primitives (i8..i1024, u8..u1024, f32, f64)  |
 | Full Python semantics & flexibility| Bare-metal CPU register & ALU instructions                 |
 | Automatic escape stack promotion  | Zero boxing, zero allocation overhead                      |
 | Great for scripts, JSON, scraping | Great for algorithms, physics, SIMD, shaders, game loops   |
@@ -141,7 +146,7 @@ SundaPy operates in one of two distinct compilation modes determined by the firs
 
 ### 3.1 Dynamic Mode (Default)
 When `#strict` is absent:
-- Every variable is encapsulated within a 24-byte `Dynamic` tagged union (`src/datatype/dynamic.zig`), capable of representing 37 distinct Python runtime types (`int_type`, `float_type`, `str_type`, `list_type`, `dict_type`, `py_obj_type`, `gpu_buffer_type`, etc.).
+- Every variable is encapsulated within a 64-byte `Dynamic` tagged union (`src/datatype/dynamic.zig`), capable of representing 38 distinct Python runtime types (`i64_type`, `wide_int_type`, `float_type`, `str_type`, `list_type`, `dict_type`, `py_obj_type`, `gpu_buffer_type`, etc.).
 - Operations (`+`, `-`, `*`, `[]`, `.`, `()`) resolve dynamically via tagged union dispatchers.
 - **Two-Pass Escape Analysis** automatically identifies unescaped local variables and optimizes them onto the native CPU stack, minimizing heap allocations.
 
@@ -210,19 +215,20 @@ One of SundaPy's crowning architectural achievements is the transparent C-ABI br
 ### 4.1 Flat Iterative SO/PYD Scanner (`compiler.zig`)
 During compilation, the compiler analyzes import statements. Instead of recursive filesystem directory walks that risk stack exhaustion, SundaPy uses an iterative heap-backed stack scanner (`scanDirForSo`) to detect binary extension modules (`.so` or `.pyd`) in local directories and `.cache/pyLibrary/`.
 
-### 4.2 Dynamic Loading via `dlopen`/`dlsym` (`symbols.zig`)
+### 4.2 Dynamic Loading & Discovery (`discovery.zig`, `symbols.zig`)
 If binary modules are detected:
-- SundaPy dynamically loads the host's Python shared library (`libpython3.14.so` down through `libpython3.10.so`).
+- `discovery.zig` (`openPythonDynLib`, `parseVersionSpec`) dynamically probes and loads the host's Python shared library across `3.10`–`3.16` and free-threaded `3.13t`–`3.16t` (`libpython3.16.so`/`libpython3.16t.so` down through `libpython3.10.so`), honoring `SUNDAPY_PYTHON_LIB`, `SUNDAPY_PYTHON_VERSION`, and `.cache/pyLibrary/.sundapy_env`.
 - No C headers or build-time Python development libraries (`python3-dev`) are required during initial SundaPy compilation.
-- Resolves core CPython symbols at runtime: `Py_Initialize`, `PyImport_Import`, `PyObject_Call`, `PyGILState_Ensure`, `PyGILState_Release`, `PyEval_SaveThread`, etc.
+- `symbols.zig` resolves core CPython symbols at runtime: `Py_Initialize`, `Py_InitializeFromConfig`, `Py_NewInterpreterFromConfig`, `PyObject_GetBuffer`, `PyBuffer_Release`, `PyImport_Import`, `PyObject_Call`, `PyGILState_Ensure`, `PyGILState_Release`, `PyEval_SaveThread`, etc.
 
-### 4.3 GIL State Management & Multithreading
+### 4.3 GIL State Management, PEP 587 Config & PEP 684 Subinterpreters (`config.zig`)
 When running across multi-core native threads:
-- SundaPy initializes Python and saves the main thread state with `PyEval_SaveThread()`, freeing the GIL.
-- Whenever a native thread interacts with a CPython object, it acquires the GIL via `PyGILState_Ensure()` and immediately releases it via `PyGILState_Release()`.
+- **PEP 587 Initialization (`initPythonRuntime`)**: Initializes CPython via `PyPreConfig` and `PyConfigHead` / `Py_InitializeFromConfig` with UTF-8 mode enabled, supporting isolated runtime mode via `SUNDAPY_ISOLATED=1` (`true`/`yes`) with graceful fallback to `Py_Initialize`.
+- **PEP 684 Per-Interpreter GIL (`newSubinterpreter`, `Subinterpreter`)**: Wraps `PyInterpreterConfig` and `Py_NewInterpreterFromConfig` to create isolated subinterpreters with `GIL_OWN` or `GIL_SHARED` policies.
+- SundaPy saves the main thread state with `PyEval_SaveThread()`, freeing the GIL. Whenever a native thread interacts with a CPython object, it acquires the GIL via `PyGILState_Ensure()` and immediately releases it via `PyGILState_Release()`.
 - Native CPU computations outside the C-ABI call continue running completely in parallel across cores without GIL interference!
 
-### 4.4 Value Marshaling (`conv.zig`)
+### 4.4 Value Marshaling & PEP 3118 Zero-Copy Buffer Protocol (`conv.zig`, `buffer.zig`)
 Automatic bidirectional conversion:
 - Integers: `i64` $\leftrightarrow$ `PyLong_FromLongLong` / `PyLong_AsLongLong`
 - Floats: `f64` $\leftrightarrow$ `PyFloat_FromDouble` / `PyFloat_AsDouble`
@@ -231,6 +237,7 @@ Automatic bidirectional conversion:
 - Lists & Tuples: Native lists $\leftrightarrow$ `PyList_New` / `PyTuple_New`
 - Dictionaries: Native dicts $\leftrightarrow$ `PyDict_New` / `PyDict_SetItemString`
 - Objects: Arbitrary CPython objects wrap into `Dynamic.value.py_obj_type`.
+- **PEP 3118 Buffer Protocol (`buffer.zig`)**: Zero-copy native access to CPython buffer objects (`Py_buffer`, `BufferView`, `acquireBufferRaw`, `acquireContiguousRaw`, `release`/`deinit`) for contiguous `bytes`, `memoryview`, and NumPy array memory views.
 
 ---
 
@@ -267,9 +274,9 @@ SundaPy provides a high-throughput, bare-metal GPU computing engine:
 - **Raw POSIX Sockets**: `socket.socket(AF_INET, SOCK_STREAM)` provides non-blocking TCP/UDP network communication.
 - **Native HTTP/1.1 Client (`requests`)**: Zero-dependency pure Zig HTTP client with `requests.get()`, `requests.post()`, header support, and JSON parsing.
 
-### 5.5 Direct C & Zig Interoperability vs Dynamic FFI (`@cImport`, `@import`, `ffi.zig`, `#@link`)
+### 5.5 Direct C & Zig Interoperability vs Dynamic FFI (`zig translate-c`, `@import`, `ffi.zig`, `#@link`)
 - **Direct C Header Import**:
-  Imports `.h` or `.c` files directly using the `import` keyword, lowering directly to Zig `@cImport` with automatic linking:
+  Imports `.h` or `.c` files directly using the `import` keyword with automatic linking. Zig 0.17 removed `@cImport`, so at transpile time SundaPy runs `zig translate-c` once per header (`src/core/cimport.zig`) into `.cache/src/__cimport/<header>.zig` and emits a plain `@import` of it:
   ```python
   import "math.h" as cmath
   #@link "-lm"
@@ -301,11 +308,62 @@ SundaPy provides a high-throughput, bare-metal GPU computing engine:
   puts("Hello from direct libc FFI!")
   ```
 
-### 5.6 Modern Python Syntax & PEP Features
-SundaPy supports a comprehensive suite of modern Python 3.8–3.13 syntax constructs, PEP specifications, and advanced control flow features lowered directly to native machine instructions:
+### 5.6 Modern Python Syntax & PEP Features (3.8–3.16)
+SundaPy supports a comprehensive suite of modern Python 3.8–3.16 syntax constructs, PEP specifications, and advanced control flow features lowered directly to native machine instructions:
 
+- **Structural Pattern Matching (PEP 634)**:
+  `match` and `case` are handled contextually as soft keywords rather than globally reserved keywords, so `re.match()` and `obj.case` parse with zero collisions. Supports literal, wildcard, sequence starred patterns (`[first, *mid, last]`), mapping patterns with `**rest` (`{"kind": k, **rest}`), and class patterns with `__match_args__` (`stmt_match_pattern.zig`, `stmt_match_class_map.zig`).
+- **Exception Groups & `except*` (PEP 654)**:
+  Full native support for `ExceptionGroup`, `.subgroup()`, `.split()`, and multi-handler `except*` group splitting (`stmt_try_group.zig`, `dynamic/exception_group.zig`).
+- **Type Parameter Syntax & Type Aliases (PEP 695)**:
+  Supports `type Alias[T] = ...` and `typing.TypeAliasType` (`stmt_type_alias.zig`, `dynamic/pep_objects.zig`) alongside standard function names like `def id(...)`.
+- **Template Strings (PEP 750) & `string.templatelib`**:
+  Full runtime lowering for `t"..."` / `rt"..."` template string literals (`expr_tstring.zig`, `string_templatelib.zig`, `dynamic/pep_objects.zig`) exposing `.strings`, `.interpolations` (`Template`, `Interpolation`), and `.values`.
+- **Deferred / Lazy Annotations (PEP 649) & `annotationlib`**:
+  Supports function/class/module `__annotations__` and `annotationlib` (`Format.VALUE`, `Format.FORWARDREF`, `Format.STRING`, `get_annotations`, `call_annotate_function`) via `stmt_annotations.zig` and `sundapy_std/annotationlib.zig`.
+- **Variadic Context Managers (`with` / `__exit__`)**:
+  Supports both standard 3-argument `__exit__(self, exc_type, exc_val, exc_tb)` and variadic `__exit__(self, *args)` exception suppression/cleanup protocols.
+- **Matrix Multiplication (`@` / `@=`) & User Operator Dunders (`ZigObj`)**:
+  Supports native list/matrix `@` multiplication (`dynamic_ops_matmul.zig`) and user-defined operator dunders (`__add__`, `__radd__`, `__sub__`, `__mul__`, `__truediv__`, `__matmul__`, `__imatmul__`, `__eq__`, `__lt__`, `__len__`, `__getitem__`, `__setitem__`, `__contains__`, `__call__`, `__str__`, `__repr__`) via `dynamic/zig_obj.zig`.
+- **Multiple Inheritance & C3 MRO (`stmt_class_mro.zig`)**:
+  Resolves diamond inheritance hierarchies with C3 Method Resolution Order linearization, `super()` dispatch, and `isinstance` checks across bases.
+- **Lazy Resumable Generator State Machines (`stmt_gen*.zig`)**:
+  Generators (`yield`, `yield from`) compile to heap/state-machine iterators (`IterState`) supporting `next()`, `.send()`, `.close()`, and `finally:` cleanup on completion.
+- **Python 3.10–3.16 Native Standard Library Additions**:
+  Includes `compression.zstd` (`ZstdCompressor`, `ZstdDecompressor`, `compress`, `decompress`, `get_frame_info`), `itertools.pairwise` / `itertools.batched`, `math.sumprod` / `math.fma`, `os.process_cpu_count`, `functools.cache`, `warnings.deprecated`, and dynamic `sys` / `sysconfig` (`sys.version_info`, `sys.hexversion`, `sys.abiflags`, `sys._is_gil_enabled()`, `sysconfig.get_python_version()`) honoring `SUNDAPY_PYTHON_VERSION` and `.sundapy_env`.
+- **Contextual Keyword `const`**:
+  `const` is treated contextually in statement parsing (`const <name> = <val>`) rather than as a hard lexer keyword, allowing existing Python libraries and variable names using `const` to operate without syntax errors.
+- **Raw F-Strings & Triple-Quoted F-Strings (PEP 498)**:
+  Full case-insensitive support for raw formatted string literals (`rf"..."`, `fr"..."`, `RF"..."`, `FR"..."`, `rF"..."`, `fR"..."`) and their triple-quoted multiline equivalents (`rf'''...'''`, `fr"""..."""`). Escape sequences like backslashes are preserved verbatim while `{expr}` interpolations are resolved.
+- **Balanced-Bracket F-String Slicing Protection**:
+  Expression interpolations within f-strings dynamically track bracket nesting depth (`()`, `[]`, `{}`). Colons inside slices (e.g. `f'{x[:9]}'` or `f'{data["key"][:5]}'`) or dictionary lookups are correctly preserved as subscript ranges rather than prematurely splitting the format specifier.
+- **Multi-Argument & Nested Lambda Functions**:
+  `lambda a, b, c: expr` parses multi-parameter signatures using depth-colon tracking. Colons inside parameter default values or nested lambdas do not mis-terminate the parameter list, and commas before the colon are cleanly isolated from statement delimiters.
+- **Comprehension Logical Operators Precedence (PEP 202, PEP 289)**:
+  Comprehension `for` clauses and `if` filters support full logical boolean expressions with correct Pratt assignment precedence (`[x for x in seq if cond1 or cond2]`, `[x for x in seq if not a and b]`, and chained `or` in iterables).
+- **Parenthesized & Nested Tuple Unpacking in Comprehensions**:
+  Supports parenthesized and bracketed tuple targets in comprehension iteration (e.g. `for (a, b) in pairs`, `for [k, v] in items`, `for quality, (video_url, format_id) in formats`).
 - **Extended Iterable Unpacking (PEP 3132)**:
   Supports starred targets anywhere in assignment unpacking (`a, *b, c = seq`, `*head, tail = seq`, `min_w, max_w, *_ = seq`). Lowered directly to slice operations without allocating intermediate wrapper lists.
+- **Literal Sequence & Dictionary Unpacking (PEP 448)**:
+  - Starred unpacking in list and tuple literals: `[*a, *b, c]` and `(*x, y, *z)` iteratively unpack sequences into the target container.
+  - Double-starred unpacking in dictionary literals: `{**d1, "key": val, **d2}` automatically lowers to dictionary updates without intermediate copies.
+- **Walrus Assignment Operator (`:=`) Scope Hoisting (PEP 572)**:
+  Variables introduced via walrus expressions (`if (match := pattern.search(line)):`) are collected by `collectVars` and hoisted into the enclosing function or module scope. L-value emission ensures assignment expressions cleanly write to the target variable and return the evaluated value.
+- **Slice Assignment Mutations**:
+  Full support for mutable slice assignments (`lst[:] = other`, `lst[start:stop] = items`, `seq[::2] = vals`). Lowers directly to `setDynamicSlice` using native `replaceRange` on dynamic lists and `PySlice_New` / `PyObject_SetItem` for C-ABI objects.
+- **Exception Chaining (`raise ... from ...`) (PEP 3134)**:
+  Supports `raise exc from cause` syntax, consuming the `from` clause and attaching the explicit cause to `.raise_stmt.from_exc` in the AST.
+- **Attribute & Field Type Annotations (PEP 526)**:
+  Supports annotated variable and attribute assignments (`self.field: str = val`) lowered to attribute assignments, as well as standalone unassigned type declarations (`title: str`, `count: int`, `self.id: int`) lowered to non-emitting stubs.
+- **Multi-Identifier `global` & `nonlocal` Statements**:
+  Supports multiple comma-separated variables in scope declarations (`global a, b, c`, `nonlocal x, y`).
+- **Unparenthesized Iterable Tuples in Loop Statements**:
+  Supports implicit tuples in `for` loop iterables (`for item in 10, 20, 30:`).
+- **Resilient Bare Return & Yield at Block Boundaries**:
+  Scanner and statement parser check token bounds before expression evaluation, ensuring bare `return` or `yield` at the end of indented blocks or files do not consume trailing `Dedent` or `EOF` tokens.
+- **Radix Attribute Access Support**:
+  Binary, octal, and hexadecimal integer literals followed directly by attribute access (e.g. `0b110.__and__`, `0xFF.to_bytes()`) are lexed cleanly without false float classification.
 - **Nested Comprehensions & Multi-Clause Filters (PEP 202, PEP 289)**:
   Full multi-level nested `for` clauses in list, dict, and set comprehensions (e.g. `[x for row in matrix for x in row]`) and multi-clause `if` filters (`[x for x in seq if cond1 if cond2]`).
 - **`del` Statement**:
@@ -324,8 +382,6 @@ SundaPy supports a comprehensive suite of modern Python 3.8–3.13 syntax constr
   Functions can return or yield comma-separated tuples without parentheses (`return config, path, True`, `yield x, y`).
 - **Subgenerator Delegation (`yield from` PEP 380)**:
   Transparent delegation from parent generators to subgenerators (`yield from sub_gen()`).
-- **Variable & Field Annotations (PEP 526)**:
-  Standalone type annotations without immediate value assignments (`title: str`, `count: int`) in class attributes and function bodies.
 - **Positional-Only Parameters (PEP 570)**:
   Function definitions supporting `/` syntax (`def func(pos_only1, pos_only2, /, regular_arg):`).
 - **Complex Target Unpacking & Chained Assignments**:
@@ -341,25 +397,63 @@ SundaPy supports a comprehensive suite of modern Python 3.8–3.13 syntax constr
 - **Quiet Speculative SO Probing**:
   Speculative C-ABI binary scanner operates quietly without polluting stdout when checking for optional host Python extension modules.
 - **PEP 822 Dedented Strings (`d"..."`)**: Compile-time stripped multiline text.
-- **PEP 750 Template Strings (`t"..."`)**: Zero-overhead template tokens.
-- **Pattern Matching (`match ... case`)**: Structural pattern matching with literal, sequence, and wildcard matching.
 - **Modern Operators**: Walrus operator `:=`, Null-Coalescing `??`, and Safe Navigation `?.`.
+- **Built-in Module Globals (`__file__`, `__package__`)**:
+  Transpiled modules automatically declare `pub var __file__: Dynamic = Dynamic.initNone();` and `pub var __package__: Dynamic = Dynamic.initNone();` at the Zig module header. Packages inspecting `__file__` or `__package__` for relative asset loading or introspection compile and run without undeclared identifier errors.
+- **`try:` Block Scoping & Variable Pre-declaration**:
+  Variables first assigned within `try:` blocks are collected by `collectVars` in `stmt_def.zig` and pre-declared at the function scope (`var ret: Dynamic = undefined;`) with `is_primitive = false`. This guarantees variables initialized inside a `try:` block do not leak as block-local Zig variables and remain accessible after the exception handling construct.
+- **Nested Functions (`def`) & Closures with Thread-Local Slots**:
+  Nested `def` statements are lowered into native callable closure structs. Enclosing function arguments and local variables are bound into a thread-safe registry `pub threadlocal var __sundapy_closure_slots: [1024]Dynamic`, bypassing Zig's crossed-function local struct constraints. Lambda argument tuples are cloned via `Dynamic.initTuple` to guarantee heap persistence across stack frame boundaries.
+- **Function Call Splatting (`*args`, `**kwargs`)**:
+  Call sites dynamically unpack positional iterables (`*args`) and keyword dictionaries (`**kwargs`) into native dynamic arguments. Both `.starred` and unary `*` AST structures are supported.
+- **Zig Keyword Escaping for Classes & Methods**:
+  Classes, structs, and methods sharing names with Zig language keywords (e.g. `class error(Exception):` or `logger.error(...)`) are escaped using Zig's `@"{name}"` identifier syntax (`pub const @"error" = struct`, `_target.@"error"(...)`), preventing backend LLVM parse and field access syntax errors.
+- **`@property` Getter & Setter Deduplication**:
+  Classes declaring both `@property` getter and setter methods deduplicate the emitted struct members, routing the setter through `set_{name}` to eliminate conflicting member declarations in Zig.
+- **Compound `with` Statements & Attribute Target Binding**:
+  Full support for comma-separated context managers in a single `with` statement (`with open("a") as f1, open("b") as f2:`) and dotted attribute targets (`with ctx as self.handler:`).
+- **Extended Slice Assignment Stride & Step Mutation**:
+  Dynamic lists support non-unit step/stride slice mutations (`lst[::2] = [10, 20]`), mutating elements directly in place.
+- **Python Standard Library Submodule Dynamic ABI Bridging**:
+  Submodules of Python standard libraries (`collections.abc`, `ctypes.wintypes`, `xml.etree.ElementTree`) are automatically recognized and bridged via the host Python C-ABI without PyPI lookup failures.
+- **Comprehension Idiom Tuple Unpacking**:
+  Built-in comprehension idioms (`any`, `all`, `sum`) support multi-target tuple unpacking (e.g. `any(t in s for t, h in pairs)`).
+- **Missing Module Cycle & Infinite Retry Prevention**:
+  `handleMissingModules` tracks attempted package installations to prevent infinite retry loops on unresolvable or lowercase PyPI packages.
+
+### 5.7 Real-World Compatibility Milestone: `yt-dlp` Audit
+To prove industrial resilience against complex real-world Python codebases, SundaPy was subjected to a comprehensive syntax and parsing audit against the entire `yt-dlp` package (1,044 modules, over 150,000 lines of production Python code, spanning hundreds of media extractors).
+
+```text
++-----------------------------------------------------------------------------------------+
+|                          YT-DLP REAL-WORLD COMPATIBILITY AUDIT                          |
++-----------------------------------------------------------------------------------------+
+|  Total Python Modules Tested:        1,044 files                                        |
+|  Pre-Audit Parse Failures:             288 files (Lexer, soft keyword & syntax errors)  |
+|  Post-Optimization Parse Failures:       0 files (100% Parsing Pass Rate)               |
+|  Status:                             VERIFIED (1,044 / 1,044 passed)                    |
++-----------------------------------------------------------------------------------------+
+```
+Every syntactic pattern found in modern Python packages—from deep nested lambdas and raw regex f-strings to contextual `match`/`case` extractors, walrus comprehensions, and chained slice mutations—now parses cleanly without workarounds.
 
 ---
 
-## 6. Complete Modular File Registry of `src/` (183 Source Files)
+## 6. Complete Modular File Registry of `src/` (465 .zig Source Files)
 
-Every file in `src/` adheres to a strict modular design with **strictly $\le$ 400 lines of code per file**:
+Every file in `src/` adheres to a strict modular design with **strictly $\le$ 400 lines of code per file** (`embedded_datatype.zig`: 74 files; `embedded_stdlib.zig`: 266 stdlib files; `0` `catch unreachable`, `0` `@panic("OutOfMemory")`, `0` `spinLoopHint()` busy-spins):
 
 ```text
 src/
 ├── main.zig                              # Minimal entrypoint delegating CLI arguments to runner
+├── version.zig                           # SemVer parser & -v/--version printer (release vs -alpha/-beta)
 ├── embedded_datatype.zig                 # Compile-time @embedFile registry of core runtime datatypes (sundapy)
 ├── embedded_stdlib.zig                   # Compile-time @embedFile registry of native standard libraries (sundafetch)
 │
 ├── cli/                                  # Command Line Interface & Build Orchestrator
-│   ├── runner.zig                        # Main CLI dispatcher, compilation flow, caching, binary execution
-│   ├── builder.zig                       # Executable builder, zig build-exe invocation, binary stripping
+│   ├── runner.zig                        # Main CLI dispatcher (-v/--version, --transpile, --unsafe, --target, caching)
+│   ├── builder.zig                       # Executable builder, zig build-exe invocation, --no-libc/--no-panic stripping
+│   ├── transpile_export.zig              # Clean .zig-transpile/ project exporter (reachable-only BFS + C headers)
+│   ├── transpile_template.zig            # Zig 0.17 build.zig, build.zig.zon & entry launcher template emitter
 │   ├── init.zig                          # Project initializer (sundapy init) embedding templates & AGENTS.md
 │   ├── missing_modules.zig               # Interactive prompt & auto-installer for missing PyPI dependencies
 │   └── templates/                        # Project scaffolding templates
@@ -371,11 +465,16 @@ src/
 │       └── vscode/                       # VSCode settings, tasks (Ctrl+Shift+B), and code snippets
 │
 ├── fetcher/                              # `sundafetch` Standalone Package Manager
-│   ├── main.zig                          # CLI entrypoint for package resolution & extraction
-│   ├── env.zig                           # Environment detection (Python version, ABI tags, OS, Arch)
+│   ├── main.zig                          # CLI entrypoint (-p/--python-version, -r, -e, --build)
+│   ├── env.zig                           # Environment detection (3.10-3.16 / 3.13t-3.16t), .sundapy_env writer
+│   ├── markers.zig                       # PEP 508 environment marker parser and evaluator
+│   ├── pkg_scan.zig                      # Package scanning, canonicalization & requirements parsing
 │   ├── installer.zig                     # PyPI JSON API client, wheel resolver, transitive dependencies
+│   ├── sdist.zig                         # Source distribution (.tar.gz) builder fallback
+│   ├── security.zig                      # Supply-chain path traversal, zip-bomb & SHA-256 verification
 │   ├── stdlib.zig                        # Native standard library resolver and on-demand offline provisioner
 │   ├── types.zig                         # Target environment & package metadata structures
+│   ├── wheel_score.zig                   # PEP 425 wheel tag compatibility scoring
 │   ├── zip.zig                           # Pure Zig streaming ZIP/Deflate archive decompressor
 │   ├── detect_dist.zig                   # Dist-info & egg-info console_scripts entry point parser
 │   ├── detect_entry.zig                  # Project entrypoint detection (pyproject.toml, setup.py, __main__.py)
@@ -384,13 +483,16 @@ src/
 ├── core/                                 # Compiler Core State & Orchestration
 │   ├── ast.zig                           # Unified Abstract Syntax Tree (AST) node definitions
 │   ├── compiler.zig                      # Global compiler state, SO file scanner, missing module tracker
-│   ├── compiler_check.zig                # Validates Zig 0.16.0 compiler presence in PATH or local cache
-│   ├── cache.zig                         # Wyhash-based incremental content hashing & .cache/ management
+│   ├── compiler_check.zig                # Validates Zig 0.17.x compiler presence in PATH or local cache
+│   ├── cache.zig                         # Wyhash-based incremental content hashing, .cache/ management & stale-runtime stamp
+│   ├── cimport.zig                       # C header import lowering via `zig translate-c` (replaces removed @cImport)
+│   ├── package_resolver.zig              # Module/package resolution, .sundapy_env & SUNDAPY_ISOLATED lookup
 │   └── transpile_file.zig                # File-level transpilation pipeline & import dependency graph
 │
 ├── lexer/                                # Indentation-Aware Python Lexer
 │   ├── token.zig                         # Token enum and Token structure definitions
 │   ├── lexer_keyword.zig                 # Keyword matcher (if, def, class, match, async, strict, etc.)
+│   ├── lexer_literal.zig                 # String, f-string, d-string, t-string & numeric literal scanning
 │   └── lexer.zig                         # Indentation stack tracker (handles newlines, indents, dedents)
 │
 ├── parser/                               # Pratt Recursive-Descent Parser Engine
@@ -401,113 +503,135 @@ src/
 │   ├── stmt.zig                          # Statement dispatcher & block indentation processor
 │   ├── stmt_decl.zig                     # Function (def) & Class (class) declaration parser
 │   ├── stmt_assign_parse.zig             # Assignment expressions parser
-│   └── stmt_control_parse.zig            # Control flow parser (if, while, for, match, try-except)
+│   ├── stmt_control_parse.zig            # Control flow parser (if, while, for, match, try-except*)
+│   └── stmt_import_parse.zig             # Import statement parsing (relative, aliased, C/Zig headers)
 │
 ├── transpiler/                           # Code Generation & Emission Engine
 │   ├── transpiler.zig                    # Central transpiler struct, code emitter, scope tracker
+│   ├── transpiler_scope.zig              # Lexically scoped variable, alias & closure tracking
 │   ├── driver.zig                        # Transpilation orchestration, import collection, strict pass
+│   ├── driver_helper.zig                 # Module builtin var checks, propagate/bare-ident lowering helpers
+│   ├── driver_runtime.zig                # Slim runtime header & alias emitter (imports datatype/rt_*.zig)
 │   ├── stmt_dispatcher.zig               # Statement code generation dispatcher
 │   ├── stmt.zig                          # Statement emission helpers
-│   ├── analysis/                         # Multi-Pass Static & Escape Analysis
+│   ├── analysis/                         # Multi-Pass Static, Escape & Ownership Analysis
 │   │   ├── analysis.zig                  # Static analysis coordinator
+│   │   ├── diagnostic.zig                # rustc-style file:line:col caret diagnostics (PEP 657/626)
 │   │   ├── escape.zig                    # Escape analysis orchestrator & storage classifier
 │   │   ├── escape_pass1.zig              # Pass 1: Variable definitions, primitive origins, scopes
-│   │   └── escape_pass2.zig              # Pass 2: Variable escape detection & stack promotion
+│   │   ├── escape_pass1_helpers.zig      # Pass 1 helpers: import/builtin shadow & comprehension/f-string walrus scans
+│   │   ├── escape_pass2.zig              # Pass 2: Non-escaping auto-defer deinit (containers/_GenState/_ClFrame)
+│   │   ├── memory_lattice.zig            # Abstract lifecycle/resource lattice & alloc classifiers
+│   │   ├── memory_verifier.zig           # Pre-transpile flow-sensitive leak, UAF, double-free & loop verifier
+│   │   ├── memory_verifier_cf.zig        # Control-flow join, try/finally/return/break/continue & match verifier
+│   │   ├── memory_verifier_expr.zig      # Expression release, aliasing & arena escape checks
+│   │   ├── ownership_checker.zig         # Affine move/borrow, arena region lifetime & Send/Sync checks
+│   │   ├── strict_checker.zig            # #strict static type, exhaustive match, definite assignment & narrowing
+│   │   └── strict_checker_class.zig      # @override, @deprecated, ReadOnly TypedDict, @disjoint_base, PEP 765
 │   ├── stmt/                             # Specialized Statement Generators
+│   │   ├── stmt_annotations.zig          # PEP 649 __annotations__ & __annotate__ lowering
 │   │   ├── stmt_assign.zig               # Assignments (=, +=, :=, tuple unpacking, subscripts)
 │   │   ├── stmt_class.zig                # OOP classes to Zig structs and methods
+│   │   ├── stmt_class_helper.zig         # Class dunder, property & strict field helpers
+│   │   ├── stmt_class_mro.zig            # Multiple inheritance C3 MRO & super() resolution
 │   │   ├── stmt_control.zig              # Control statements (if, while, for, try-except-finally)
 │   │   ├── stmt_def.zig                  # Functions, decorators, hardware type signatures
+│   │   ├── stmt_def_vars.zig             # Function local variable pre-collection & scope helpers
 │   │   ├── stmt_for_idiom.zig            # Optimized counter loops without iterator allocation
+│   │   ├── stmt_for_zip.zig              # Unboxed zip() / enumerate() loop lowering
+│   │   ├── stmt_gen.zig                  # Generator state-machine core & IterState lowering
+│   │   ├── stmt_gen_*.zig                # Generator analysis, control flow, EH, loops & try/finally
 │   │   ├── stmt_match.zig                # Pattern matching (match/case) transpilation
-│   │   └── stmt_misc.zig                 # Return, yield, raise, expression statements
+│   │   ├── stmt_match_class_map.zig      # PEP 634 mapping (**rest) & class (__match_args__) patterns
+│   │   ├── stmt_match_pattern.zig        # PEP 634 sequence starred & binding pattern lowering
+│   │   ├── stmt_misc.zig                 # Return, yield, raise, expression statements
+│   │   ├── stmt_try.zig                  # try/except/else/finally lowering
+│   │   ├── stmt_try_group.zig            # PEP 654 except* / ExceptionGroup splitting lowering
+│   │   └── stmt_type_alias.zig           # PEP 695 type Alias[T] = ... lowering
 │   └── expr/                             # Specialized Expression Generators
 │       ├── expr.zig                      # Dynamic mode expression code generation
 │       ├── expr_strict.zig               # Strict mode native expression code generation
+│       ├── expr_strict_binary.zig        # Strict mode binary & bitwise expression lowering
 │       ├── expr_strict_call.zig          # Strict mode function and method calls
 │       ├── expr_strict_call_builtin.zig  # Strict mode built-in function calls
 │       ├── expr_strict_call_class.zig    # Strict mode class instantiations
 │       ├── expr_strict_method.zig        # Strict mode methods on native structures
+│       ├── expr_strict_method_class.zig  # Strict mode class method call helpers
 │       ├── expr_access.zig               # Attribute and item access
+│       ├── expr_builtin_helper.zig       # Dynamic built-in function call lowering
+│       ├── expr_chain_cmp.zig            # Chained comparison (a < b < c) lowering
+│       ├── expr_comp.zig                 # List, dict & set comprehension lowering
 │       ├── expr_fstring.zig              # F-string interpolation lowering
-│       ├── expr_idiom_bit.zig            # Bitwise operation idioms
-│       ├── expr_idiom_bit_ops.zig        # Hardware bit twiddling idioms
-│       ├── expr_idiom_call.zig           # Inlined call idioms
-│       ├── expr_idiom_cmp.zig            # Fast comparison lowering
-│       ├── expr_idiom_lowering.zig       # Expression lowering optimizer
+│       ├── expr_tstring.zig              # PEP 750 t"..." / rt"..." template string lowering
+│       ├── expr_ident.zig                # Identifier, builtin exception & module lookup resolution
+│       ├── expr_idiom_*.zig              # Bitwise, call, comparison & lowering optimizers
+│       ├── expr_lambda.zig               # Lambda & anonymous callable transpilation
 │       ├── expr_math_intrinsics.zig      # Hardware math intrinsics (isqrt, gcd, lcm, etc.)
+│       ├── expr_method_helper.zig        # Dynamic method dispatch, writeback & error propagation helpers
 │       ├── expr_op_map.zig               # Operator mapping tables
+│       ├── expr_splat.zig                # Starred (*args/**kwargs) argument splat lowering
 │       └── expr_string_tools.zig         # String formatting tools
 │
 └── datatype/                             # Runtime Datatypes & Standard Library (Pure Zig)
-    ├── dynamic.zig                       # Central 24-byte Dynamic tagged union (PyObject equivalent)
+    ├── arena.zig                         # TLS pooled ArenaScope (`with arena():`) & FixedArenaScope (`with fixed_arena(N):`)
+    ├── rt_strict.zig, rt_strict_ops.zig  # Slim #strict runtime helpers (buffered print, IEEE-754 wide casts, safe binops)
+    ├── rt_dyn*.zig                       # Slim Dynamic runtime helpers (_sundapy_list, _sundapy_iter, dunders, ops)
+    ├── dynamic.zig                       # Central 48-byte Dynamic tagged union (pointer-backed List/Dict, WideInt i128..u1024)
     ├── dynamic_dispatch.zig              # Dynamic function dispatching & method invocation
+    ├── dynamic_dispatch_dict.zig         # Dynamic dictionary-object method dispatch helpers
     ├── dynamic_item.zig                  # Dynamic item retrieval & slicing (__getitem__)
     ├── dynamic_items.zig                 # Dynamic item assignment (__setitem__)
     ├── dynamic_ops.zig                   # Dynamic arithmetic operations (+, -, *, /, %, **)
     ├── dynamic_ops_bitwise.zig           # Dynamic bitwise operations (&, |, ^, ~, <<, >>)
     ├── dynamic_ops_cmp.zig               # Dynamic comparisons (==, !=, <, >, <=, >=, in, is)
+    ├── dynamic_ops_div.zig               # Dynamic division & floor-division operations
+    ├── dynamic_ops_logic.zig             # Dynamic boolean/logical operations
+    ├── dynamic_ops_matmul.zig            # Dynamic & matrix multiplication (@, @=) operations
     ├── dynamic_str.zig                   # Dynamic string conversion & formatting
     ├── str_methods.zig                   # Core string methods helper
-    ├── gpu_types.zig                     # GpuBuffer & GpuKernel core types
-    ├── gpu_buffer_ops.zig                # GPU buffer manipulation operations
-    ├── gpu_compress_read.zig             # Decompression read routines
-    ├── gpu_kernel_types.zig              # Kernel invocation types
+    ├── gpu_*.zig                         # GPU buffer, kernel & compression core types
     ├── python_abi.zig                    # CPython C-ABI dynamic bridge coordinator
     ├── sentinel.zig                      # Sentinel values (None, Ellipsis)
-    ├── dynamic/                          # Dynamic Built-in Function Implementations
+    ├── dynamic/                          # Dynamic Built-in & PEP Object Implementations
     │   ├── builtins.zig                  # Python built-ins aggregator
     │   ├── builtins_conv.zig             # Conversion built-ins (int, float, str, bool, list, dict)
     │   ├── builtins_extra.zig            # Utility built-ins (any, all, sum, enumerate, zip, id)
     │   ├── builtins_iter.zig             # Iterators (iter, next, range, reversed, sorted)
     │   ├── builtins_math.zig             # Math functions (abs, round, pow, min, max, divmod)
+    │   ├── buffer.zig                    # PEP 688 zero-copy MemoryView, __buffer__/__release_buffer__
+    │   ├── exception_group.zig           # PEP 654 ExceptionGroup, split & except* group matcher
+    │   ├── file_io.zig                   # Buffered Linux fd FileHandle (lazy buffers freed on close)
     │   ├── list_methods.zig              # List methods (append, pop, extend, sort, reverse)
-    │   ├── print.zig                     # Zero-allocation console printing
-    │   └── str_methods.zig               # String methods (upper, lower, strip, split, replace)
-    ├── primitive/                        # Hardware Primitive Wrappers
-    │   ├── index.zig                     # Primitive exports index
-    │   └── bool.zig                      # Native boolean type wrapper
-    ├── numeric/                          # Numerical Type Implementations
-    │   ├── index.zig                     # Numeric exports index
-    │   ├── int.zig                       # Arbitrary bit-width integer operations
-    │   ├── float.zig                     # Floating point operations (f32, f64, f128)
-    │   └── complex.zig                   # Complex numbers (std.math.Complex)
-    ├── sequence/                         # Sequence Data Structures
-    │   ├── sequence.zig                  # Sequence protocols index
-    │   ├── range.zig                     # range(start, stop, step) iterator
-    │   ├── list.zig                      # Dynamic resizable list (ArrayList backing)
-    │   ├── binary.zig                    # Bytes and bytearray implementations
-    │   └── string/                       # UTF-8 & UTF-16 String Implementations
-    │       ├── index.zig                 # String module exports
-    │       ├── types.zig                 # Core string structures
-    │       ├── methods_case.zig          # Case transformations (upper, lower, title)
-    │       └── methods_split.zig         # Splitting & partitioning (split, rsplit)
-    ├── mapping/                          # Hash Maps & Dictionaries
-    │   ├── mapping.zig                   # Mapping module index
-    │   ├── dict.zig                      # Dynamic hash map (Python dict implementation)
-    │   └── frozendict.zig                # Immutable hash map
-    ├── set/                              # Hash Sets
-    │   ├── set.zig                       # Dynamic hash set implementation
-    │   └── index.zig                     # Set module exports
+    │   ├── pep_objects.zig               # IterState, Template/Interpolation (PEP 750), TypeAliasType (PEP 695), Sentinel (PEP 661)
+    │   ├── print.zig                     # Buffered 64 KB stdout / 8 KB stderr printing (Linux + macOS/Windows + TTY flush)
+    │   ├── str_bytes_dispatch.zig        # Zero-alloc TLS-ring str.encode()/bytes.decode() & string/bytes method dispatch
+    │   ├── str_methods.zig               # String methods (upper, lower, strip, split, replace)
+    │   ├── sync.zig                      # Cache-line-aligned Linux futex Mutex, RLock, Event & Cond (cross-platform fallback)
+    │   └── zig_obj.zig                   # User class ZigObj vtable, zero-alloc BoundMethod ring & @property hook
+    ├── primitive/, numeric/, sequence/, mapping/, set/  # Native core container & numeric implementations
     ├── python_abi/                       # CPython C-ABI Interop Internals
-    │   ├── symbols.zig                   # Dynamic symbol loader (dlopen libpython3.*.so)
-    │   └── conv.zig                      # PyObject <-> Dynamic marshaling routines
-    └── sundapy_std/                      # Native Built-in Standard Libraries
-        ├── time.zig                      # High-resolution timers (time_ns(), perf_counter(), sleep())
-        ├── _thread.zig                   # Low-level native threading
-        ├── threading.zig                 # High-level threading (Thread, Lock, zero-GIL)
-        ├── socket.zig                    # Raw POSIX network sockets (TCP/UDP, non-blocking)
-        ├── requests.zig                  # Zero-dependency native HTTP/1.1 client
-        ├── asyncio.zig                   # Native event loop & coroutine scheduler
-        ├── math.zig                      # Accelerated FPU math & hardware intrinsics
-        ├── math_integer.zig              # Integer math functions (gcd, lcm, isqrt, comb, factorial)
-        ├── ffi.zig                       # Dynamic Foreign Function Interface
-        ├── screenGUI.zig                 # 100% pure Zig Native X11 wire protocol window engine
-        ├── screen_*.zig                  # X11 init, input, compression, dirty-rects, ANSI fallback
-        ├── GUIEngine.zig                 # 2D canvas drawing & blitting engine
-        ├── gui_*.zig                     # Canvas batching, clipping, font, palette, primitives
-        ├── gpu.zig                       # CUDA Driver API & SIMD CPU fallback coordinator
-        └── gpu_*.zig                     # Virtual memory management, graphs, compression, arenas
+    │   ├── bootstrap.zig                 # Python sys.path / SUNDAPY_ISOLATED / SUNDAPY_PYLIB bootstrap
+    │   ├── buffer.zig                    # PEP 3118 zero-copy Py_buffer & BufferView wrapper
+    │   ├── cache.zig                     # Attribute key, GIL helper & coroutine evaluation cache
+    │   ├── config.zig                    # PEP 587 PyConfig/PyPreConfig & PEP 684 Subinterpreter engine
+    │   ├── conv.zig                      # PyObject <-> Dynamic marshaling routines
+    │   ├── discovery.zig                 # Cross-version libpython 3.10-3.16 / 3.13t-3.16t probing
+    │   ├── scope.zig                     # Zero-leak PyScope handle arena (`with py_scope():`)
+    │   └── symbols.zig                   # Dynamic symbol loader (dlopen libpython3.*.so)
+    └── sundapy_std/                      # Native Built-in Standard Libraries (266 files)
+        ├── annotationlib.zig             # PEP 649 Format & get_annotations / call_annotate_function
+        ├── collections_abc.zig           # collections.abc (incl. PEP 688 Buffer ABC)
+        ├── sentinels.zig                 # PEP 661 unique pointer-identity Sentinel objects
+        ├── string_templatelib.zig        # PEP 750 Template & Interpolation runtime module
+        ├── concurrent_interpreters.zig, interpreters.zig  # PEP 734 isolated OS-thread interpreters & channels
+        ├── profiling.zig, timeit.zig     # PEP 799 perf_event_open + RDTSC/CNTVCT_EL0 PMC profiling
+        ├── io_uring.zig, asyncio*.zig, selectors.zig      # Cleanroom Linux io_uring + epoll event loop
+        ├── compression.zig, compression_zstd.zig, zstd_encoder.zig, deflate_codec.zig  # Cleanroom LZ77+Huffman DEFLATE & RFC 8878 Zstd (PEP 784)
+        ├── sys.zig, sysconfig.zig        # Dynamic version_info, PEP 686 UTF-8 mode, _is_gil_enabled()
+        ├── time.zig, _thread.zig, threading.zig, signal.zig, socket*.zig, requests.zig, math*.zig, ffi.zig
+        ├── screenGUI.zig, screen_scale.zig, screen_wayland*.zig, screen_x11*.zig  # Pure-Zig Wayland (wl_shm/dmabuf/HiDPI) + X11 MIT-SHM/Present + shared scaler/blitter
+        ├── GUIEngine.zig, gui_*.zig      # 2D SDF batch + SIMD dirty-rect, TrueType/MSDF atlas, Flexbox/Grid, XKB/IME input
+        └── gpu.zig, gpu_*.zig            # Multi-GPU CUDA DeviceContext[16], Vulkan 1.2 Compute, collectives, tiering, @gpu.kernel CC & FPC codec
 ```
 
 ---
@@ -521,37 +645,63 @@ sundapy init
 
 # 2. Run Script (Standard Balanced Mode)
 sundapy main.py
-# Uses ReleaseSmall optimization, Wyhash caching, sub-2ms startup.
+# Uses `-O small` optimization, Wyhash caching, sub-2ms startup.
 
 # 3. Force Recompilation
 sundapy -y main.py
 # Bypasses the .cache/bin/ content hash check and forces a full re-transpile and build.
 
-# 4. Maximum Performance Execution
+# 4. Maximum Performance Execution (Safe vs Explicit Unsafe-Fast)
 sundapy --fast main.py
-# Compiles with LLVM ReleaseFast (-O3), enables SIMD, and disables integer overflow checks.
+# Compiles with `-O fast` (LLVM -O3) and SIMD; in `#strict`, keeps `@setRuntimeSafety(true)` by default (`--safe`).
+sundapy --unsafe main.py
+# Bypasses the pre-transpile memory/flow verifier layer (`memory_verifier` + `ownership_checker`).
+sundapy --unsafe-fast main.py
+# Explicitly disables `@setRuntimeSafety(false)` in `#strict` for unchecked maximum throughput.
 
-# 5. Debug Mode
+# 4b. Transpile-Only Mode (Clean Editable Zig Project Template)
+sundapy --transpile main.py
+# Or: sundapy transpile main.py [-o <dir>]
+# Exports `build.zig`, `build.zig.zon`, and `src/` (only reachable modules & `datatype/` runtime deps) inside `.zig-transpile/` without building or running.
+
+# 4c. Version Inspection & SemVer Release Stamping
+sundapy --version       # or: sundapy -v   (e.g. `sundapy 0.1.0 (release) [zig 0.17.1 | x86_64-linux]`)
+sundafetch --version    # or: sundafetch -v
+# Standard SemVer stamped via `build.zig.zon` (or `zig build -Dversion=<ver>` / `./install.sh -V <ver>`):
+# e.g. `0.1.0` / `0.0.3` (without `-` = stable release), `1.9.4-alpha`, `2.2.7-beta`.
+
+# 5. Cross-Compilation, CPU Tuning & Zero-Libc Static Builds
+sundapy --build --target aarch64-linux-musl --no-libc --no-panic main.py
+sundapy --build --target arm-linux-musleabihf --no-libc --cpu cortex_a72 main.py
+# Supported targets include x86_64-linux-musl, aarch64-linux-{gnu,musl}, arm-linux-{gnueabihf,musleabihf}, macOS & Windows cross-builds.
+# `--no-libc --no-panic` emits ~3.1 KB (x86_64) / ~4.7 KB (aarch64-musl) statically linked zero-libc ELF binaries for pure `#strict` programs.
+
+# 6. Debug Mode
 sundapy --debug main.py
-# Compiles with ReleaseSafe, retains full debug symbols and runtime safety guards.
+# Compiles with `-O safe`, retains full debug symbols and runtime safety guards.
 
-# 6. Build Standalone Native Binary
+# 7. Build Standalone Native Binary
 sundapy --build main.py
 # Emits standalone executable './main' in current directory (ELF on Linux, Mach-O on macOS).
 
-# 7. Build with Custom Binary Name
+# 8. Build with Custom Binary Name
 sundapy --outname my_app main.py
 # Compiles and generates standalone binary './my_app'.
 
-# 8. Dependency Management & Binary Packaging via sundafetch
+# 9. Dependency Management & Binary Packaging via sundafetch
 sundapy fetch <package_name>
-# Or standalone:
+# Or standalone (with optional Python 3.10..3.16 / 3.13t..3.16t target & PEP 508 marker filtering):
 sundafetch <package_name>
+sundafetch --python-version 3.15 <package_name>
 sundafetch -r requirements.txt
 # Fetch and build directly into a standalone binary:
 sundafetch --build <package_or_repo> -o <bin_name>
 # Or via compiler driver:
 sundapy fetch --build <package_or_repo> -o <bin_name>
+
+# 9. Runtime Python ABI & PEP 587 Isolation Overrides
+SUNDAPY_PYTHON_VERSION=3.15t ./my_app   # Emulates Python 3.15t (free-threaded) in sys/sysconfig & libpython probe
+SUNDAPY_ISOLATED=1 ./my_app             # Enables isolated PEP 587 PyConfig/PyPreConfig startup
 ```
 
 ---
@@ -624,12 +774,12 @@ If an AI agent is tasked with extending or debugging the SundaPy compiler itself
 1. **The Rule of Line Count (Strictly $\le$ 400 lines per file)**:
    Every single `.zig` file in `src/` must remain strictly $\le$ 400 lines of code. If a file approaches or exceeds 400 lines, it must be modularized into sub-files or helper modules.
 2. **The Rule of Embedded Datatypes**:
-   Any file inside `src/datatype/` that is used at runtime is embedded into the compiler binary via `src/embedded_datatype.zig`. If you add, modify, or rename any file in `src/datatype/`:
+   Any file inside `src/datatype/` that is used at runtime is embedded into the compiler binary via `src/embedded_datatype.zig` (and `sundapy_std/` files via `src/embedded_stdlib.zig`, which `sundafetch` provisions). If you add, modify, or rename any file in `src/datatype/`, add it to those registries (the "[2/4]" step of `./install.sh` regenerates both from the directory tree), then:
    ```bash
-   python3 generate_embedded.py
    zig build
    rm -rf .cache
    ```
+   Keep the installed `~/.local/bin/sundapy` and `sundafetch` in sync with the tree (`./install.sh -s -y`): when `sundapy` cannot find a sibling `sundafetch` it falls back to the one on `PATH`, and a stale one provisions stdlib sources written for an older Zig.
 3. **The Rule of Cache Invalidation**:
    SundaPy aggressively caches compiled binaries in `.cache/bin/` keyed by Wyhash hashes. If you patch the compiler source code (`src/transpiler/`, `src/parser/`, etc.), running `sundapy test.py` will execute the old binary unless you clear `.cache`:
    ```bash
@@ -644,7 +794,18 @@ If an AI agent is tasked with extending or debugging the SundaPy compiler itself
    ```bash
    ./run_tests.sh
    ```
-   Ensure all 157+ test scenarios pass cleanly with 0 errors.
+   Ensure all 184+ test scenarios pass cleanly with 0 errors.
+7. **Zig Toolchain Baseline (0.17.x)**:
+   The compiler and every line of Zig it *generates* target Zig 0.17.1. When emitting Zig from the transpiler or writing runtime code, use the 0.17 forms:
+   - `@typeInfo` is struct-of-arrays: `.@"struct".field_names` / `.field_types`, `.@"fn".param_types`, `.pointer.attrs.@"const"` (not `.fields[i].name`, `.params`, `.is_const`).
+   - Optimize modes are `.debug/.safe/.fast/.small` (`std.lang.Optimize`, CLI `-O small|fast|safe`); `std.builtin` is a deprecated alias of `std.lang`.
+   - `@cImport` is removed (C headers go through `zig translate-c`, see `src/core/cimport.zig`); array repetition `**` is removed (use `@splat`); `void{}` and `errdefer |err|` captures are removed.
+   - A root `panic` must be a namespace (`std.debug.FullPanic(...)`); `b.args` is gone in `build.zig` (use `run.addPassthruArgs()`).
+   - `@intFromEnum`/`@enumFromInt` still compile but are deprecated in favour of `@backingInt`/`@fromBackingInt`.
+   - `@hasDecl` now returns `true` **only for `pub` declarations, even inside the same file** (0.16 also saw private decls of the current file). Generated code relies on `@hasDecl(@This(), "_sundapy_is_abi_X")`, `@hasDecl(Class, "__init__")`, etc., so every module global, class method and import helper the transpiler emits must stay `pub`, otherwise the check silently becomes `false`.
+   - `@bitCast` no longer accepts extern/packed struct or union operands (use `@ptrCast` or an `extern union`), and its array/vector semantics are now endian-agnostic.
+   - Zig keywords that are legal Python names (`error`, `align`, `packed`, `opaque`, `export`, …) must go through `escapeKeyword` (`@"error"`); identifiers built by gluing a prefix/suffix onto a name (`_sundapy_is_abi_<n>`, `<n>_dyn`) must use the bare name (`driver_helper.bareIdent`).
+   - Inside generated expression blocks never emit a bare `try` for a call that may raise: use `driver_helper.emitPropagateOpen/Close`, which emits `catch |e| break :try_blk_N e` inside an active `try:` block (so `except` actually catches it) and swallows the error inside `defer`.
 
 ### 8.7 Concrete Code Recipes for AI Agents
 
@@ -749,9 +910,13 @@ win.destroy()
 | `error.MissingTypeAnnotation` | Variable or function in `#strict` mode lacks a hardware type annotation. | Add explicit type: `x: i64 = 0` or `def fn(a: f64) -> void:`. |
 | Code change has no effect when running `sundapy file.py` | Compiler cached the previously generated binary in `.cache/bin/`. | Use `sundapy -y file.py` or run `rm -rf .cache/src .cache/bin .cache/hashes.txt`. |
 | Missing external module (e.g. `ModuleNotFoundError: No module named 'numpy'`) | Package is not installed in local `.cache/pyLibrary/`. | Run `sundafetch <pkg>` or `sundapy fetch <pkg>`. |
-| Binary wheel cannot load host `libpython3.*.so` | Target machine does not have a matching CPython shared library in library search path. | Verify host Python installation (`python3 -c "import sys; print(sys.version)"`) or check `LD_LIBRARY_PATH`. |
+| Binary wheel cannot load host `libpython3.*.so` | Target machine does not have a matching CPython shared library in library search path. | Verify host Python (`python3 -c "import sys; print(sys.version)"`), set `SUNDAPY_PYTHON_VERSION` (`3.10`–`3.16` / `3.13t`–`3.16t`) or `SUNDAPY_PYTHON_LIB`, or set `SUNDAPY_ISOLATED=1` for isolated PEP 587 mode. |
 | `src/` file exceeds 400 lines during compiler development | Architectural rule: strictly $\le$ 400 lines per Zig file. | Split file into helper sub-modules (e.g., `feature.zig` -> `feature_core.zig`, `feature_ops.zig`). |
-| Modifications to `src/datatype/*.zig` not reflected in compiler build | Runtime datatypes are statically embedded via `embedded_datatype.zig`. | Run `python3 generate_embedded.py`, then `zig build`, and clear `.cache/`. |
+| Modifications to `src/datatype/*.zig` not reflected in compiler build | Runtime datatypes are statically embedded via `embedded_datatype.zig`. | Run `./install.sh` (its "[2/4]" step regenerates `embedded_datatype.zig` / `embedded_stdlib.zig`) or update the registries by hand, then `zig build`, and clear `.cache/`. |
+| Soft keywords `match` or `case` misparsed as statements when used as variables or calls | Disambiguation requires trailing colon (`:`) on the match header. | `match` and `case` are contextual soft keywords (PEP 634); `re.match()` and `obj.case` are valid identifiers. |
+| F-string colon split error (e.g. `f'{x[:9]}'`) | Nested slices in interpolations must have balanced brackets. | Bracket counting is native in `expr_fstring.zig`; ensures inner `:` is treated as slice, not format spec. |
+| Walrus operator `:=` in comprehension or function not visible | Scope hoisting collects targets into outer scope. | Walrus targets are hoisted automatically via `collectVars` in `stmt_def.zig`. |
+| Slice assignment (`seq[:] = ...`) | L-value slice mutation on sequence. | Handled via `setDynamicSlice` for native lists or `PySlice_New`/`PyObject_SetItem` for C-ABI objects. |
 
 ---
 

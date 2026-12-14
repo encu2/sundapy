@@ -9,20 +9,55 @@ fn toSlice(d: Dynamic) []const u8 {
     };
 }
 
+fn isSafeUrl(url: []const u8) bool {
+    if (url.len == 0 or url.len >= 2047) return false;
+    if (url[0] == '-') return false;
+    for (url) |c| {
+        if (c < 0x20 or c == 0x7F) return false;
+    }
+    return std.ascii.startsWithIgnoreCase(url, "http://") or
+        std.ascii.startsWithIgnoreCase(url, "https://") or
+        std.ascii.startsWithIgnoreCase(url, "file://") or
+        std.ascii.startsWithIgnoreCase(url, "about:");
+}
+
 fn launchBrowser(url: []const u8) bool {
+    if (!isSafeUrl(url)) return false;
     var url_buf: [2048]u8 = undefined;
-    if (url.len >= url_buf.len - 1) return false;
     @memcpy(url_buf[0..url.len], url);
     url_buf[url.len] = 0;
 
-    const pid = std.os.linux.fork();
-    if (pid == 0) {
-        const argv = [_:null]?[*:0]const u8{ "/usr/bin/xdg-open", @ptrCast(&url_buf), null };
-        const envp = [_:null]?[*:0]const u8{ null };
-        _ = std.os.linux.execve("/usr/bin/xdg-open", &argv, &envp);
-        _ = std.os.linux.exit(1);
+    const pid1_raw = std.os.linux.fork();
+    const pid1: isize = @bitCast(pid1_raw);
+    if (pid1 < 0) return false;
+    if (pid1 == 0) {
+        const pid2_raw = std.os.linux.fork();
+        const pid2: isize = @bitCast(pid2_raw);
+        if (pid2 == 0) {
+            const devnull = std.os.linux.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+            const dn: isize = @bitCast(devnull);
+            if (dn >= 0) {
+                const dn_fd: i32 = @intCast(dn);
+                _ = std.os.linux.dup2(dn_fd, 0);
+                _ = std.os.linux.dup2(dn_fd, 1);
+                _ = std.os.linux.dup2(dn_fd, 2);
+                if (dn_fd > 2) _ = std.os.linux.close(dn_fd);
+            }
+            const argv = [_:null]?[*:0]const u8{ "/usr/bin/xdg-open", @ptrCast(&url_buf), null };
+            const envp: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+            _ = std.os.linux.execve("/usr/bin/xdg-open", &argv, envp);
+            std.os.linux.exit_group(127);
+        }
+        std.os.linux.exit_group(if (pid2 >= 0) 0 else 1);
     }
-    return pid > 0;
+    var status: i32 = 0;
+    while (true) {
+        const wrc = std.os.linux.waitpid(@intCast(pid1), &status, 0);
+        const wi: isize = @bitCast(wrc);
+        if (wi < 0 and std.os.linux.errno(wrc) == .INTR) continue;
+        break;
+    }
+    return status == 0;
 }
 
 pub fn open(url_arg: Dynamic, new_arg: Dynamic, autoraise_arg: Dynamic) anyerror!Dynamic {
@@ -44,12 +79,16 @@ pub fn open_new_tab(url_arg: Dynamic) anyerror!Dynamic {
 pub fn get(using_arg: Dynamic) anyerror!Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
+    _ = d.setSubscript(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true));
     _ = d.setSubscript(Dynamic.initStr("name"), using_arg);
 
     const open_fn = Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
             if (args.len > 1) {
                 return open(args[1], Dynamic.initInt(0), Dynamic.initBool(true));
+            }
+            if (args.len == 1 and args[0].value == .str_type) {
+                return open(args[0], Dynamic.initInt(0), Dynamic.initBool(true));
             }
             return Dynamic.initBool(false);
         }
@@ -61,6 +100,9 @@ pub fn get(using_arg: Dynamic) anyerror!Dynamic {
             if (args.len > 1) {
                 return open_new(args[1]);
             }
+            if (args.len == 1 and args[0].value == .str_type) {
+                return open_new(args[0]);
+            }
             return Dynamic.initBool(false);
         }
     }.f } };
@@ -70,6 +112,9 @@ pub fn get(using_arg: Dynamic) anyerror!Dynamic {
         fn f(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
             if (args.len > 1) {
                 return open_new_tab(args[1]);
+            }
+            if (args.len == 1 and args[0].value == .str_type) {
+                return open_new_tab(args[0]);
             }
             return Dynamic.initBool(false);
         }

@@ -59,14 +59,15 @@ pub fn compressTile(
     stride_prev: usize,
     out: []u8,
 ) struct { tile_type: TileType, bytes_written: usize } {
-    const raw_bytes = tile_w * tile_h * 4;
-    stats_total_uncompressed += raw_bytes;
+    if (tile_w == 0 or tile_h == 0) return .{ .tile_type = .clean, .bytes_written = 0 };
+    const raw_bytes = (std.math.mul(usize, tile_w, tile_h) catch return .{ .tile_type = .raw, .bytes_written = 0 }) *| 4;
+    stats_total_uncompressed +|= raw_bytes;
 
     // 1. Delta check (identical clean tile)
     if (prev) |p| {
         if (checkTileEqual(curr, p, tile_w, tile_h, stride_curr, stride_prev)) {
-            stats_clean_tiles += 1;
-            stats_saved_bandwidth += raw_bytes;
+            stats_clean_tiles +|= 1;
+            stats_saved_bandwidth +|= raw_bytes;
             return .{ .tile_type = .clean, .bytes_written = 0 };
         }
     }
@@ -75,9 +76,9 @@ pub fn compressTile(
     if (checkTileSolid(curr, tile_w, tile_h, stride_curr)) |solid_color| {
         if (out.len >= 4) {
             std.mem.writeInt(u32, out[0..4], solid_color, .little);
-            stats_solid_tiles += 1;
-            stats_total_compressed += 4;
-            stats_saved_bandwidth += (raw_bytes - 4);
+            stats_solid_tiles +|= 1;
+            stats_total_compressed +|= 4;
+            stats_saved_bandwidth +|= (raw_bytes -| 4);
             return .{ .tile_type = .solid, .bytes_written = 4 };
         }
     }
@@ -85,9 +86,9 @@ pub fn compressTile(
     // 3. 2-Color Palette (1024 bytes -> 40 bytes, 25.6:1)
     if (tile_w == TILE_SIZE and tile_h == TILE_SIZE) {
         if (compressTilePalette2(curr, tile_w, tile_h, stride_curr, out)) |p2_len| {
-            stats_palette2_tiles += 1;
-            stats_total_compressed += p2_len;
-            stats_saved_bandwidth += (raw_bytes - p2_len);
+            stats_palette2_tiles +|= 1;
+            stats_total_compressed +|= p2_len;
+            stats_saved_bandwidth +|= (raw_bytes -| p2_len);
             return .{ .tile_type = .palette2, .bytes_written = p2_len };
         }
     }
@@ -95,9 +96,9 @@ pub fn compressTile(
     // 4. 4-Color Palette (1024 bytes -> 80 bytes, 12.8:1)
     if (tile_w == TILE_SIZE and tile_h == TILE_SIZE) {
         if (compressTilePalette4(curr, tile_w, tile_h, stride_curr, out)) |p4_len| {
-            stats_palette4_tiles += 1;
-            stats_total_compressed += p4_len;
-            stats_saved_bandwidth += (raw_bytes - p4_len);
+            stats_palette4_tiles +|= 1;
+            stats_total_compressed +|= p4_len;
+            stats_saved_bandwidth +|= (raw_bytes -| p4_len);
             return .{ .tile_type = .palette4, .bytes_written = p4_len };
         }
     }
@@ -106,9 +107,9 @@ pub fn compressTile(
     if (prev) |p| {
         const delta_len = compressTileDeltaRle(curr, p, tile_w, tile_h, stride_curr, stride_prev, out);
         if (delta_len > 0 and delta_len < raw_bytes) {
-            stats_rle_tiles += 1;
-            stats_total_compressed += delta_len;
-            stats_saved_bandwidth += (raw_bytes - delta_len);
+            stats_rle_tiles +|= 1;
+            stats_total_compressed +|= delta_len;
+            stats_saved_bandwidth +|= (raw_bytes -| delta_len);
             return .{ .tile_type = .delta_rle, .bytes_written = delta_len };
         }
     }
@@ -116,9 +117,9 @@ pub fn compressTile(
     // 6. Standard RLE check
     const rle_len = compressTileRle(curr, tile_w, tile_h, stride_curr, out);
     if (rle_len > 0 and rle_len < raw_bytes) {
-        stats_rle_tiles += 1;
-        stats_total_compressed += rle_len;
-        stats_saved_bandwidth += (raw_bytes - rle_len);
+        stats_rle_tiles +|= 1;
+        stats_total_compressed +|= rle_len;
+        stats_saved_bandwidth +|= (raw_bytes -| rle_len);
         return .{ .tile_type = .rle, .bytes_written = rle_len };
     }
 
@@ -144,12 +145,14 @@ pub fn compressFrame(
     h: usize,
     out: []u8,
 ) !usize {
+    if (w > std.math.maxInt(u16) or h > std.math.maxInt(u16)) return error.InvalidDimensions;
     const tiles_x = (w + TILE_SIZE - 1) / TILE_SIZE;
     const tiles_y = (h + TILE_SIZE - 1) / TILE_SIZE;
-    const total_tiles = tiles_x * tiles_y;
+    const total_tiles = try std.math.mul(usize, tiles_x, tiles_y);
+    if (total_tiles > std.math.maxInt(u32)) return error.InvalidDimensions;
 
     // Header: Magic 'SPCZ' (4B) + w (2B) + h (2B) + total_tiles (4B) = 12B
-    if (out.len < 12 + total_tiles * 2) return error.BufferTooSmall;
+    if (out.len < 12 or (out.len - 12) / 2 < total_tiles) return error.BufferTooSmall;
 
     @memcpy(out[0..4], "SPCZ");
     std.mem.writeInt(u16, out[4..6], @intCast(w), .little);
@@ -171,7 +174,7 @@ pub fn compressFrame(
 
             const res = compressTile(curr_ptr, prev_ptr, tw, th, w, w, &tile_temp);
 
-            if (write_pos + 3 + res.bytes_written > out.len) return error.BufferTooSmall;
+            if (res.bytes_written > std.math.maxInt(u16) or out.len - write_pos < 3 + res.bytes_written) return error.BufferTooSmall;
             out[write_pos] = @intFromEnum(res.tile_type);
             std.mem.writeInt(u16, out[write_pos + 1 .. write_pos + 3][0..2], @intCast(res.bytes_written), .little);
             write_pos += 3;
@@ -212,12 +215,12 @@ pub fn decompressFrame(
             const px = tx * TILE_SIZE;
             const tw = @min(TILE_SIZE, w - px);
 
-            if (read_pos + 3 > in.len) return error.InvalidData;
-            const tile_type: TileType = @enumFromInt(in[read_pos]);
+            if (in.len - read_pos < 3) return error.InvalidData;
+            const tile_type = std.enums.fromInt(TileType, in[read_pos]) orelse return error.InvalidData;
             const payload_len = std.mem.readInt(u16, in[read_pos + 1 .. read_pos + 3][0..2], .little);
             read_pos += 3;
 
-            if (read_pos + payload_len > in.len) return error.InvalidData;
+            if (in.len - read_pos < payload_len) return error.InvalidData;
             const tile_payload = in[read_pos .. read_pos + payload_len];
             read_pos += payload_len;
 
@@ -231,8 +234,8 @@ pub fn decompressFrame(
 
 test "tile solid compression round-trip" {
     resetStats();
-    var src = [_]u32{0xFF112233} ** 256;
-    var dst = [_]u32{0} ** 256;
+    var src: [256]u32 = @splat(0xFF112233);
+    var dst: [256]u32 = @splat(0);
     var out_buf: [1024]u8 = undefined;
 
     const res = compressTile(&src, null, 16, 16, 16, 16, &out_buf);
@@ -245,9 +248,9 @@ test "tile solid compression round-trip" {
 
 test "tile palette2 compression round-trip" {
     resetStats();
-    var src = [_]u32{0xFF112233} ** 256;
+    var src: [256]u32 = @splat(0xFF112233);
     for (0..128) |i| src[i] = 0xFFAABBCC;
-    var dst = [_]u32{0} ** 256;
+    var dst: [256]u32 = @splat(0);
     var out_buf: [1024]u8 = undefined;
 
     const res = compressTile(&src, null, 16, 16, 16, 16, &out_buf);
@@ -260,8 +263,8 @@ test "tile palette2 compression round-trip" {
 
 test "tile delta clean detection" {
     resetStats();
-    var src = [_]u32{0xFF556677} ** 256;
-    var prev = [_]u32{0xFF556677} ** 256;
+    var src: [256]u32 = @splat(0xFF556677);
+    var prev: [256]u32 = @splat(0xFF556677);
     var out_buf: [1024]u8 = undefined;
 
     const res = compressTile(&src, &prev, 16, 16, 16, 16, &out_buf);
@@ -273,14 +276,14 @@ test "frame compress and decompress round-trip" {
     resetStats();
     const w = 32;
     const h = 32;
-    var frame_src = [_]u32{0xFF00AA55} ** (w * h);
+    var frame_src: [w * h]u32 = @splat(0xFF00AA55);
     // Add some variation in quadrant 1
     for (0..16) |y| {
         for (0..16) |x| {
             frame_src[y * w + x] = if ((x + y) % 2 == 0) 0xFFFFFFFF else 0xFF000000;
         }
     }
-    var frame_dst = [_]u32{0} ** (w * h);
+    var frame_dst: [w * h]u32 = @splat(0);
     var compressed: [4096]u8 = undefined;
 
     const comp_size = try compressFrame(&frame_src, null, w, h, &compressed);

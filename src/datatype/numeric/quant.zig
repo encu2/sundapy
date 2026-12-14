@@ -113,11 +113,13 @@ pub fn fp8_e5m2_to_f32(raw: u8) f32 {
 const FP4_POSITIVE = [_]f32{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
 
 pub fn f32_to_fp4_e2m1(val: f32) u4 {
-    const is_neg = val < 0.0;
+    if (std.math.isNan(val)) return 0;
+    const is_neg = std.math.signbit(val);
     const abs_val = @abs(val);
+    if (abs_val >= 6.0) return if (is_neg) 0xF else 0x7;
 
     var best_code: u4 = 0;
-    var best_diff: f32 = 1e9;
+    var best_diff: f32 = std.math.inf(f32);
     for (FP4_POSITIVE, 0..) |target, code| {
         const diff = @abs(abs_val - target);
         if (diff < best_diff) {

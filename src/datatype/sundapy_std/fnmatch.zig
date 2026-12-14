@@ -1,5 +1,6 @@
 const std = @import("std");
 const Dynamic = @import("datatype/dynamic.zig").Dynamic;
+const arena = @import("datatype/arena.zig");
 
 fn toSlice(d: Dynamic) []const u8 {
     return switch (d.value) {
@@ -77,56 +78,55 @@ pub fn matchPattern(name: []const u8, pat: []const u8) bool {
 }
 
 pub fn fnmatchcase(name_arg: anytype, pat_arg: anytype) bool {
-    const name = toSlice(Dynamic.fromAny(name_arg));
-    const pat = toSlice(Dynamic.fromAny(pat_arg));
-    return matchPattern(name, pat);
+    return matchPattern(toSlice(Dynamic.fromAny(name_arg)), toSlice(Dynamic.fromAny(pat_arg)));
 }
 
 pub fn fnmatch(name_arg: anytype, pat_arg: anytype) bool {
     return fnmatchcase(name_arg, pat_arg);
 }
 
-pub fn filter(names_arg: anytype, pat_arg: anytype) Dynamic {
+pub fn filter(names_arg: anytype, pat_arg: anytype) anyerror!Dynamic {
     const names = Dynamic.fromAny(names_arg);
     const pat = toSlice(Dynamic.fromAny(pat_arg));
-    const alloc = std.heap.c_allocator;
+    const alloc = arena.alloc;
     var list = std.ArrayList(Dynamic).empty;
+    errdefer list.deinit(alloc);
 
     const count = names.len();
     var i: usize = 0;
     while (i < count) : (i += 1) {
         const item = names.getItem(i);
-        const s = toSlice(item);
-        if (matchPattern(s, pat)) {
-            list.append(alloc, item) catch unreachable;
+        if (matchPattern(toSlice(item), pat)) {
+            try list.append(alloc, item);
         }
     }
-    return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+    return Dynamic.initListWith(alloc, list);
 }
 
-pub fn translate(pat_arg: anytype) Dynamic {
+pub fn translate(pat_arg: anytype) anyerror!Dynamic {
     const pat = toSlice(Dynamic.fromAny(pat_arg));
-    const alloc = std.heap.c_allocator;
+    const alloc = arena.alloc;
     var res = std.ArrayList(u8).empty;
-    res.ensureTotalCapacity(alloc, pat.len + 12) catch unreachable;
-    res.appendSlice(alloc, "(?s:") catch unreachable;
+    errdefer res.deinit(alloc);
+    try res.ensureTotalCapacity(alloc, pat.len + 12);
+    try res.appendSlice(alloc, "(?s:");
     for (pat) |c| {
-        if (c == '*') res.appendSlice(alloc, ".*") catch unreachable
-        else if (c == '?') res.append(alloc, '.') catch unreachable
+        if (c == '*') try res.appendSlice(alloc, ".*")
+        else if (c == '?') try res.append(alloc, '.')
         else if (std.mem.indexOfScalar(u8, ".+(){}^$\\|", c) != null) {
-            res.append(alloc, '\\') catch unreachable;
-            res.append(alloc, c) catch unreachable;
-        } else res.append(alloc, c) catch unreachable;
+            try res.append(alloc, '\\');
+            try res.append(alloc, c);
+        } else try res.append(alloc, c);
     }
-    res.appendSlice(alloc, ")\\Z") catch unreachable;
-    return Dynamic.initStr(res.toOwnedSlice(alloc) catch unreachable);
+    try res.appendSlice(alloc, ")\\Z");
+    return Dynamic.initStr(try res.toOwnedSlice(alloc));
 }
 
 pub fn builtin_getattr(attr: []const u8) Dynamic {
-    if (std.mem.eql(u8, attr, "fnmatch")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 2) return error.TypeError; return Dynamic.initBool(fnmatch(a[0], a[1])); } }.f } };
-    if (std.mem.eql(u8, attr, "fnmatchcase")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 2) return error.TypeError; return Dynamic.initBool(fnmatchcase(a[0], a[1])); } }.f } };
-    if (std.mem.eql(u8, attr, "filter")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 2) return error.TypeError; return filter(a[0], a[1]); } }.f } };
-    if (std.mem.eql(u8, attr, "translate")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 1) return error.TypeError; return translate(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "fnmatch")) return .{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 2) return error.TypeError; return Dynamic.initBool(fnmatch(a[0], a[1])); } }.f } };
+    if (std.mem.eql(u8, attr, "fnmatchcase")) return .{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 2) return error.TypeError; return Dynamic.initBool(fnmatchcase(a[0], a[1])); } }.f } };
+    if (std.mem.eql(u8, attr, "filter")) return .{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 2) return error.TypeError; return filter(a[0], a[1]); } }.f } };
+    if (std.mem.eql(u8, attr, "translate")) return .{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 1) return error.TypeError; return translate(a[0]); } }.f } };
     return Dynamic.initNone();
 }
 

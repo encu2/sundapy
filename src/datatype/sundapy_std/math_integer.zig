@@ -9,6 +9,13 @@ const fact_table = [_]i64{
     6402373705728000, 121645100408832000, 2432902008176640000,
 };
 
+fn safeFloatToI64(f: f64) i64 {
+    if (!std.math.isFinite(f)) return 0;
+    const min_f: f64 = @floatFromInt(std.math.minInt(i64) + 1024);
+    const max_f: f64 = @floatFromInt(std.math.maxInt(i64) - 1024);
+    return @intFromFloat(std.math.clamp(@trunc(f), min_f, max_f));
+}
+
 fn toI64(d: anytype) i64 {
     const T = @TypeOf(d);
     if (T == Dynamic) {
@@ -16,29 +23,31 @@ fn toI64(d: anytype) i64 {
             .i64_type => |i| i,
             .i32_type => |i| @intCast(i),
             .u32_type => |u| @intCast(u),
-            .u64_type => |u| @intCast(u),
-            .float_type => |f| @intFromFloat(f),
+            .u64_type => |u| @intCast(@min(u, @as(u64, std.math.maxInt(i64)))),
+            .float_type => |f| safeFloatToI64(f),
             else => 0,
         };
     }
     if (T == comptime_int or @typeInfo(T) == .int) return @as(i64, @intCast(d));
-    if (T == comptime_float or @typeInfo(T) == .float) return @as(i64, @intFromFloat(d));
+    if (T == comptime_float or @typeInfo(T) == .float) return safeFloatToI64(@as(f64, d));
     return 0;
 }
 
 pub fn gcd(a: anytype, b: anytype) anyerror!Dynamic {
-    const val_a: u64 = @intCast(@abs(toI64(a)));
-    const val_b: u64 = @intCast(@abs(toI64(b)));
+    const val_a: u64 = @abs(toI64(a));
+    const val_b: u64 = @abs(toI64(b));
     const res = std.math.gcd(val_a, val_b);
+    if (res > std.math.maxInt(i64)) return error.OverflowError;
     return Dynamic.initInt(@intCast(res));
 }
 
 pub fn lcm(a: anytype, b: anytype) anyerror!Dynamic {
-    const val_a: u64 = @intCast(@abs(toI64(a)));
-    const val_b: u64 = @intCast(@abs(toI64(b)));
+    const val_a: u64 = @abs(toI64(a));
+    const val_b: u64 = @abs(toI64(b));
     if (val_a == 0 or val_b == 0) return Dynamic.initInt(0);
     const g = std.math.gcd(val_a, val_b);
-    const res = (val_a / g) * val_b;
+    const res = try std.math.mul(u64, val_a / g, val_b);
+    if (res > std.math.maxInt(i64)) return error.OverflowError;
     return Dynamic.initInt(@intCast(res));
 }
 
@@ -72,25 +81,22 @@ pub fn bit_length(n: anytype) anyerror!Dynamic {
 pub fn factorial(n: anytype) anyerror!Dynamic {
     const val = toI64(n);
     if (val < 0) return error.ValueError;
-    if (val <= 20) return Dynamic.initInt(fact_table[@intCast(val)]);
-    var acc: i64 = fact_table[20];
-    var i: i64 = 21;
-    while (i <= val) : (i += 1) {
-        acc *%= i;
-    }
-    return Dynamic.initInt(acc);
+    if (val > 20) return error.OverflowError;
+    return Dynamic.initInt(fact_table[@intCast(val)]);
 }
 
 pub fn binomial(n: anytype, k: anytype) anyerror!Dynamic {
     const n_val = toI64(n);
     var k_val = toI64(k);
-    if (k_val < 0 or k_val > n_val) return Dynamic.initInt(0);
+    if (n_val < 0 or k_val < 0 or k_val > n_val) return Dynamic.initInt(0);
     if (k_val == 0 or k_val == n_val) return Dynamic.initInt(1);
     if (k_val > n_val - k_val) k_val = n_val - k_val;
+    if (k_val == 1) return Dynamic.initInt(n_val);
     var c: u128 = 1;
     var i: i64 = 0;
     while (i < k_val) : (i += 1) {
         c = (c * @as(u128, @intCast(n_val - i))) / @as(u128, @intCast(i + 1));
+        if (c > std.math.maxInt(i64)) return error.OverflowError;
     }
     return Dynamic.initInt(@intCast(c));
 }

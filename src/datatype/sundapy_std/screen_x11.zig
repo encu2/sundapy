@@ -43,11 +43,12 @@ pub fn setInputFocus() void {
     std.mem.writeInt(u16, focus_buf[2..4], 3, .little);
     std.mem.writeInt(u32, focus_buf[4..8], types.x11_win_id, .little);
     std.mem.writeInt(u32, focus_buf[8..12], 0, .little);
-    _ = std.os.linux.write(types.x11_fd, &focus_buf, 12);
+    _ = types.writeFull(types.x11_fd, &focus_buf);
 }
 
 pub fn processX11Event(ev_buf: *const [32]u8, is_running_ptr: *bool) void {
     const ev_code = ev_buf[0] & 0x7f;
+    @import("screen_x11_present.zig").handleExtendedX11Event(ev_buf);
     if (ev_code == 33) {
         const msg_type = std.mem.readInt(u32, ev_buf[8..12], .little);
         const data0 = std.mem.readInt(u32, ev_buf[16..20], .little);
@@ -60,82 +61,24 @@ pub fn processX11Event(ev_buf: *const [32]u8, is_running_ptr: *bool) void {
         input.key_states[ev_buf[1]] = false;
     } else if (ev_code == 4) {
         setInputFocus();
-    } else if (ev_code == 12) {
-        // Expose event: force complete redraw
+    } else if (ev_code == 12 or ev_code == 22) {
+        // Expose or ConfigureNotify resize: force complete redraw
         dirty.markAllDirty();
     }
 }
 
 pub fn renderX11Buffer(buf: *GpuBuffer, w: usize, h: usize, is_running_ptr: *bool) void {
-    if (!types.x11_connected or types.x11_fd < 0) return;
+    if (!types.x11_connected or types.x11_fd < 0 or w == 0 or h == 0) return;
     const dest = types.x11_img_buf orelse return;
     const scale = types.x11_scale;
     const win_w = types.x11_win_w;
     const win_h = types.x11_win_h;
+    const win_pixels = @as(usize, win_w) * @as(usize, win_h);
+    if (win_w == 0 or win_h == 0 or dest.len < win_pixels * 4) return;
+    if (@intFromPtr(dest.ptr) % @alignOf(u32) != 0) return;
 
     const dst32: [*]u32 = @ptrCast(@alignCast(dest.ptr));
-    const src32: [*]const u32 = @ptrCast(@alignCast(buf.data.ptr));
-
-    var is_float_rgb = (buf.data.len >= w * h * 3);
-    if (is_float_rgb) {
-        var sample_idx: usize = 0;
-        while (sample_idx < @min(buf.data.len, 16)) : (sample_idx += 1) {
-            if (src32[sample_idx] != 0) {
-                if (((src32[sample_idx] >> 24) & 0xFF) == 0xFF) {
-                    is_float_rgb = false;
-                }
-                break;
-            }
-        }
-    }
-
-    if (scale == 1 and w == win_w and h == win_h) {
-        if (!is_float_rgb) {
-            const total_bytes = @as(usize, win_w) * win_h * 4;
-            const max_bytes = @min(total_bytes, buf.data.len * 4);
-            @memcpy(dest[0..max_bytes], @as([*]const u8, @ptrCast(src32))[0..max_bytes]);
-        } else {
-            const total_pixels = @min(w * h, buf.data.len / 3);
-            for (0..total_pixels) |i| {
-                const r: u32 = @intFromFloat(@min(255.0, @max(0.0, buf.data[i * 3])));
-                const g: u32 = @intFromFloat(@min(255.0, @max(0.0, buf.data[i * 3 + 1])));
-                const b: u32 = @intFromFloat(@min(255.0, @max(0.0, buf.data[i * 3 + 2])));
-                dst32[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
-            }
-        }
-    } else {
-        for (0..h) |sy| {
-            const sy_scaled = sy * scale;
-            for (0..w) |sx| {
-                var pixel_val: u32 = 0xFF000000;
-                if (is_float_rgb) {
-                    const src_idx = (sy * w + sx) * 3;
-                    if (src_idx + 2 < buf.data.len) {
-                        const r: u32 = @intFromFloat(@min(255.0, @max(0.0, buf.data[src_idx])));
-                        const g: u32 = @intFromFloat(@min(255.0, @max(0.0, buf.data[src_idx + 1])));
-                        const b: u32 = @intFromFloat(@min(255.0, @max(0.0, buf.data[src_idx + 2])));
-                        pixel_val = 0xFF000000 | (r << 16) | (g << 8) | b;
-                    }
-                } else {
-                    const src_idx = sy * w + sx;
-                    if (src_idx < buf.data.len) pixel_val = src32[src_idx];
-                }
-
-                var dy: usize = 0;
-                while (dy < scale) : (dy += 1) {
-                    const py = sy_scaled + dy;
-                    if (py >= win_h) break;
-                    const row_offset = py * @as(usize, win_w);
-                    var dx: usize = 0;
-                    while (dx < scale) : (dx += 1) {
-                        const px = sx * scale + dx;
-                        if (px >= win_w) break;
-                        dst32[row_offset + px] = pixel_val;
-                    }
-                }
-            }
-        }
-    }
+    @import("screen_scale.zig").blitToXrgb(dst32, win_w, win_h, buf.data, w, h, scale);
 
     // Compute dirty regions against previous buffer for partial update scanout
     const prev32 = pool.getPrevBuffer32();
@@ -176,14 +119,15 @@ pub fn renderX11Buffer(buf: *GpuBuffer, w: usize, h: usize, is_running_ptr: *boo
             std.mem.writeInt(u32, shm_pi[32..36], types.x11_shmseg_id, .little);
             const shm_offset = pool.getScanoutShmOffset();
             std.mem.writeInt(u32, shm_pi[36..40], shm_offset, .little);
-            _ = std.os.linux.write(types.x11_fd, &shm_pi, 40);
+            _ = types.writeFull(types.x11_fd, &shm_pi);
         } else {
-            const rows_per_chunk: u16 = 32;
-            var y_cur = bbox.y;
-            const y_end = bbox.y + bbox.h;
+            const row_bytes: usize = @as(usize, win_w) * 4;
+            const rows_per_chunk: u16 = @intCast(std.math.clamp((65535 * 4 - 24) / @max(4, row_bytes), 1, 32));
+            var y_cur = @min(win_h, bbox.y);
+            const y_end = @min(win_h, bbox.y +| bbox.h);
             while (y_cur < y_end) : (y_cur += rows_per_chunk) {
                 const chunk_h = @min(rows_per_chunk, y_end - y_cur);
-                const chunk_bytes: usize = @as(usize, win_w) * chunk_h * 4;
+                const chunk_bytes: usize = row_bytes * chunk_h;
                 const pi_hdr_len = 24;
                 const total_pi_len: u16 = @intCast((pi_hdr_len + chunk_bytes) / 4);
 
@@ -202,9 +146,9 @@ pub fn renderX11Buffer(buf: *GpuBuffer, w: usize, h: usize, is_running_ptr: *boo
                 pi_hdr[22] = 0;
                 pi_hdr[23] = 0;
 
-                _ = std.os.linux.write(types.x11_fd, &pi_hdr, 24);
-                const data_offset = @as(usize, y_cur) * win_w * 4;
-                _ = std.os.linux.write(types.x11_fd, dest.ptr + data_offset, chunk_bytes);
+                if (!types.writeFull(types.x11_fd, &pi_hdr)) break;
+                const data_offset = @as(usize, y_cur) * row_bytes;
+                if (!types.writeFull(types.x11_fd, dest[data_offset .. data_offset + chunk_bytes])) break;
             }
         }
     }
@@ -215,8 +159,10 @@ pub fn renderX11Buffer(buf: *GpuBuffer, w: usize, h: usize, is_running_ptr: *boo
     dirty.clearDirty();
 
     var ev_buf: [64]u8 = undefined;
-    while (true) {
+    var ev_iters: usize = 0;
+    while (ev_iters < 512) : (ev_iters += 1) {
         const ev_rc = @as(isize, @bitCast(std.os.linux.recvfrom(types.x11_fd, &ev_buf, 32, std.os.linux.MSG.DONTWAIT, null, null)));
+        if (ev_rc == -4) continue;
         if (ev_rc < 32) break;
         processX11Event(ev_buf[0..32], is_running_ptr);
     }
@@ -233,7 +179,7 @@ pub fn closeX11Window() void {
             detach_buf[1] = 2;
             std.mem.writeInt(u16, detach_buf[2..4], 2, .little);
             std.mem.writeInt(u32, detach_buf[4..8], types.x11_shmseg_id, .little);
-            _ = std.os.linux.write(types.x11_fd, &detach_buf, 8);
+            _ = types.writeFull(types.x11_fd, &detach_buf);
         }
 
         var destroy_buf: [8]u8 = undefined;
@@ -241,7 +187,7 @@ pub fn closeX11Window() void {
         destroy_buf[1] = 0;
         std.mem.writeInt(u16, destroy_buf[2..4], 2, .little);
         std.mem.writeInt(u32, destroy_buf[4..8], types.x11_win_id, .little);
-        _ = std.os.linux.write(types.x11_fd, &destroy_buf, 8);
+        _ = types.writeFull(types.x11_fd, &destroy_buf);
         _ = std.os.linux.close(types.x11_fd);
         types.x11_fd = -1;
     }

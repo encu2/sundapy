@@ -29,6 +29,9 @@ pub const DISTRO_CUDA_PATHS = [_][]const u8{
     "/lib/libcuda.so.1",
     "/usr/lib/aarch64-linux-gnu/libcuda.so.1",
     "/usr/lib/aarch64-linux-gnu/libcuda.so",
+    "/usr/lib/aarch64-linux-gnu/tegra/libcuda.so.1",
+    "/usr/lib/aarch64-linux-gnu/tegra/libcuda.so",
+    "/usr/lib/arm-linux-gnueabihf/libcuda.so.1",
     "/usr/local/cuda/lib64/libcuda.so.1",
     "/usr/local/cuda/lib64/libcuda.so",
     "/opt/cuda/lib64/libcuda.so",
@@ -42,10 +45,14 @@ pub const DISTRO_CUDA_PATHS = [_][]const u8{
 pub const DISTRO_VULKAN_PATHS = [_][]const u8{
     "/usr/lib/libvulkan.so.1",
     "/usr/lib/libvulkan.so",
+    "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+    "/usr/lib/aarch64-linux-gnu/libvulkan.so",
+    "/usr/lib/arm-linux-gnueabihf/libvulkan.so.1",
     "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
     "/usr/lib/x86_64-linux-gnu/libvulkan.so",
     "/usr/lib64/libvulkan.so.1",
     "/usr/lib64/libvulkan.so",
+    "/lib/aarch64-linux-gnu/libvulkan.so.1",
     "/lib/libvulkan.so.1",
     "libvulkan.so.1",
     "libvulkan.so",
@@ -54,6 +61,9 @@ pub const DISTRO_VULKAN_PATHS = [_][]const u8{
 pub const DISTRO_OPENCL_PATHS = [_][]const u8{
     "/usr/lib/libOpenCL.so.1",
     "/usr/lib/libOpenCL.so",
+    "/usr/lib/aarch64-linux-gnu/libOpenCL.so.1",
+    "/usr/lib/aarch64-linux-gnu/libOpenCL.so",
+    "/usr/lib/arm-linux-gnueabihf/libOpenCL.so.1",
     "/usr/lib/x86_64-linux-gnu/libOpenCL.so.1",
     "/usr/lib/x86_64-linux-gnu/libOpenCL.so",
     "/usr/lib64/libOpenCL.so.1",
@@ -87,14 +97,14 @@ pub var active_backend: BackendType = .none;
 pub var is_driver_initialized: bool = false;
 pub var cuda_device: CUdevice = 0;
 pub var cuda_context: CUcontext = null;
-pub var cuda_device_name: [256]u8 = [_]u8{0} ** 256;
+pub var cuda_device_name: [256]u8 = @splat(0);
 pub var cuda_device_name_len: usize = 0;
 pub var detected_lib_path: []const u8 = "";
 
 pub fn loadSymbol(handle: *anyopaque, comptime T: type, name: [*:0]const u8) ?T {
     const sym = dlsym(handle, name);
     if (sym == null) return null;
-    return @ptrCast(sym);
+    return @ptrCast(@alignCast(sym));
 }
 
 pub fn get_backend() anyerror!Dynamic {

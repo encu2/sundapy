@@ -3,10 +3,12 @@ const Dynamic = @import("../dynamic.zig").Dynamic;
 const ops = @import("../dynamic_ops.zig");
 const sequence = @import("../sequence.zig");
 const mapping = @import("../mapping.zig");
+const arena = @import("../arena.zig");
 
     pub fn list_append(self: *Dynamic, alloc: std.mem.Allocator, item: Dynamic) !Dynamic {
         if (self.value == .list_type) {
-            try self.value.list_type.items.append(alloc, item);
+            const list_alloc = self.value.list_type.activeAlloc(alloc);
+            try self.value.list_type.items.append(list_alloc, item);
             return Dynamic.initNone();
         }
         const m = self.builtin_getattr("append");
@@ -24,7 +26,8 @@ const mapping = @import("../mapping.zig");
             if (idx < 0) idx += len_i64;
             if (idx < 0) idx = 0;
             if (idx > len_i64) idx = len_i64;
-            try self.value.list_type.items.insert(alloc, @intCast(idx), item);
+            const list_alloc = self.value.list_type.activeAlloc(alloc);
+            try self.value.list_type.items.insert(list_alloc, @intCast(idx), item);
             return Dynamic.initNone();
         }
         const m = self.builtin_getattr("insert");
@@ -48,7 +51,7 @@ const mapping = @import("../mapping.zig");
         const m = self.builtin_getattr("remove");
         if (!m.isNone()) {
             const args = [_]Dynamic{item};
-            return try m.builtin_call(std.heap.c_allocator, &args, null);
+            return try m.builtin_call(arena.alloc, &args, null);
         }
         return error.AttributeError;
     }
@@ -60,7 +63,7 @@ const mapping = @import("../mapping.zig");
         }
         const m = self.builtin_getattr("reverse");
         if (!m.isNone()) {
-            return try m.builtin_call(std.heap.c_allocator, &.{}, null);
+            return try m.builtin_call(arena.alloc, &.{}, null);
         }
         return error.AttributeError;
     }
@@ -93,7 +96,7 @@ const mapping = @import("../mapping.zig");
         }
         const m = self.builtin_getattr("pop");
         if (!m.isNone()) {
-            return try m.builtin_call(std.heap.c_allocator, &.{}, null);
+            return try m.builtin_call(arena.alloc, &.{}, null);
         }
         return error.AttributeError;
     }
@@ -113,14 +116,14 @@ const mapping = @import("../mapping.zig");
             const m = self.builtin_getattr("pop");
             if (!m.isNone()) {
                 const args = [_]Dynamic{index};
-                return try m.builtin_call(std.heap.c_allocator, &args, null);
+                return try m.builtin_call(arena.alloc, &args, null);
             }
             return error.KeyError;
         }
         const m = self.builtin_getattr("pop");
         if (!m.isNone()) {
             const args = [_]Dynamic{index};
-            return try m.builtin_call(std.heap.c_allocator, &args, null);
+            return try m.builtin_call(arena.alloc, &args, null);
         }
         return error.AttributeError;
     }
@@ -136,22 +139,23 @@ const mapping = @import("../mapping.zig");
         }
         const m = self.builtin_getattr("clear");
         if (!m.isNone()) {
-            return try m.builtin_call(std.heap.c_allocator, &.{}, null);
+            return try m.builtin_call(arena.alloc, &.{}, null);
         }
         return error.AttributeError;
     }
     pub fn list_copy(self: Dynamic, alloc: std.mem.Allocator) !Dynamic {
         if (self.value == .list_type) {
             var new_list = std.ArrayList(Dynamic).empty;
+            errdefer new_list.deinit(alloc);
             try new_list.ensureTotalCapacity(alloc, self.value.list_type.items.items.len);
             for (self.value.list_type.items.items) |item| {
                 new_list.appendAssumeCapacity(item);
             }
-            return Dynamic.initList(new_list);
+            return try Dynamic.tryInitListFrom(alloc, new_list);
         } else if (self.value == .dict_type) {
             self.value.dict_type.lock();
             defer self.value.dict_type.unlock();
-            const new_dict = Dynamic.initDict(alloc);
+            const new_dict = try Dynamic.tryInitDict(alloc);
             var it = self.value.dict_type.map.iterator();
             while (it.next()) |entry| {
                 try new_dict.value.dict_type.put(entry.value_ptr.key, entry.value_ptr.value);
@@ -166,17 +170,18 @@ const mapping = @import("../mapping.zig");
     }
     pub fn list_extend(self: *Dynamic, alloc: std.mem.Allocator, iterable: Dynamic) !Dynamic {
         if (self.value == .list_type) {
+            const list_alloc = self.value.list_type.activeAlloc(alloc);
             if (iterable.value == .list_type) {
-                try self.value.list_type.items.appendSlice(alloc, iterable.value.list_type.items.items);
+                try self.value.list_type.items.appendSlice(list_alloc, iterable.value.list_type.items.items);
                 return Dynamic.initNone();
             } else if (iterable.value == .tuple_type) {
-                try self.value.list_type.items.appendSlice(alloc, iterable.value.tuple_type.items);
+                try self.value.list_type.items.appendSlice(list_alloc, iterable.value.tuple_type.items);
                 return Dynamic.initNone();
             } else {
                 const count = iterable.len();
                 var i: usize = 0;
                 while (i < count) : (i += 1) {
-                    try self.value.list_type.items.append(alloc, iterable.getItem(i));
+                    try self.value.list_type.items.append(list_alloc, iterable.getItem(i));
                 }
                 return Dynamic.initNone();
             }
@@ -190,7 +195,7 @@ const mapping = @import("../mapping.zig");
     }
     fn sortFn(context: void, a: Dynamic, b: Dynamic) bool {
         _ = context;
-        return a.lt(b).value.bool_type;
+        return a.lt(b).toBool();
     }
     
     pub fn list_sort(self: *Dynamic) !Dynamic {

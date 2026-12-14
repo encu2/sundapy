@@ -1,6 +1,8 @@
 .cache/
 .zig-cache/
+.zig-transpile/
 zig-out/
+test_box
 .playwright-mcp/
 __pycache__/
 *.pyc

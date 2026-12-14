@@ -108,7 +108,7 @@ const KernelTermios = extern struct {
     c_cflag: u32 = 0,
     c_lflag: u32 = 0,
     c_line: u8 = 0,
-    c_cc: [32]u8 = [_]u8{0} ** 32,
+    c_cc: [32]u8 = @splat(0),
     c_ispeed: u32 = 0,
     c_ospeed: u32 = 0,
 };
@@ -116,7 +116,8 @@ const KernelTermios = extern struct {
 inline fn asI64(d: Dynamic) !i64 {
     return switch (d.value) {
         .i64_type => |v| v, .i32_type => |v| v, .i16_type => |v| v, .i8_type => |v| v,
-        .u64_type => |v| @intCast(v), .u32_type => |v| v, .u16_type => |v| v, .u8_type => |v| v,
+        .u64_type => |v| if (v <= std.math.maxInt(i64)) @intCast(v) else error.Overflow,
+        .u32_type => |v| v, .u16_type => |v| v, .u8_type => |v| v,
         .bool_type => |v| if (v) 1 else 0,
         else => error.TypeError,
     };
@@ -124,19 +125,19 @@ inline fn asI64(d: Dynamic) !i64 {
 
 fn extractFd(alloc: std.mem.Allocator, obj: Dynamic) !i32 {
     if (asI64(obj)) |v| {
-        if (v < 0) return error.ValueError;
+        if (v < 0 or v > std.math.maxInt(i32)) return error.ValueError;
         return @intCast(v);
     } else |_| {}
     const f_attr = obj.builtin_getattr("fileno");
     if (!f_attr.isNone() and f_attr.isFunction()) {
         const v = try asI64(try f_attr.builtin_call(alloc, &.{}, null));
-        if (v < 0) return error.ValueError;
+        if (v < 0 or v > std.math.maxInt(i32)) return error.ValueError;
         return @intCast(v);
     }
     const fd_attr = obj.builtin_getattr("fd");
     if (!fd_attr.isNone()) {
         const v = try asI64(fd_attr);
-        if (v < 0) return error.ValueError;
+        if (v < 0 or v > std.math.maxInt(i32)) return error.ValueError;
         return @intCast(v);
     }
     return error.TypeError;
@@ -190,7 +191,8 @@ fn fn_tcsetattr(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) an
     if (attrs.len() != 7) return error.TypeError;
 
     var t = KernelTermios{};
-    _ = linux.ioctl(fd, TCGETS, @intFromPtr(&t));
+    const get_rc = linux.ioctl(fd, TCGETS, @intFromPtr(&t));
+    if (@as(isize, @bitCast(get_rc)) < 0) return error.OSError;
     t.c_iflag = @truncate(@as(u64, @bitCast(try asI64(attrs.getItem(0)))));
     t.c_oflag = @truncate(@as(u64, @bitCast(try asI64(attrs.getItem(1)))));
     t.c_cflag = @truncate(@as(u64, @bitCast(try asI64(attrs.getItem(2)))));
@@ -228,6 +230,7 @@ fn fn_tcsendbreak(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) 
     if (args.len < 2) return error.TypeError;
     const fd = try extractFd(alloc, args[0]);
     const dur = try asI64(args[1]);
+    if (dur < 0 or dur > std.math.maxInt(isize)) return error.ValueError;
     const rc = linux.ioctl(fd, if (dur > 0) @as(u32, 0x5425) else TCSBRK, if (dur > 0) @as(usize, @intCast(dur)) else 0);
     if (@as(isize, @bitCast(rc)) < 0) return error.OSError;
     return Dynamic.initNone();
@@ -236,8 +239,11 @@ fn fn_tcsendbreak(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) 
 fn fn_tcdrain(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
     if (args.len < 1) return error.TypeError;
     const fd = try extractFd(alloc, args[0]);
-    const rc = linux.ioctl(fd, TCSBRK, 1);
-    if (@as(isize, @bitCast(rc)) < 0) return error.OSError;
+    while (true) {
+        const rc = @as(isize, @bitCast(linux.ioctl(fd, TCSBRK, 1)));
+        if (rc < 0) { if (-rc == 4) continue; return error.OSError; }
+        break;
+    }
     return Dynamic.initNone();
 }
 
@@ -245,7 +251,8 @@ fn fn_tcflush(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anye
     if (args.len < 2) return error.TypeError;
     const fd = try extractFd(alloc, args[0]);
     const q = try asI64(args[1]);
-    const rc = linux.ioctl(fd, TCFLSH, @bitCast(q));
+    if (q < std.math.minInt(isize) or q > std.math.maxInt(isize)) return error.ValueError;
+    const rc = linux.ioctl(fd, TCFLSH, @as(usize, @bitCast(@as(isize, @intCast(q)))));
     if (@as(isize, @bitCast(rc)) < 0) return error.OSError;
     return Dynamic.initNone();
 }
@@ -254,7 +261,8 @@ fn fn_tcflow(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyer
     if (args.len < 2) return error.TypeError;
     const fd = try extractFd(alloc, args[0]);
     const act = try asI64(args[1]);
-    const rc = linux.ioctl(fd, TCXONC, @bitCast(act));
+    if (act < std.math.minInt(isize) or act > std.math.maxInt(isize)) return error.ValueError;
+    const rc = linux.ioctl(fd, TCXONC, @as(usize, @bitCast(@as(isize, @intCast(act)))));
     if (@as(isize, @bitCast(rc)) < 0) return error.OSError;
     return Dynamic.initNone();
 }

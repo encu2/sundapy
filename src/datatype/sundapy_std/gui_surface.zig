@@ -21,8 +21,10 @@ pub const IndexedSurface = struct {
     allocator: std.mem.Allocator,
 
     pub fn create(allocator: std.mem.Allocator, w: usize, h: usize, palette_id: u16) !*IndexedSurface {
+        const total = try std.math.mul(usize, w, h);
         const self = try allocator.create(IndexedSurface);
-        const mem = try allocator.alloc(u8, w * h);
+        errdefer allocator.destroy(self);
+        const mem = try allocator.alloc(u8, total);
         @memset(mem, 0);
 
         self.* = .{
@@ -65,16 +67,26 @@ pub const IndexedSurface = struct {
                 const span_len = @as(usize, @intCast(clipped.w));
                 @memset(self.pixels[span_start .. span_start + span_len], color_index);
             }
-        } else {
-            var px = x;
-            while (px < x + w) : (px += 1) {
-                self.drawPixel(px, y, color_index, effective_clip);
-                self.drawPixel(px, y + h - 1, color_index, effective_clip);
+        } else if (w > 0 and h > 0) {
+            const rx0 = @max(x, effective_clip.x);
+            const rx1 = @min(@as(i64, x) + @as(i64, w), @as(i64, effective_clip.right()));
+            const ry0 = @max(y, effective_clip.y);
+            const ry1 = @min(@as(i64, y) + @as(i64, h), @as(i64, effective_clip.bottom()));
+            const bot_y = @as(i64, y) + @as(i64, h) - 1;
+            const right_x = @as(i64, x) + @as(i64, w) - 1;
+            var px: i64 = rx0;
+            while (px < rx1) : (px += 1) {
+                self.drawPixel(@intCast(px), y, color_index, effective_clip);
+                if (bot_y >= effective_clip.y and bot_y < effective_clip.bottom()) {
+                    self.drawPixel(@intCast(px), @intCast(bot_y), color_index, effective_clip);
+                }
             }
-            var py = y;
-            while (py < y + h) : (py += 1) {
-                self.drawPixel(x, py, color_index, effective_clip);
-                self.drawPixel(x + w - 1, py, color_index, effective_clip);
+            var py: i64 = ry0;
+            while (py < ry1) : (py += 1) {
+                self.drawPixel(x, @intCast(py), color_index, effective_clip);
+                if (right_x >= effective_clip.x and right_x < effective_clip.right()) {
+                    self.drawPixel(@intCast(right_x), @intCast(py), color_index, effective_clip);
+                }
             }
         }
     }
@@ -114,36 +126,41 @@ pub const IndexedSurface = struct {
     }
 
     pub fn drawCircle(self: *IndexedSurface, cx: i32, cy: i32, rad: i32, color_index: u8, fill: bool, clip: ?ClipRect) void {
+        if (rad < 0) return;
+        const rad_c = @min(rad, 16384);
         const screen_rect = ClipRect.init(0, 0, @intCast(self.width), @intCast(self.height));
         const effective_clip = if (clip) |c| c.intersect(screen_rect) orelse return else screen_rect;
 
         if (fill) {
-            var dy = -rad;
-            while (dy <= rad) : (dy += 1) {
+            const r2 = @as(i64, rad_c) * @as(i64, rad_c);
+            const y0 = @max(-rad_c, effective_clip.y -| cy);
+            const y1 = @min(rad_c, effective_clip.bottom() -| 1 -| cy);
+            const x0 = @max(-rad_c, effective_clip.x -| cx);
+            const x1 = @min(rad_c, effective_clip.right() -| 1 -| cx);
+            var dy = y0;
+            while (dy <= y1) : (dy += 1) {
                 const py = cy + dy;
-                if (py < effective_clip.y or py >= effective_clip.bottom()) continue;
-                const r2 = rad * rad;
-                const dy2 = dy * dy;
-                var dx = -rad;
-                while (dx <= rad) : (dx += 1) {
-                    if (dx * dx + dy2 <= r2) {
-                        self.drawPixel(cx + dx, py, color_index, effective_clip);
+                const dy2 = @as(i64, dy) * @as(i64, dy);
+                var dx = x0;
+                while (dx <= x1) : (dx += 1) {
+                    if (@as(i64, dx) * @as(i64, dx) + dy2 <= r2) {
+                        self.drawPixel(cx +| dx, py, color_index, effective_clip);
                     }
                 }
             }
         } else {
             var x: i32 = 0;
-            var y: i32 = rad;
-            var d: i32 = 3 - 2 * rad;
+            var y: i32 = rad_c;
+            var d: i32 = 3 - 2 * rad_c;
             while (y >= x) {
-                self.drawPixel(cx + x, cy + y, color_index, effective_clip);
-                self.drawPixel(cx - x, cy + y, color_index, effective_clip);
-                self.drawPixel(cx + x, cy - y, color_index, effective_clip);
-                self.drawPixel(cx - x, cy - y, color_index, effective_clip);
-                self.drawPixel(cx + y, cy + x, color_index, effective_clip);
-                self.drawPixel(cx - y, cy + x, color_index, effective_clip);
-                self.drawPixel(cx + y, cy - x, color_index, effective_clip);
-                self.drawPixel(cx - y, cy - x, color_index, effective_clip);
+                self.drawPixel(cx +| x, cy +| y, color_index, effective_clip);
+                self.drawPixel(cx -| x, cy +| y, color_index, effective_clip);
+                self.drawPixel(cx +| x, cy -| y, color_index, effective_clip);
+                self.drawPixel(cx -| x, cy -| y, color_index, effective_clip);
+                self.drawPixel(cx +| y, cy +| x, color_index, effective_clip);
+                self.drawPixel(cx -| y, cy +| x, color_index, effective_clip);
+                self.drawPixel(cx +| y, cy -| x, color_index, effective_clip);
+                self.drawPixel(cx -| y, cy -| x, color_index, effective_clip);
                 x += 1;
                 if (d > 0) {
                     y -= 1;
@@ -156,15 +173,16 @@ pub const IndexedSurface = struct {
     }
 
     pub fn drawText(self: *IndexedSurface, str: []const u8, x: i32, y: i32, scale: usize, color_index: u8, clip: ?ClipRect) void {
-        const sc = @max(1, scale);
-        const char_step: i32 = @intCast(8 * sc);
+        const sc = std.math.clamp(scale, 1, 256);
+        const char_step_64: i64 = @intCast(8 * sc);
         const screen_rect = ClipRect.init(0, 0, @intCast(self.width), @intCast(self.height));
         const effective_clip = if (clip) |c| c.intersect(screen_rect) orelse return else screen_rect;
 
         for (str, 0..) |ch, i| {
-            const char_x = x + @as(i32, @intCast(i)) * char_step;
-            if (char_x + char_step <= effective_clip.x or char_x >= effective_clip.right()) continue;
-            if (y + char_step <= effective_clip.y or y >= effective_clip.bottom()) continue;
+            const char_x_64 = @as(i64, x) + @as(i64, @intCast(i)) * char_step_64;
+            if (char_x_64 + char_step_64 <= effective_clip.x or char_x_64 >= effective_clip.right()) continue;
+            if (@as(i64, y) + char_step_64 <= effective_clip.y or y >= effective_clip.bottom()) continue;
+            const char_x: i32 = @intCast(char_x_64);
 
             const glyph = gui_font.getPackedGlyph(ch);
             if (glyph == 0) continue;
@@ -249,6 +267,11 @@ pub const IndexedSurface = struct {
         dst.toDevice();
     }
 
+    inline fn safeByte(v: f32) u8 {
+        if (!std.math.isFinite(v)) return 0;
+        return @intFromFloat(std.math.clamp(v, 0.0, 255.0));
+    }
+
     pub fn compressFromGpu(self: *IndexedSurface, src: *const GpuBuffer) void {
         const palette = gui_palette.getSharedPalette(self.palette_id);
         const total = @min(self.width * self.height, src.data.len / 3);
@@ -256,10 +279,7 @@ pub const IndexedSurface = struct {
         var i: usize = 0;
         while (i < total) : (i += 1) {
             const s_idx = i * 3;
-            const r: u8 = @intFromFloat(std.math.clamp(src.data[s_idx], 0.0, 255.0));
-            const g: u8 = @intFromFloat(std.math.clamp(src.data[s_idx + 1], 0.0, 255.0));
-            const b: u8 = @intFromFloat(std.math.clamp(src.data[s_idx + 2], 0.0, 255.0));
-            self.pixels[i] = gui_palette.findNearestPaletteIndex(palette, r, g, b);
+            self.pixels[i] = gui_palette.findNearestPaletteIndex(palette, safeByte(src.data[s_idx]), safeByte(src.data[s_idx + 1]), safeByte(src.data[s_idx + 2]));
         }
     }
 
@@ -268,10 +288,7 @@ pub const IndexedSurface = struct {
         var i: usize = 0;
         while (i < total) : (i += 1) {
             const s_idx = i * 3;
-            const r: u8 = @intFromFloat(std.math.clamp(src.data[s_idx], 0.0, 255.0));
-            const g: u8 = @intFromFloat(std.math.clamp(src.data[s_idx + 1], 0.0, 255.0));
-            const b: u8 = @intFromFloat(std.math.clamp(src.data[s_idx + 2], 0.0, 255.0));
-            self.pixels[i] = gui_palette.findNearestPaletteFast(cache, r, g, b);
+            self.pixels[i] = gui_palette.findNearestPaletteFast(cache, safeByte(src.data[s_idx]), safeByte(src.data[s_idx + 1]), safeByte(src.data[s_idx + 2]));
         }
     }
 

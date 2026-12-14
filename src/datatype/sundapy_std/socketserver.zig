@@ -4,6 +4,7 @@ const Dynamic = @import("datatype/dynamic.zig").Dynamic;
 pub fn BaseRequestHandler(request: Dynamic, client_address: Dynamic, server_instance: Dynamic) anyerror!Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
+    _ = d.setSubscript(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true));
     _ = d.setSubscript(Dynamic.initStr("request"), request);
     _ = d.setSubscript(Dynamic.initStr("client_address"), client_address);
     _ = d.setSubscript(Dynamic.initStr("server"), server_instance);
@@ -47,6 +48,7 @@ pub fn DatagramRequestHandler(request: Dynamic, client_address: Dynamic, server_
 pub fn BaseServer(server_address: Dynamic, RequestHandlerClass: Dynamic) anyerror!Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
+    _ = d.setSubscript(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true));
     _ = d.setSubscript(Dynamic.initStr("server_address"), server_address);
     _ = d.setSubscript(Dynamic.initStr("RequestHandlerClass"), RequestHandlerClass);
     _ = d.setSubscript(Dynamic.initStr("socket"), Dynamic.initNone());

@@ -51,8 +51,9 @@ pub fn typeSize(type_id: u8) usize {
         TYPE_I8, TYPE_U8, TYPE_BOOL => 1,
         TYPE_I16, TYPE_U16 => 2,
         TYPE_I32, TYPE_U32, TYPE_F32 => 4,
-        TYPE_I64, TYPE_U64, TYPE_F64, TYPE_C_STR, TYPE_PTR => 8,
-        else => 8,
+        TYPE_I64, TYPE_U64, TYPE_F64 => 8,
+        TYPE_C_STR, TYPE_PTR => @sizeOf(usize),
+        else => @sizeOf(usize),
     };
 }
 
@@ -62,7 +63,8 @@ pub fn typeAlign(type_id: u8) usize {
         TYPE_I8, TYPE_U8, TYPE_BOOL => 1,
         TYPE_I16, TYPE_U16 => 2,
         TYPE_I32, TYPE_U32, TYPE_F32 => 4,
-        TYPE_I64, TYPE_U64, TYPE_F64, TYPE_C_STR, TYPE_PTR => 8,
-        else => 8,
+        TYPE_I64, TYPE_U64, TYPE_F64 => 8,
+        TYPE_C_STR, TYPE_PTR => @alignOf(usize),
+        else => @alignOf(usize),
     };
 }

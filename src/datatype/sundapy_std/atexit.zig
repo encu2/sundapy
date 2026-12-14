@@ -7,9 +7,14 @@ pub const Callback = struct {
     kwargs: ?Dynamic,
 };
 
-var mutex: std.atomic.Mutex = .unlocked;
+const sync = @import("datatype/dynamic/sync.zig");
+var mutex: sync.Mutex = .{};
 var callbacks = std.ArrayList(Callback).empty;
 var alloc_storage: ?std.mem.Allocator = null;
+
+fn lockMutex() void {
+    mutex.lock();
+}
 
 fn getAlloc() std.mem.Allocator {
     if (alloc_storage == null) {
@@ -41,51 +46,60 @@ pub fn register(func_arg: anytype, args_arg: anytype, kwargs_arg: anytype) Dynam
         }
     }
 
-    while (!mutex.tryLock()) {}
+    lockMutex();
     defer mutex.unlock();
 
     callbacks.append(alloc, Callback{
         .func = fn_d,
         .args = arg_items.toOwnedSlice(alloc) catch &.{},
         .kwargs = null,
-    }) catch {};
+    }) catch {
+        arg_items.deinit(alloc);
+    };
     return fn_d;
 }
 
 pub fn unregister(func_arg: anytype) void {
     const fn_d = Dynamic.fromAny(func_arg);
-    while (!mutex.tryLock()) {}
+    const alloc = getAlloc();
+    lockMutex();
     defer mutex.unlock();
 
     var i: usize = callbacks.items.len;
     while (i > 0) {
         i -= 1;
         if (dynFuncEql(callbacks.items[i].func, fn_d)) {
-            _ = callbacks.orderedRemove(i);
+            const removed = callbacks.orderedRemove(i);
+            if (removed.args.len > 0) alloc.free(removed.args);
         }
     }
 }
 
 pub fn _ncallbacks() i64 {
-    while (!mutex.tryLock()) {}
+    lockMutex();
     defer mutex.unlock();
     return @intCast(callbacks.items.len);
 }
 
 pub fn _clear() void {
-    while (!mutex.tryLock()) {}
+    const alloc = getAlloc();
+    lockMutex();
     defer mutex.unlock();
+    for (callbacks.items) |cb| {
+        if (cb.args.len > 0) alloc.free(cb.args);
+    }
     callbacks.clearRetainingCapacity();
 }
 
 pub fn _run_exitfuncs() void {
     const alloc = getAlloc();
     while (true) {
-        while (!mutex.tryLock()) {}
+        lockMutex();
         const maybe_cb = callbacks.pop();
         mutex.unlock();
         if (maybe_cb) |cb| {
             _ = cb.func.builtin_call(alloc, cb.args, cb.kwargs) catch {};
+            if (cb.args.len > 0) alloc.free(cb.args);
         } else {
             break;
         }
@@ -97,17 +111,20 @@ fn dyn_register(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynami
     if (args.len == 0) return error.TypeError;
     const fn_d = args[0];
     const rest = args[1..];
-    while (!mutex.tryLock()) {}
+    lockMutex();
     defer mutex.unlock();
 
-    const args_copy = alloc.alloc(Dynamic, rest.len) catch return fn_d;
-    @memcpy(args_copy, rest);
+    const args_copy: []Dynamic = if (rest.len > 0) alloc.alloc(Dynamic, rest.len) catch return fn_d else &.{};
+    if (rest.len > 0) @memcpy(args_copy, rest);
 
-    try callbacks.append(alloc, Callback{
+    callbacks.append(alloc, Callback{
         .func = fn_d,
         .args = args_copy,
         .kwargs = kwargs,
-    });
+    }) catch |err| {
+        if (args_copy.len > 0) alloc.free(args_copy);
+        return err;
+    };
     return fn_d;
 }
 

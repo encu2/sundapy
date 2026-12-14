@@ -90,16 +90,16 @@ pub fn getopt(args_dyn: anytype, shortopts_dyn: anytype, longopts_dyn: anytype) 
     }
 
     return Dynamic.initTuple(alloc, &[_]Dynamic{
-        Dynamic{ .value = .{ .list_type = .{ .items = opts_list } } },
-        Dynamic{ .value = .{ .list_type = .{ .items = rem_args } } },
+        Dynamic.initList(opts_list),
+        Dynamic.initList(rem_args),
     });
 }
 
 pub const gnu_getopt = getopt;
 
 pub fn builtin_getattr(attr: []const u8) Dynamic {
-    if (std.mem.eql(u8, attr, "getopt")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return getopt(a[0], a[1], if (a.len > 2) a[2] else Dynamic.initNone()); } }.f } };
-    if (std.mem.eql(u8, attr, "gnu_getopt")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return gnu_getopt(a[0], a[1], if (a.len > 2) a[2] else Dynamic.initNone()); } }.f } };
+    if (std.mem.eql(u8, attr, "getopt")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 2) return error.TypeError; return getopt(a[0], a[1], if (a.len > 2) a[2] else Dynamic.initNone()); } }.f } };
+    if (std.mem.eql(u8, attr, "gnu_getopt")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 2) return error.TypeError; return gnu_getopt(a[0], a[1], if (a.len > 2) a[2] else Dynamic.initNone()); } }.f } };
     return Dynamic.initNone();
 }
 

@@ -102,7 +102,9 @@ pub const InstanceBatcher = struct {
         max_lines: usize,
     ) !InstanceBatcher {
         const r_mem = try allocator.alloc(RectInstance, max_rects);
+        errdefer allocator.free(r_mem);
         const g_mem = try allocator.alloc(GlyphInstance, max_glyphs);
+        errdefer allocator.free(g_mem);
         const l_mem = try allocator.alloc(LineInstance, max_lines);
         return .{
             .rects = r_mem,
@@ -151,12 +153,13 @@ pub const InstanceBatcher = struct {
         scale: u8,
         col: ColorRGBA8,
     ) usize {
-        const sc = @max(1, scale);
-        const step = @as(i16, @intCast(8 * sc));
+        const sc: usize = @max(1, scale);
+        const step: i32 = @intCast(8 * sc);
         var added: usize = 0;
         for (str, 0..) |ch, i| {
-            const gx = x + @as(i16, @intCast(i)) * step;
-            if (self.pushGlyph(GlyphInstance.init(gx, y, ch, scale, col))) {
+            const gx32 = @as(i32, x) +| (@as(i32, @intCast(@min(i, 4096))) *| step);
+            if (gx32 < std.math.minInt(i16) or gx32 > std.math.maxInt(i16)) continue;
+            if (self.pushGlyph(GlyphInstance.init(@intCast(gx32), y, ch, scale, col))) {
                 added += 1;
             } else {
                 break;
@@ -173,7 +176,9 @@ pub const InstanceBatcher = struct {
     }
 
     pub fn flushRects(self: *InstanceBatcher, buf: *GpuBuffer, w: usize, h: usize, clip: ?ClipRect) void {
-        const screen_rect = ClipRect.init(0, 0, @intCast(w), @intCast(h));
+        const sw: i32 = @intCast(@min(w, @as(usize, std.math.maxInt(i32))));
+        const sh: i32 = @intCast(@min(h, @as(usize, std.math.maxInt(i32))));
+        const screen_rect = ClipRect.init(0, 0, sw, sh);
         const effective_clip = if (clip) |c| c.intersect(screen_rect) orelse return else screen_rect;
 
         var i: usize = 0;
@@ -202,7 +207,9 @@ pub const InstanceBatcher = struct {
     }
 
     pub fn flushGlyphs(self: *InstanceBatcher, buf: *GpuBuffer, w: usize, h: usize, clip: ?ClipRect) void {
-        const screen_rect = ClipRect.init(0, 0, @intCast(w), @intCast(h));
+        const sw: i32 = @intCast(@min(w, @as(usize, std.math.maxInt(i32))));
+        const sh: i32 = @intCast(@min(h, @as(usize, std.math.maxInt(i32))));
+        const screen_rect = ClipRect.init(0, 0, sw, sh);
         const effective_clip = if (clip) |c| c.intersect(screen_rect) orelse return else screen_rect;
 
         var i: usize = 0;
@@ -261,7 +268,9 @@ pub const InstanceBatcher = struct {
     }
 
     pub fn flushLines(self: *InstanceBatcher, buf: *GpuBuffer, w: usize, h: usize, clip: ?ClipRect) void {
-        const screen_rect = ClipRect.init(0, 0, @intCast(w), @intCast(h));
+        const sw: i32 = @intCast(@min(w, @as(usize, std.math.maxInt(i32))));
+        const sh: i32 = @intCast(@min(h, @as(usize, std.math.maxInt(i32))));
+        const screen_rect = ClipRect.init(0, 0, sw, sh);
         const effective_clip = if (clip) |c| c.intersect(screen_rect) orelse return else screen_rect;
 
         var i: usize = 0;
@@ -281,11 +290,11 @@ pub const InstanceBatcher = struct {
             const x1 = p1.x;
             const y1 = p1.y;
 
-            const dx = @abs(x1 - x0);
-            const dy = -@as(i32, @intCast(@abs(y1 - y0)));
+            const dx: i64 = @intCast(@abs(@as(i64, x1) - @as(i64, x0)));
+            const dy: i64 = -@as(i64, @intCast(@abs(@as(i64, y1) - @as(i64, y0))));
             const sx: i32 = if (x0 < x1) 1 else -1;
             const sy: i32 = if (y0 < y1) 1 else -1;
-            var err = @as(i32, @intCast(dx)) + dy;
+            var err: i64 = dx + dy;
 
             while (true) {
                 if (effective_clip.contains(x0, y0)) {
@@ -302,8 +311,8 @@ pub const InstanceBatcher = struct {
                     err += dy;
                     x0 += sx;
                 }
-                if (e2 <= @as(i32, @intCast(dx))) {
-                    err += @as(i32, @intCast(dx));
+                if (e2 <= dx) {
+                    err += dx;
                     y0 += sy;
                 }
             }
@@ -321,7 +330,9 @@ pub const InstanceBatcher = struct {
     }
 
     pub fn flushRectsIndexed(self: *InstanceBatcher, surf: anytype, clip: ?ClipRect) void {
-        const screen_rect = ClipRect.init(0, 0, @intCast(surf.width), @intCast(surf.height));
+        const sw: i32 = @intCast(@min(surf.width, @as(usize, std.math.maxInt(i32))));
+        const sh: i32 = @intCast(@min(surf.height, @as(usize, std.math.maxInt(i32))));
+        const screen_rect = ClipRect.init(0, 0, sw, sh);
         const effective_clip = if (clip) |c| c.intersect(screen_rect) orelse return else screen_rect;
 
         var i: usize = 0;
@@ -334,7 +345,9 @@ pub const InstanceBatcher = struct {
                 const row_start = @as(usize, @intCast(py)) * surf.width;
                 const span_start = row_start + @as(usize, @intCast(clipped.x));
                 const span_len = @as(usize, @intCast(clipped.w));
-                @memset(surf.pixels[span_start .. span_start + span_len], c_idx);
+                if (span_start <= surf.pixels.len and span_len <= surf.pixels.len - span_start) {
+                    @memset(surf.pixels[span_start .. span_start + span_len], c_idx);
+                }
             }
         }
     }

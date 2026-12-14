@@ -26,10 +26,22 @@ pub fn textdomain(domain: anytype) Dynamic {
 }
 
 pub fn builtin_getattr(attr: []const u8) Dynamic {
-    if (std.mem.eql(u8, attr, "gettext")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return gettext(a[0]); } }.f } };
-    if (std.mem.eql(u8, attr, "dgettext")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return dgettext(a[0], a[1]); } }.f } };
-    if (std.mem.eql(u8, attr, "ngettext")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return ngettext(a[0], a[1], a[2]); } }.f } };
-    if (std.mem.eql(u8, attr, "bindtextdomain")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return bindtextdomain(a[0], if (a.len > 1) a[1] else Dynamic.initNone()); } }.f } };
+    if (std.mem.eql(u8, attr, "gettext")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+        if (a.len < 1) return error.TypeError;
+        return gettext(a[0]);
+    } }.f } };
+    if (std.mem.eql(u8, attr, "dgettext")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+        if (a.len < 2) return error.TypeError;
+        return dgettext(a[0], a[1]);
+    } }.f } };
+    if (std.mem.eql(u8, attr, "ngettext")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+        if (a.len < 3) return error.TypeError;
+        return ngettext(a[0], a[1], a[2]);
+    } }.f } };
+    if (std.mem.eql(u8, attr, "bindtextdomain")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+        if (a.len < 1) return error.TypeError;
+        return bindtextdomain(a[0], if (a.len > 1) a[1] else Dynamic.initNone());
+    } }.f } };
     if (std.mem.eql(u8, attr, "textdomain")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return textdomain(if (a.len > 0) a[0] else Dynamic.initNone()); } }.f } };
     return Dynamic.initNone();
 }

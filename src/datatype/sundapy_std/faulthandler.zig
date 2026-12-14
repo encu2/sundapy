@@ -16,7 +16,7 @@ fn handleFault(sig: std.os.linux.SIG) callconv(.c) void {
     const msg = std.fmt.bufPrint(&buf, "Fatal Python/SundaPy error: Segmentation fault or fatal signal {d}\n\n", .{@intFromEnum(sig)}) catch "Fatal Python/SundaPy error\n\n";
     _ = std.os.linux.write(target_fd, msg.ptr, msg.len);
     dump_traceback_fd(target_fd, all_threads_enabled);
-    std.os.linux.exit(139);
+    std.os.linux.exit_group(139);
 }
 
 pub fn dump_traceback_fd(fd: i32, all_threads: bool) void {
@@ -25,20 +25,33 @@ pub fn dump_traceback_fd(fd: i32, all_threads: bool) void {
     _ = std.os.linux.write(fd, msg.ptr, msg.len);
 }
 
+fn resolveFd(d: Dynamic, default_fd: i32) i32 {
+    if (d.value == .i64_type) {
+        const v = d.value.i64_type;
+        if (v >= 0 and v <= std.math.maxInt(i32)) return @intCast(v);
+    }
+    const fa = d.builtin_getattr("fileno");
+    if (!fa.isNone() and fa.isFunction()) {
+        if (fa.builtin_call(std.heap.c_allocator, &.{}, null)) |r| {
+            if (r.value == .i64_type and r.value.i64_type >= 0 and r.value.i64_type <= std.math.maxInt(i32)) {
+                return @intCast(r.value.i64_type);
+            }
+        } else |_| {}
+    }
+    return default_fd;
+}
+
 pub fn enable(file_arg: anytype, all_threads_arg: anytype) void {
     const f_d = Dynamic.fromAny(file_arg);
     const at_d = Dynamic.fromAny(all_threads_arg);
 
-    target_fd = 2;
-    if (f_d.value == .i64_type) {
-        target_fd = @intCast(f_d.value.i64_type);
-    }
+    target_fd = resolveFd(f_d, 2);
     all_threads_enabled = at_d.toBool();
 
     var act: std.os.linux.Sigaction = .{
         .handler = .{ .handler = handleFault },
         .mask = std.os.linux.sigemptyset(),
-        .flags = 0,
+        .flags = std.os.linux.SA.RESETHAND,
     };
     _ = std.os.linux.sigaction(.SEGV, &act, null);
     _ = std.os.linux.sigaction(.FPE, &act, null);
@@ -73,10 +86,7 @@ pub fn is_enabled() bool {
 pub fn dump_traceback(file_arg: anytype, all_threads_arg: anytype) void {
     const f_d = Dynamic.fromAny(file_arg);
     const at_d = Dynamic.fromAny(all_threads_arg);
-    var fd: i32 = target_fd;
-    if (f_d.value == .i64_type) {
-        fd = @intCast(f_d.value.i64_type);
-    }
+    const fd: i32 = resolveFd(f_d, target_fd);
     dump_traceback_fd(fd, at_d.toBool());
 }
 

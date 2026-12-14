@@ -2,7 +2,7 @@ const std = @import("std");
 const Dynamic = @import("datatype/dynamic.zig").Dynamic;
 
 fn ref_call(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (a.len < 1) return error.TypeError;
+    if (a.len < 1 or a[0].value != .dict_type) return error.TypeError;
     return a[0].value.dict_type.get(Dynamic.initStr("_obj")) orelse Dynamic.initNone();
 }
 
@@ -34,8 +34,8 @@ pub fn WeakSet() Dynamic {
 }
 
 pub fn builtin_getattr(attr: []const u8) Dynamic {
-    if (std.mem.eql(u8, attr, "ref")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return ref(a[0]); } }.f } };
-    if (std.mem.eql(u8, attr, "proxy")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return proxy(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "ref")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 1) return error.TypeError; return ref(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "proxy")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 1) return error.TypeError; return proxy(a[0]); } }.f } };
     if (std.mem.eql(u8, attr, "WeakKeyDictionary")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return WeakKeyDictionary(); } }.f } };
     if (std.mem.eql(u8, attr, "WeakValueDictionary")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return WeakValueDictionary(); } }.f } };
     if (std.mem.eql(u8, attr, "WeakSet")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return WeakSet(); } }.f } };

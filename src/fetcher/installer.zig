@@ -17,13 +17,6 @@ pub fn fetchAndInstallPackage(
     pkg: []const u8,
     env: TargetEnv,
 ) ![][]const u8 {
-    if (!security.validatePackageName(pkg)) {
-        std.debug.print("Error: Invalid or insecure package name: '{s}'\n", .{pkg});
-        return error.InvalidPackageName;
-    }
-
-    std.debug.print("==> Resolving {s} from PyPI...\n", .{pkg});
-
     var client = std.http.Client{
         .allocator = allocator,
         .io = io,
@@ -34,6 +27,22 @@ pub fn fetchAndInstallPackage(
         client.ca_bundle = .empty;
         client.deinit();
     }
+    return fetchAndInstallPackageWithClient(allocator, io, &client, pkg, env);
+}
+
+pub fn fetchAndInstallPackageWithClient(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    client: *std.http.Client,
+    pkg: []const u8,
+    env: TargetEnv,
+) ![][]const u8 {
+    if (!security.validatePackageName(pkg)) {
+        std.debug.print("Error: Invalid or insecure package name: '{s}'\n", .{pkg});
+        return error.InvalidPackageName;
+    }
+
+    std.debug.print("==> Resolving {s} from PyPI...\n", .{pkg});
 
     const url = try std.fmt.allocPrint(allocator, "https://pypi.org/pypi/{s}/json/", .{pkg});
     defer allocator.free(url);
@@ -54,12 +63,11 @@ pub fn fetchAndInstallPackage(
     }
 
     var transfer_buf: [8192]u8 = undefined;
-    const transfer_reader = res.reader(&transfer_buf);
-
+    var decompress: std.http.Decompress = undefined;
     var decompress_buf: [std.compress.flate.max_window_len]u8 = undefined;
-    var flate = std.compress.flate.Decompress.init(transfer_reader, .gzip, &decompress_buf);
+    const body_reader = res.readerDecompressing(&transfer_buf, &decompress, &decompress_buf);
 
-    const body = try flate.reader.allocRemaining(allocator, .limited(16 * 1024 * 1024));
+    const body = try body_reader.allocRemaining(allocator, .limited(16 * 1024 * 1024));
     defer allocator.free(body);
 
     const parsed = try std.json.parseFromSlice(PypiResponse, allocator, body, .{
@@ -92,7 +100,7 @@ pub fn fetchAndInstallPackage(
     }
 
     if (best_url == null) {
-        const built_ok = sdist_mod.buildAndInstallSdist(allocator, io, pkg, env.environ_map) catch false;
+        const built_ok = sdist_mod.buildAndInstallSdist(allocator, io, pkg, env) catch false;
         if (!built_ok) {
             std.debug.print("No compatible wheel found for {s} on {s}/{s} ({s})\n", .{
                 pkg, env.os, env.arch, env.py_tag,
@@ -102,14 +110,11 @@ pub fn fetchAndInstallPackage(
     } else {
         const selected_url = best_url.?;
         const selected_filename = best_filename.?;
-
         if (!security.isSafeHttpsUrl(selected_url)) {
             std.debug.print("Error: Insecure download URL scheme for '{s}': {s}\n", .{ pkg, selected_url });
             return error.InsecureUrlProtocol;
         }
-
-        std.debug.print("  [+] Selected wheel: {s} (score: {})\n", .{ selected_filename, best_score });
-        std.debug.print("  [+] Downloading from: {s}\n", .{selected_url});
+        std.debug.print("  [+] Selected wheel: {s}\n", .{selected_filename});
 
         var dl_req = try client.request(.GET, try std.Uri.parse(selected_url), .{
             .redirect_behavior = @enumFromInt(5),
@@ -126,8 +131,9 @@ pub fn fetchAndInstallPackage(
         }
 
         const cwd = std.Io.Dir.cwd();
+        cwd.createDirPath(io, ".cache/pyLibrary/.tmp") catch {};
         const now_ns = std.Io.Clock.real.now(io).nanoseconds;
-        const tmp_path = try std.fmt.allocPrint(allocator, ".cache/pyLibrary/.tmp_dl_{s}_{d}.whl", .{ pkg, now_ns });
+        const tmp_path = try std.fmt.allocPrint(allocator, ".cache/pyLibrary/.tmp/{s}_{d}.whl", .{ pkg, now_ns });
         defer allocator.free(tmp_path);
         defer cwd.deleteFile(io, tmp_path) catch {};
 
@@ -199,23 +205,34 @@ pub fn fetchAndInstallPackage(
     if (parsed.value.info) |info| {
         if (info.requires_dist) |reqs| {
             for (reqs) |req_str| {
-                if (parseDependencySpec(allocator, req_str, env.os)) |dep_name| {
+                if (parseDependencySpecForTargetEnv(allocator, req_str, env)) |dep_name| {
                     try deps_list.append(allocator, dep_name);
                 }
             }
         }
     }
     if (deps_list.items.len == 0) {
-        sdist_mod.parseExtractedMetadataDeps(allocator, io, pkg, &deps_list) catch {};
+        sdist_mod.parseExtractedMetadataDepsForTargetEnv(allocator, io, pkg, &deps_list, env) catch {};
     }
 
     return try deps_list.toOwnedSlice(allocator);
 }
 
-pub fn parseDependencySpec(allocator: std.mem.Allocator, spec: []const u8, os: []const u8) ?[]const u8 {
+pub fn parseDependencySpecForTargetEnv(allocator: std.mem.Allocator, spec: []const u8, env: TargetEnv) ?[]const u8 {
     if (std.mem.indexOfScalar(u8, spec, ';')) |semi_idx| {
         const marker = spec[semi_idx + 1 ..];
-        if (!env_mod.isMarkerSupported(marker, os)) return null;
+        if (!env_mod.evaluateMarker(marker, env)) return null;
+    }
+    if (env_mod.parseRequirementLine(spec)) |pkg_name| {
+        return allocator.dupe(u8, pkg_name) catch null;
+    }
+    return null;
+}
+
+pub fn parseDependencySpec(allocator: std.mem.Allocator, spec: []const u8, os: []const u8, py_ver_num: u32) ?[]const u8 {
+    if (std.mem.indexOfScalar(u8, spec, ';')) |semi_idx| {
+        const marker = spec[semi_idx + 1 ..];
+        if (!env_mod.isMarkerSupportedForEnv(marker, os, py_ver_num)) return null;
     }
     if (env_mod.parseRequirementLine(spec)) |pkg_name| {
         return allocator.dupe(u8, pkg_name) catch null;

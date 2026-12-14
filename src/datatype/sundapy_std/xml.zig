@@ -9,8 +9,11 @@ fn toSlice(d: Dynamic) []const u8 {
     };
 }
 
+const MAX_XML_DEPTH: usize = 256;
+
 fn elem_get(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
     if (a.len < 2) return error.TypeError;
+    if (a[0].value != .dict_type) return error.TypeError;
     const s = a[0].value.dict_type;
     const attrib = s.get(Dynamic.initStr("attrib")) orelse return if (a.len > 2) a[2] else Dynamic.initNone();
     if (attrib.value == .dict_type) {
@@ -21,6 +24,7 @@ fn elem_get(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dyna
 
 fn elem_find(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
     if (a.len < 2) return error.TypeError;
+    if (a[0].value != .dict_type) return error.TypeError;
     const s = a[0].value.dict_type;
     const target_tag = toSlice(a[1]);
     const children_dyn = s.get(Dynamic.initStr("_children")) orelse return Dynamic.initNone();
@@ -39,6 +43,7 @@ fn elem_find(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dyn
 
 fn elem_findall(alloc: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
     if (a.len < 2) return error.TypeError;
+    if (a[0].value != .dict_type) return error.TypeError;
     const s = a[0].value.dict_type;
     const target_tag = toSlice(a[1]);
     const children_dyn = s.get(Dynamic.initStr("_children")) orelse return Dynamic.initList(.empty);
@@ -111,7 +116,38 @@ fn parseAttributes(alloc: std.mem.Allocator, attr_str: []const u8, attrib_dict: 
     }
 }
 
-fn parseNode(alloc: std.mem.Allocator, xml_text: []const u8) ?Dynamic {
+fn findCloseTag(haystack: []const u8, tag_name: []const u8, last: bool) ?usize {
+    if (tag_name.len == 0) return null;
+    var i: usize = 0;
+    var found: ?usize = null;
+    while (std.mem.indexOfPos(u8, haystack, i, "</")) |pos| {
+        const name_start = pos + 2;
+        if (haystack.len - name_start > tag_name.len and
+            std.mem.eql(u8, haystack[name_start .. name_start + tag_name.len], tag_name) and
+            haystack[name_start + tag_name.len] == '>')
+        {
+            if (!last) return pos;
+            found = pos;
+        }
+        i = name_start;
+    }
+    return found;
+}
+
+fn appendXmlEscaped(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8, is_attr: bool) void {
+    for (s) |c| {
+        switch (c) {
+            '&' => out.appendSlice(alloc, "&amp;") catch {},
+            '<' => out.appendSlice(alloc, "&lt;") catch {},
+            '>' => out.appendSlice(alloc, "&gt;") catch {},
+            '"' => if (is_attr) out.appendSlice(alloc, "&quot;") catch {} else out.append(alloc, '"') catch {},
+            else => out.append(alloc, c) catch {},
+        }
+    }
+}
+
+fn parseNode(alloc: std.mem.Allocator, xml_text: []const u8, depth: usize) ?Dynamic {
+    if (depth >= MAX_XML_DEPTH) return null;
     if (xml_text.len == 0 or xml_text[0] != '<') return null;
     const close_gt = std.mem.indexOfScalar(u8, xml_text, '>') orelse return null;
     const tag_header = xml_text[1..close_gt];
@@ -132,9 +168,7 @@ fn parseNode(alloc: std.mem.Allocator, xml_text: []const u8) ?Dynamic {
 
     if (is_self_closing) return elem;
 
-    var close_tag_buf: [128]u8 = undefined;
-    const close_tag = std.fmt.bufPrint(&close_tag_buf, "</{s}>", .{tag_name}) catch return elem;
-    const close_pos = std.mem.lastIndexOf(u8, xml_text[close_gt + 1 ..], close_tag) orelse return elem;
+    const close_pos = findCloseTag(xml_text[close_gt + 1 ..], tag_name, true) orelse return elem;
     const inner_content = xml_text[close_gt + 1 .. close_gt + 1 + close_pos];
 
     var children_list = std.ArrayList(Dynamic).empty;
@@ -154,12 +188,11 @@ fn parseNode(alloc: std.mem.Allocator, xml_text: []const u8) ?Dynamic {
             if (std.mem.indexOfScalar(u8, c_header, ' ')) |sp| c_name = c_header[0..sp];
             if (std.mem.endsWith(u8, c_name, "/")) c_name = c_name[0 .. c_name.len - 1];
 
-            var c_close_buf: [128]u8 = undefined;
-            const c_close_str = std.fmt.bufPrint(&c_close_buf, "</{s}>", .{c_name}) catch break;
-            const c_end_rel = std.mem.indexOf(u8, inner_content[start..], c_close_str);
-            const child_len = if (c_end_rel) |er| er + c_close_str.len else child_close_gt + 1;
+            const c_close_len = 3 + c_name.len;
+            const c_end_rel = findCloseTag(inner_content[start..], c_name, false);
+            const child_len = if (c_end_rel) |er| er + c_close_len else child_close_gt + 1;
             const child_chunk = inner_content[start .. start + child_len];
-            if (parseNode(alloc, child_chunk)) |child_node| {
+            if (parseNode(alloc, child_chunk, depth + 1)) |child_node| {
                 children_list.append(alloc, child_node) catch {};
             }
             cursor = start + child_len;
@@ -173,50 +206,67 @@ fn parseNode(alloc: std.mem.Allocator, xml_text: []const u8) ?Dynamic {
         elem.setSubscript(Dynamic.initStr("text"), Dynamic.initStr(alloc.dupe(u8, inner_content) catch inner_content));
     } else {
         elem.setSubscript(Dynamic.initStr("text"), Dynamic.initStr(alloc.dupe(u8, first_text) catch first_text));
-        elem.setSubscript(Dynamic.initStr("_children"), Dynamic{ .value = .{ .list_type = .{ .items = children_list } } });
+        elem.setSubscript(Dynamic.initStr("_children"), Dynamic.initList(children_list));
     }
     return elem;
 }
 
-pub fn fromstring(text_arg: anytype) Dynamic {
+fn containsIgnoreCase(haystack: []const u8, needle_lower: []const u8) bool {
+    if (needle_lower.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle_lower.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle_lower.len], needle_lower)) return true;
+    }
+    return false;
+}
+
+fn parseXmlChecked(raw: []const u8) !Dynamic {
+    if (containsIgnoreCase(raw, "<!doctype") or
+        containsIgnoreCase(raw, "<!entity"))
+    {
+        return error.XmlParseError;
+    }
     const alloc = std.heap.c_allocator;
-    const raw = toSlice(Dynamic.fromAny(text_arg));
     var trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (std.mem.startsWith(u8, trimmed, "<?xml")) {
         if (std.mem.indexOf(u8, trimmed, "?>")) |pi_end| {
             trimmed = std.mem.trim(u8, trimmed[pi_end + 2 ..], " \t\r\n");
         }
     }
-    return parseNode(alloc, trimmed) orelse Element(Dynamic.initStr("root"));
+    return parseNode(alloc, trimmed, 0) orelse Element(Dynamic.initStr("root"));
 }
 
-fn serializeNode(alloc: std.mem.Allocator, elem: Dynamic, out: *std.ArrayList(u8)) void {
+pub fn fromstring(text_arg: anytype) Dynamic {
+    const raw = toSlice(Dynamic.fromAny(text_arg));
+    return parseXmlChecked(raw) catch Element(Dynamic.initStr("root"));
+}
+
+fn serializeNode(alloc: std.mem.Allocator, elem: Dynamic, out: *std.ArrayList(u8), depth: usize) void {
+    if (depth >= MAX_XML_DEPTH or elem.value != .dict_type) return;
     const tag = toSlice(elem.getSubscript(Dynamic.initStr("tag")));
     const text = toSlice(elem.getSubscript(Dynamic.initStr("text")));
     out.append(alloc, '<') catch {};
     out.appendSlice(alloc, tag) catch {};
-    if (elem.value == .dict_type) {
-        if (elem.value.dict_type.get(Dynamic.initStr("attrib"))) |attrib_dyn| {
-            if (attrib_dyn.value == .dict_type) {
-                var it = attrib_dyn.value.dict_type.map.iterator();
-                while (it.next()) |entry| {
-                    out.append(alloc, ' ') catch {};
-                    out.appendSlice(alloc, toSlice(entry.value_ptr.key)) catch {};
-                    out.appendSlice(alloc, "=\"") catch {};
-                    out.appendSlice(alloc, toSlice(entry.value_ptr.value)) catch {};
-                    out.append(alloc, '"') catch {};
-                }
+    if (elem.value.dict_type.get(Dynamic.initStr("attrib"))) |attrib_dyn| {
+        if (attrib_dyn.value == .dict_type) {
+            attrib_dyn.value.dict_type.lock();
+            defer attrib_dyn.value.dict_type.unlock();
+            var it = attrib_dyn.value.dict_type.map.iterator();
+            while (it.next()) |entry| {
+                out.append(alloc, ' ') catch {};
+                out.appendSlice(alloc, toSlice(entry.value_ptr.key)) catch {};
+                out.appendSlice(alloc, "=\"") catch {};
+                appendXmlEscaped(alloc, out, toSlice(entry.value_ptr.value), true);
+                out.append(alloc, '"') catch {};
             }
         }
     }
     out.append(alloc, '>') catch {};
-    out.appendSlice(alloc, text) catch {};
-    if (elem.value == .dict_type) {
-        if (elem.value.dict_type.get(Dynamic.initStr("_children"))) |children_dyn| {
-            if (children_dyn.value == .list_type) {
-                for (children_dyn.value.list_type.items.items) |child| {
-                    serializeNode(alloc, child, out);
-                }
+    appendXmlEscaped(alloc, out, text, false);
+    if (elem.value.dict_type.get(Dynamic.initStr("_children"))) |children_dyn| {
+        if (children_dyn.value == .list_type) {
+            for (children_dyn.value.list_type.items.items) |child| {
+                serializeNode(alloc, child, out, depth + 1);
             }
         }
     }
@@ -229,14 +279,14 @@ pub fn tostring(elem_arg: anytype) Dynamic {
     const alloc = std.heap.c_allocator;
     const elem = Dynamic.fromAny(elem_arg);
     var out = std.ArrayList(u8).empty;
-    serializeNode(alloc, elem, &out);
+    serializeNode(alloc, elem, &out, 0);
     return Dynamic.initStr(out.toOwnedSlice(alloc) catch "");
 }
 
 pub fn builtin_getattr(attr: []const u8) Dynamic {
     if (std.mem.eql(u8, attr, "Element")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 1) return error.TypeError; return Element(a[0]); } }.f } };
     if (std.mem.eql(u8, attr, "SubElement")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 2) return error.TypeError; return SubElement(a[0], a[1]); } }.f } };
-    if (std.mem.eql(u8, attr, "fromstring")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 1) return error.TypeError; return fromstring(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "fromstring")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 1) return error.TypeError; return parseXmlChecked(toSlice(a[0])); } }.f } };
     if (std.mem.eql(u8, attr, "tostring")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len < 1) return error.TypeError; return tostring(a[0]); } }.f } };
     return Dynamic.initNone();
 }

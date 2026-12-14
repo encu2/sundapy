@@ -13,9 +13,52 @@ fn toF64(d: Dynamic) f64 {
         .float_type => |f| f,
         .i64_type => |i| @floatFromInt(i),
         .i32_type => |i| @floatFromInt(i),
+        .i16_type => |i| @floatFromInt(i),
+        .i8_type => |i| @floatFromInt(i),
+        .u8_type => |u| @floatFromInt(u),
+        .u16_type => |u| @floatFromInt(u),
         .u32_type => |u| @floatFromInt(u),
         .u64_type => |u| @floatFromInt(u),
+        .i128_type => |i| @floatFromInt(i),
+        .u128_type => |u| @floatFromInt(u),
+        .wide_int_type => |w| @import("datatype/numeric/int.zig").wideToFloat(w),
+        .bool_type => |b| if (b) 1.0 else 0.0,
         else => 0.0,
+    };
+}
+
+fn toNumF64(d: Dynamic) anyerror!f64 {
+    return switch (d.value) {
+        .float_type => |f| f,
+        .i64_type => |i| @floatFromInt(i),
+        .i128_type => |i| @floatFromInt(i),
+        .i32_type => |i| @floatFromInt(i),
+        .i16_type => |i| @floatFromInt(i),
+        .i8_type => |i| @floatFromInt(i),
+        .u8_type => |u| @floatFromInt(u),
+        .u16_type => |u| @floatFromInt(u),
+        .u32_type => |u| @floatFromInt(u),
+        .u64_type => |u| @floatFromInt(u),
+        .u128_type => |u| @floatFromInt(u),
+        .wide_int_type => |w| @import("datatype/numeric/int.zig").wideToFloat(w),
+        .bool_type => |b| if (b) 1.0 else 0.0,
+        else => error.TypeError,
+    };
+}
+
+fn asInt128(d: Dynamic) ?i128 {
+    return switch (d.value) {
+        .i64_type => |i| i,
+        .i128_type => |i| i,
+        .i32_type => |i| i,
+        .i16_type => |i| i,
+        .i8_type => |i| i,
+        .u64_type => |u| u,
+        .u32_type => |u| u,
+        .u16_type => |u| u,
+        .u8_type => |u| u,
+        .bool_type => |b| if (b) @as(i128, 1) else 0,
+        else => null,
     };
 }
 
@@ -165,6 +208,67 @@ pub fn isfinite(x: Dynamic) anyerror!Dynamic {
     return Dynamic.initBool(std.math.isFinite(toF64(x)));
 }
 
+pub fn fma(x_arg: anytype, y_arg: anytype, z_arg: anytype) anyerror!Dynamic {
+    const x = try toNumF64(Dynamic.fromAny(x_arg));
+    const y = try toNumF64(Dynamic.fromAny(y_arg));
+    const z = try toNumF64(Dynamic.fromAny(z_arg));
+    if ((x == 0.0 and std.math.isInf(y)) or (std.math.isInf(x) and y == 0.0)) {
+        if (!std.math.isNan(z)) return error.ValueError;
+    }
+    return Dynamic.initFloat(@mulAdd(f64, x, y, z));
+}
+
+pub fn sumprod(p_arg: anytype, q_arg: anytype) anyerror!Dynamic {
+    const alloc = std.heap.c_allocator;
+    const appendIter = @import("datatype/dynamic/builtins_iter.zig").appendIterable;
+    var ps = std.ArrayList(Dynamic).empty;
+    defer ps.deinit(alloc);
+    var qs = std.ArrayList(Dynamic).empty;
+    defer qs.deinit(alloc);
+    try appendIter(alloc, &ps, Dynamic.fromAny(p_arg));
+    try appendIter(alloc, &qs, Dynamic.fromAny(q_arg));
+    if (ps.items.len != qs.items.len) return error.ValueError;
+
+    var all_int = true;
+    var acc_i: i128 = 0;
+    var acc_f: f64 = 0.0;
+    var comp: f64 = 0.0;
+    for (ps.items, qs.items) |a, b| {
+        if (all_int) {
+            if (asInt128(a)) |ai| {
+                if (asInt128(b)) |bi| {
+                    if (std.math.mul(i128, ai, bi)) |prod_i| {
+                        if (std.math.add(i128, acc_i, prod_i)) |sum_i| {
+                            acc_i = sum_i;
+                            continue;
+                        } else |_| {}
+                    } else |_| {}
+                }
+            }
+            all_int = false;
+            acc_f = @floatFromInt(acc_i);
+        }
+        const va = try toNumF64(a);
+        const vb = try toNumF64(b);
+        const prod = va * vb;
+        const t = acc_f + prod;
+        if (std.math.isFinite(t)) {
+            comp += if (@abs(acc_f) >= @abs(prod)) (acc_f - t) + prod else (prod - t) + acc_f;
+        }
+        acc_f = t;
+    }
+    if (all_int) {
+        if (acc_i >= std.math.minInt(i64) and acc_i <= std.math.maxInt(i64)) {
+            return Dynamic.initInt(@intCast(acc_i));
+        }
+        return Dynamic.initFloat(@floatFromInt(acc_i));
+    }
+    return Dynamic.initFloat(acc_f + comp);
+}
+
+fn fma_dyn(x: Dynamic, y: Dynamic, z: Dynamic) anyerror!Dynamic { return fma(x, y, z); }
+fn sumprod_dyn(p: Dynamic, q: Dynamic) anyerror!Dynamic { return sumprod(p, q); }
+
 pub fn _is_abi() void {}
 pub fn __sundapy_module_init() !void {}
 
@@ -216,6 +320,9 @@ pub fn builtin_getattr(attr: []const u8) anyerror!Dynamic {
     if (std.mem.eql(u8, attr, "fmod")) return @import("datatype/dynamic.zig").toDynamicFunc(fmod);
     if (std.mem.eql(u8, attr, "isnan")) return @import("datatype/dynamic.zig").toDynamicFunc(isnan);
     if (std.mem.eql(u8, attr, "isinf")) return @import("datatype/dynamic.zig").toDynamicFunc(isinf);
+    if (std.mem.eql(u8, attr, "isfinite")) return @import("datatype/dynamic.zig").toDynamicFunc(isfinite);
+    if (std.mem.eql(u8, attr, "fma")) return @import("datatype/dynamic.zig").toDynamicFunc(fma_dyn);
+    if (std.mem.eql(u8, attr, "sumprod")) return @import("datatype/dynamic.zig").toDynamicFunc(sumprod_dyn);
     if (std.mem.eql(u8, attr, "gcd")) return @import("datatype/dynamic.zig").toDynamicFunc(gcd_dyn);
     if (std.mem.eql(u8, attr, "lcm")) return @import("datatype/dynamic.zig").toDynamicFunc(lcm_dyn);
     if (std.mem.eql(u8, attr, "isqrt")) return @import("datatype/dynamic.zig").toDynamicFunc(isqrt_dyn);

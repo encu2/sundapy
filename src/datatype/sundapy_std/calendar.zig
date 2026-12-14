@@ -30,7 +30,7 @@ pub fn weekday(year_arg: anytype, month_arg: anytype, day_arg: anytype) i64 {
     return @mod(sakamoto + 6, 7);
 }
 
-pub fn monthrange(year_arg: anytype, month_arg: anytype) Dynamic {
+pub fn monthrange(year_arg: anytype, month_arg: anytype) anyerror!Dynamic {
     const y = toI64(Dynamic.fromAny(year_arg));
     const m = toI64(Dynamic.fromAny(month_arg));
     var days: i64 = 31;
@@ -39,8 +39,8 @@ pub fn monthrange(year_arg: anytype, month_arg: anytype) Dynamic {
     } else if (m == 4 or m == 6 or m == 9 or m == 11) {
         days = 30;
     }
-    const alloc = std.heap.c_allocator;
-    const items = alloc.alloc(Dynamic, 2) catch unreachable;
+    const alloc = @import("datatype/arena.zig").alloc;
+    const items = try alloc.alloc(Dynamic, 2);
     items[0] = Dynamic.initInt(weekday(year_arg, month_arg, Dynamic.initInt(1)));
     items[1] = Dynamic.initInt(days);
     return Dynamic{ .value = .{ .tuple_type = .{ .items = items, .allocator = alloc } } };

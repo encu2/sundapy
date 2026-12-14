@@ -9,7 +9,7 @@
 Welcome to **The Official SundaPy Reference Manual**. This documentation is engineered as a definitive, pedagogical, and rigorous textbook for **every developer across the learning curve**:
 - **Beginner Curve:** Programmers learning their first language or migrating from standard Python, who require clear explanations of lexical grammar, indentation rules, variables, control flow, functions, and compiler diagnostics.
 - **Intermediate Curve:** Application developers building modular software, applying object-oriented design (OOP), structured exception handling, REST API integration, or interactive visual tools.
-- **Advanced & Systems Curve:** Systems architects, performance engineers, and infrastructure developers who demand raw CPU register performance via `#strict` mode, true multi-core Zero-GIL concurrency, deterministic zero-GC memory lifecycles via Two-Pass Escape Analysis, direct C header integration (`@cImport`), and low-level dynamic FFI shared library dispatch.
+- **Advanced & Systems Curve:** Systems architects, performance engineers, and infrastructure developers who demand raw CPU register performance via `#strict` mode, true multi-core Zero-GIL concurrency, deterministic zero-GC memory lifecycles via Two-Pass Escape Analysis, direct C header integration (`zig translate-c`), and low-level dynamic FFI shared library dispatch.
 
 SundaPy is not an interpreter; SundaPy is an **Ahead-Of-Time (AOT) Native Transpiler and Runtime Toolchain** that compiles Python 3 syntax directly into standalone machine code binaries (ELF executables) powered by the **Zig** toolchain and the **LLVM** optimization backend.
 
@@ -40,7 +40,7 @@ SundaPy is not an interpreter; SundaPy is an **Ahead-Of-Time (AOT) Native Transp
 |  - Chapter 9: Mode #strict & Hardware Primitive ALU Types (i8..i64, f32, f64)     |
 |  - Chapter 10: Execution Model & Zero-GIL Concurrency (Native POSIX Threads)      |
 |  - Chapter 11: Zero-GC Memory Model (Escape Analysis: Stack Frame vs Arena)       |
-|  - Chapter 12: Direct C Interoperability (@cImport & #@link)                      |
+|  - Chapter 12: Direct C Interoperability (translate-c & #@link)                   |
 |  - Chapter 13: Dynamic Foreign Function Interface (FFI) Subsystem                 |
 |  - Chapter 14: X11 MIT-SHM 60 FPS Desktop GUI & GPU VRAM Array Fields             |
 |  - Chapter 15: Toolchain, Package Manager sundafetch, & Wyhash Build Caching      |
@@ -87,7 +87,7 @@ SundaPy is not an interpreter; SundaPy is an **Ahead-Of-Time (AOT) Native Transp
    - [4.1 Dynamic Mode: Flexible Prototyping & Duck Typing](#41-dynamic-mode-flexible-prototyping--duck-typing)
    - [4.2 Strict Mode (`#strict`): Type Invariance & Native Speed](#42-strict-mode-strict-type-invariance--native-speed)
    - [4.3 Hardware Primitive Types: `i8`..`i64`, `u8`..`u64`, `f32`, `f64`, `bool`, `str`](#43-hardware-primitive-types-i8i64-u8u64-f32-f64-bool-str)
-   - [4.4 The 24-Byte `Dynamic` Tagged Union Memory Layout](#44-the-24-byte-dynamic-tagged-union-memory-layout)
+   - [4.4 The 48-Byte `Dynamic` Tagged Union Memory Layout](#44-the-48-byte-dynamic-tagged-union-memory-layout)
    - [4.5 Built-in Collections: `list`, `dict`, `set`, `tuple`, Sentinel `None`](#45-built-in-collections-list-dict-set-tuple-sentinel-none)
 5. [Chapter 5: Modern Syntax Features & PEP Implementations](#chapter-5-modern-syntax-features--pep-implementations)
    - [5.1 PEP 822: Compile-Time Dedented Strings (`d"..."`)](#51-pep-822-compile-time-dedented-strings-d)
@@ -108,7 +108,7 @@ SundaPy is not an interpreter; SundaPy is an **Ahead-Of-Time (AOT) Native Transp
    - [8.2 Stack Frame Allocation (Zero-Cost & Instant Scope Release)](#82-stack-frame-allocation-zero-cost--instant-scope-release)
    - [8.3 Thread-Local Arena Allocator (Zero Fragmentation & Bulk Free)](#83-thread-local-arena-allocator-zero-fragmentation--bulk-free)
 9. [Chapter 9: Direct C Interoperability & Linker Directives](#chapter-9-direct-c-interoperability--linker-directives)
-   - [9.1 Direct C Header Import (`@cImport`)](#91-direct-c-header-import-cimport)
+   - [9.1 Direct C Header Import (`zig translate-c`)](#91-direct-c-header-import-zig-translate-c)
    - [9.2 System Linker Directives (`#@link`)](#92-system-linker-directives-link)
    - [9.3 Compiling Local C Headers & Custom Native Libraries](#93-compiling-local-c-headers--custom-native-libraries)
 10. [Chapter 10: Dynamic Foreign Function Interface (FFI) Subsystem](#chapter-10-dynamic-foreign-function-interface-ffi-subsystem)
@@ -129,7 +129,7 @@ SundaPy is not an interpreter; SundaPy is an **Ahead-Of-Time (AOT) Native Transp
     - [13.1 Typing Stubs (`.pyi`) & Pylance Setup](#131-typing-stubs-pyi--pylance-setup)
     - [13.2 Autocomplete Snippets Collection](#132-autocomplete-snippets-collection)
     - [13.3 Build Tasks Shortcuts (`Ctrl+Shift+B`)](#133-build-tasks-shortcuts-ctrlshiftb)
-14. [Chapter 14: Compiler Diagnostic Error Index (E0001 - E0010)](#chapter-14-compiler-diagnostic-error-index-e0001---e0010)
+14. [Chapter 14: Compiler Diagnostic Error Index (`E0004` - `E0800` & `W0702`)](#chapter-14-compiler-diagnostic-error-index-e0004---e0800--w0702)
 15. [Chapter 15: The SundaPy Cookbook: 7 Real-World Practical Projects](#chapter-15-the-sundapy-cookbook-7-real-world-practical-projects)
     - [Project 1 (Beginner): Terminal Calculator & Statistical Text Processor](#project-1-beginner-terminal-calculator--statistical-text-processor)
     - [Project 2 (Intermediate): Object-Oriented Inventory Management System](#project-2-intermediate-object-oriented-inventory-management-system)
@@ -623,19 +623,20 @@ Under `#strict` mode, SundaPy exposes direct hardware ALU representations:
 
 ---
 
-### 4.4 The 24-Byte `Dynamic` Tagged Union Memory Layout
-In Dynamic Mode, each object is held within a 24-byte tagged union:
+### 4.4 The 48-Byte `Dynamic` Tagged Union Memory Layout
+In Dynamic Mode, each runtime value is stored inside a cache-friendly 48-byte (`align(16)`) tagged union with pointer-backed mutable containers (`List`, `Dict`, `ByteArray`, `Set`) and seamless `i64 -> i128 / WideInt (i1024/u1024)` integer promotion:
 ```text
         +---------------------------------------------------------------+
-        |              Dynamic Object Memory Layout (24 Bytes)          |
+        |              Dynamic Object Memory Layout (48 Bytes)          |
         +---------------------------------------------------------------+
         | Offset (Bytes) | Size (Bytes) | Field Description             |
         +----------------+--------------+-------------------------------+
-        |   0            | 1            | DynamicTag Discriminator Enum |
-        |   1 - 7        | 7            | Alignment Padding             |
-        |   8 - 23       | 16           | Union Payload Data            |
+        |   0 - 31       | 32           | Union Payload (prim / ptrs)   |
+        |   32           | 1            | DynamicTag Discriminator Enum |
+        |   33 - 47      | 15           | 16-Byte Alignment Padding     |
         +---------------------------------------------------------------+
 ```
+In `#strict` mode, primitive variables (`i8`..`i1024`, `u8`..`u1024`, `f32`, `f64`, `bool`, `str`) completely bypass `Dynamic` and lower 1:1 to native Zig stack/register types.
 
 ---
 
@@ -839,8 +840,8 @@ Escaping structures are allocated sequentially in an arena buffer. When a task c
 
 ## Chapter 9: Direct C Interoperability & Linker Directives
 
-### 9.1 Direct C Header Import (`@cImport`)
-SundaPy compiles C headers directly into native symbols without glue code:
+### 9.1 Direct C Header Import (`zig translate-c`)
+SundaPy compiles C headers directly into native symbols without glue code. Zig 0.17 removed the `@cImport` builtin, so each header is translated once with `zig translate-c` into `.cache/src/__cimport/<header>.zig` and imported as a plain Zig module:
 ```python
 #@link: m
 import "math.h" as cmath
@@ -1002,34 +1003,49 @@ print("Elapsed ms:", (end_ns - start_ns) / 1000000.0)
 
 ## Chapter 12: Toolchain, Package Manager `sundafetch` & CLI Manual
 
-### 12.1 The `sundapy` Compiler Driver (Flags & Commands)
+### 12.1 The `sundapy` Compiler Driver (Flags & Commands, Zig `0.17.1`)
 ```bash
 sundapy [OPTIONS] [SUB_COMMAND] <script.py> [ARGS...]
 ```
 
-| Flag | Purpose |
+| Flag / Command | Purpose |
 |---|---|
 | `-h`, `--help` | Displays help message and CLI options. |
-| `--build` | Compiles script into a standalone ELF binary without execution. |
-| `--outname <name>` | Sets output binary name (enables `--build`). |
-| `--fast`, `-O3` | Enables LLVM `ReleaseFast` optimization for peak throughput. |
-| `--debug` | Enables `ReleaseSafe` with debug symbols and bounds checking. |
-| `-y` | Forces a complete rebuild, ignoring cached artifacts. |
-| `--no-panic` | Disables stack trace dumps on panic crashes. |
-| `init` | Scaffolds a new project with type stubs and editor configurations. |
-| `fetch <pkg>` | Fetches PyPI packages into `.cache/pyLibrary/`. |
+| `-v`, `--version` | Prints SemVer version & release channel (e.g. `0.1.0 (release)` without `-`, or `1.9.4-alpha` / `2.2.7-beta`). Also supported by `sundafetch -v/--version`. |
+| `--build`, `build` | Compiles script into a standalone native binary without executing it. |
+| `--transpile`, `transpile` | Exports a clean, slim 1:1 Zig 0.17 project (`build.zig`, `build.zig.zon`, and reachable-only `src/`) into `.zig-transpile/` (or `-o <dir>`) without building or running. |
+| `-o`, `--outname <name>` | Sets output binary name (or output directory when combined with `--transpile`). |
+| `--safe` | Compiles with `-O safe` and keeps `#strict` `@setRuntimeSafety(true)` guards enabled (default safety policy for `#strict`). |
+| `--fast`, `--release-fast`, `-O3` | Compiles with Zig `-O fast` + LLVM SIMD while preserving `#strict` runtime safety guards. |
+| `--unsafe` | Explicitly bypasses the pre-transpile flow-sensitive `MemoryVerifier` layer (`E0381`–`E0605`). |
+| `--unsafe-fast` | Compiles with `-O fast` and explicitly sets `@setRuntimeSafety(false)` in `#strict`. |
+| `--debug` | Compiles with `-O safe`, full debug symbols, and bounds checks. |
+| `--target <triple>` | Cross-compiles for target triples such as `aarch64-linux-musl`, `arm-linux-musleabihf`, `aarch64-linux-gnu`, `x86_64-linux-musl`, `aarch64-macos`, `x86_64-windows`. |
+| `--cpu <model>` | Tunes LLVM codegen for a specific CPU target (e.g. `cortex_a53`, `baseline`, `native`). |
+| `--no-libc` | Emits zero-libc statically linked executables for pure `#strict` programs. |
+| `--no-panic` | Disables crash stack-trace formatting (`~3.1 KB` x86_64 / `~4.7 KB` aarch64-musl static ELF with `--no-libc`). |
+| `-y` | Forces a complete rebuild, bypassing the Wyhash cache. |
+| `init` | Scaffolds a new project with `main.py`, `AGENTS.md`, `SUNDAPY_GUIDE.md`, `.pyi` typings, and VS Code config. |
+| `fetch <pkg>` | Invokes `sundafetch` to fetch PyPI packages into `.cache/pyLibrary/`. |
 
 ---
 
-### 12.2 Isolated Package Management with `sundafetch`
+### 12.2 Isolated Package Management with `sundafetch` & SemVer Builds
 ```bash
-# Fetch single package
+# Fetch single package (or target Python 3.10..3.16 / free-threaded 3.13t..3.16t)
 sundafetch requests
+sundafetch -p 3.15 numpy
 
-# Fetch from requirements.txt
+# Fetch from requirements.txt or build a package/repo directly into a binary
 sundafetch -r requirements.txt
+sundafetch --build yt-dlp -o yt-dlp-bin
+
+# Stamp SemVer version during installer or Zig build (no '-' = release)
+./install.sh -s -V 0.1.0 -y
+./install.sh -f -V 1.9.4-alpha -y
+zig build -Doptimize=small -Dversion=2.2.7-beta
 ```
-Isolates all dependencies inside `.cache/pyLibrary/` and extracts binary wheels matching the host architecture.
+All packages are isolated inside `.cache/pyLibrary/`, verified with HTTPS URL validation, SHA-256 digests, zip-slip/zip-bomb guards, and PEP 508 environment marker evaluation.
 
 ---
 
@@ -1076,50 +1092,36 @@ Pressing `Ctrl+Shift+B` compiles and runs the active script instantly via `.vsco
 
 ---
 
-## Chapter 14: Compiler Diagnostic Error Index (E0001 - E0010)
+## Chapter 14: Compiler Diagnostic Error Index (`E0004` - `E0800` & `W0702`)
 
-### `E0001: StrictModeUnannotatedVariable`
-- **Cause:** In `#strict` mode, a local variable was declared without an explicit type annotation.
-- **Incorrect:** `count = 10`
-- **Correction:** `count: i64 = 10`
+SundaPy emits `rustc`-style diagnostics with `file:line:col` spans and `^^^` carets across its `#strict` static checker, ownership/region checker, and pre-transpile `MemoryVerifier` (which blocks `.zig` emission on violations unless `--unsafe` is passed):
 
-### `E0002: TypeMismatchAssignment`
-- **Cause:** Assigning an incompatible value to a statically typed variable.
-- **Incorrect:** `age: i32 = 25; age = "Twenty-Five"`
-- **Correction:** Maintain consistent types or perform explicit casting.
+| Code | Category / Checker | Meaning & Fix |
+|---|---|---|
+| **`E0004`** | `StrictChecker` | Non-exhaustive `match` statement in `#strict` — add missing variants or a wildcard `case _:`. |
+| **`E0101`** | `StrictChecker` | Unannotated variable/parameter in `#strict` — add an explicit hardware type (e.g. `count: i64 = 10`). |
+| **`E0102`** | `StrictChecker` | Implicit `Dynamic` leakage inside `#strict` — annotate with concrete static types. |
+| **`E0277`** | `OwnershipChecker` | Non-`Send`/`Sync` value shared unsafely across OS threads — copy value or guard with `threading.Lock`. |
+| **`E0308`** | `StrictChecker` | Type mismatch or implicit integer narrowing (including `return` statements) — use an explicit cast (`i32(x)`). |
+| **`E0309`** | `StrictChecker` | Compile-time integer literal overflow for the annotated bit width. |
+| **`E0381`** | `StrictChecker` / `MemoryVerifier` | Use of possibly uninitialized variable — initialize along every branch before reading. |
+| **`E0382`** | `OwnershipChecker` / `MemoryVerifier` | Use-after-move (`move(x)`) — do not access a value after transferring ownership. |
+| **`E0383`** | `MemoryVerifier` | Use-after-free / use-after-close on a released handle (`ffi.free`, `gpu.free`, `close`). |
+| **`E0384`** | `MemoryVerifier` | Double-free / double-close across control-flow branches or aliases. |
+| **`E0502`** | `OwnershipChecker` | Conflicting mutable/immutable borrow (`borrow_mut` while borrowed). |
+| **`E0597`** | `OwnershipChecker` / `MemoryVerifier` | Dangling arena reference escaping `with arena():` or `with fixed_arena(N):`. |
+| **`E0601`** | `MemoryVerifier` | Unbounded allocation / resource leak inside a loop (`gpu.alloc`/`ffi.alloc` without release or `with arena():`). |
+| **`E0602`** | `MemoryVerifier` | Quadratic string concatenation (`s += ...`) inside a loop — pre-allocate or collect into a buffer/list. |
+| **`E0603`** | `MemoryVerifier` | Owned memory/resource handle not freed/closed on all exit paths — release, use `with`/`defer`, or return it. |
+| **`E0604`** | `MemoryVerifier` | Overwriting a live owned handle before freeing the previous allocation. |
+| **`E0605`** | `MemoryVerifier` | Invalid allocation / `mmap` size (`<= 0`). |
+| **`E0698`** | `StrictChecker` | `@override` method has no matching parent class method (PEP 698). |
+| **`W0702`** | `StrictChecker` | Usage of a `@deprecated`-annotated symbol (PEP 702 warning). |
+| **`E0705`** | `StrictChecker` | Mutating a `ReadOnly[...]` `TypedDict` field (PEP 705). |
+| **`E0765`** | `StrictChecker` | `return`, `break`, or `continue` exiting a `finally:` block (PEP 765). |
+| **`E0800`** | `StrictChecker` | Invalid multiple inheritance involving `@disjoint_base` classes (PEP 800). |
 
-### `E0003: UnlinkedExternalSymbol`
-- **Cause:** C header imported, but required shared libraries omitted from `#@link`.
-- **Incorrect:** `import "raylib.h" as rl` (undefined symbol: `InitWindow`)
-- **Correction:** Add `#@link: raylib, m` on line 1.
-
-### `E0004: DirectCHeaderNotFound`
-- **Cause:** C header file not found in system or local include paths.
-- **Correction:** Verify header name or place `.h` in the workspace directory.
-
-### `E0005: InvalidFFISignature`
-- **Cause:** Passing non-FFI types into `lib.bind()`.
-- **Correction:** Use constant types from `ffi` (`ffi.i32`, `ffi.f64`, `ffi.ptr`).
-
-### `E0006: IncompatibleParentMethodOverride`
-- **Cause:** Subclass method signature does not conform to parent class signature.
-- **Correction:** Align parameter count and argument types with parent class contract.
-
-### `E0007: VRAMAllocationExhausted`
-- **Cause:** Array field or arena requests exceed physical device VRAM.
-- **Correction:** Reduce dimensions or free unused GPU buffers.
-
-### `E0008: IndentationTabSpaceMismatch`
-- **Cause:** Mixing tabs (`\t`) and spaces in the same indentation block.
-- **Correction:** Standardize on 4 spaces across all files.
-
-### `E0009: NullDerefOnNonOptional`
-- **Cause:** Unchecked attribute access on a potentially `None` variable.
-- **Correction:** Use safe navigation `?.` or none-coalescing `??`.
-
-### `E0010: UnsupportedDynamicInPureStrict`
-- **Cause:** Arbitrary dynamic attribute assignment inside `#strict` classes.
-- **Correction:** Explicitly declare all attributes in the class header.
+> **Zero-GC Scoped Memory Contexts:** Use `with arena():` (pooled TLS arena with 0-byte post-warmup soak growth), `with fixed_arena(N):` (zero-`malloc` deterministic OOM raising `MemoryError`), and `with py_scope():` (bulk C-ABI `Py_DECREF` on exit).
 
 ---
 

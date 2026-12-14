@@ -69,7 +69,7 @@ pub fn compact_f32_slice(
     for (src, 0..) |v, i| {
         if (@abs(v) > threshold) {
             compact_data[write_idx] = v;
-            index_mapping[write_idx] = @intCast(i);
+            index_mapping[write_idx] = std.math.cast(u32, i) orelse return error.IndexOverflow;
             write_idx += 1;
         }
     }

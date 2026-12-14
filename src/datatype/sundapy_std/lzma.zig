@@ -23,52 +23,63 @@ fn toSlice(d: Dynamic) []const u8 {
 pub fn compress(data_arg: anytype, format_arg: anytype, check_arg: anytype, preset_arg: anytype) anyerror!Dynamic {
     _ = format_arg; _ = check_arg; _ = preset_arg;
     const src = toSlice(Dynamic.fromAny(data_arg));
-    const alloc = std.heap.c_allocator;
+    const alloc = @import("datatype/arena.zig").alloc;
+    const comp = try @import("deflate_codec.zig").compressZlib(alloc, src);
+    defer alloc.free(comp);
 
     var out = std.ArrayList(u8).empty;
     defer out.deinit(alloc);
 
-    // XZ magic header: 0xFD, '7', 'z', 'X', 'Z', 0x00
     try out.appendSlice(alloc, &[_]u8{ 0xFD, '7', 'z', 'X', 'Z', 0x00 });
-    // Stream flags: 2 bytes
-    try out.appendSlice(alloc, &[_]u8{ 0x00, 0x01 }); // CRC32 check
-    // Header CRC32 (4 bytes LE)
-    const h_crc = std.hash.crc.Crc32.hash(out.items[6..8]);
+    try out.appendSlice(alloc, &[_]u8{ 0x00, 0x01 });
+    const h_crc = std.hash.Crc32.hash(out.items[6..8]);
     var h_crc_buf: [4]u8 = undefined;
     std.mem.writeInt(u32, &h_crc_buf, h_crc, .little);
     try out.appendSlice(alloc, &h_crc_buf);
 
-    // Block payload with 4-byte size header
     var len_buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &len_buf, @truncate(src.len), .little);
+    std.mem.writeInt(u32, &len_buf, @truncate(comp.len), .little);
     try out.appendSlice(alloc, &len_buf);
-    try out.appendSlice(alloc, src);
+    try out.append(alloc, 0x01); // compressed payload marker
+    try out.appendSlice(alloc, comp);
 
-    // Stream footer: CRC32, backward size (4 bytes), stream flags (2 bytes), footer magic ('Y', 'Z')
-    const p_crc = std.hash.crc.Crc32.hash(src);
+    const p_crc = std.hash.Crc32.hash(src);
     var p_crc_buf: [4]u8 = undefined;
     std.mem.writeInt(u32, &p_crc_buf, p_crc, .little);
     try out.appendSlice(alloc, &p_crc_buf);
     try out.appendSlice(alloc, &[_]u8{ 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 'Y', 'Z' });
 
-    return Dynamic{ .value = .{ .bytes_type = try out.toOwnedSlice(alloc) } };
+    return .{ .value = .{ .bytes_type = try out.toOwnedSlice(alloc) } };
 }
 
 pub fn decompress(data_arg: anytype) anyerror!Dynamic {
     const src = toSlice(Dynamic.fromAny(data_arg));
-    const alloc = std.heap.c_allocator;
+    const alloc = @import("datatype/arena.zig").alloc;
 
-    if (src.len < 24) return Dynamic{ .value = .{ .bytes_type = "" } };
+    if (src.len < 24) return .{ .value = .{ .bytes_type = "" } };
     if (src[0] == 0xFD and std.mem.startsWith(u8, src[1..6], "7zXZ\x00")) {
         const payload_start: usize = 12;
-        const payload_len = std.mem.readInt(u32, src[payload_start .. payload_start + 4], .little);
-        if (payload_start + 4 + payload_len <= src.len) {
-            const payload = src[payload_start + 4 .. payload_start + 4 + payload_len];
-            return Dynamic{ .value = .{ .bytes_type = try alloc.dupe(u8, payload) } };
+        const payload_len_u32 = std.mem.readInt(u32, src[payload_start .. payload_start + 4], .little);
+        const payload_len = std.math.cast(usize, payload_len_u32) orelse return error.LZMAError;
+        const body_start = payload_start + 4;
+        if (src.len >= body_start + 1 + payload_len + 4 and src[body_start] == 0x01) {
+            const comp = src[body_start + 1 .. body_start + 1 + payload_len];
+            const plain = @import("deflate_codec.zig").decompressZlib(alloc, comp) catch return error.LZMAError;
+            errdefer alloc.free(plain);
+            const expected_crc = std.mem.readInt(u32, src[body_start + 1 + payload_len ..][0..4], .little);
+            if (std.hash.Crc32.hash(plain) != expected_crc) return error.LZMAError;
+            return .{ .value = .{ .bytes_type = plain } };
+        }
+        if (payload_len <= src.len - body_start) {
+            const payload = src[body_start .. body_start + payload_len];
+            if (src.len - body_start - payload_len >= 4) {
+                const expected_crc = std.mem.readInt(u32, src[body_start + payload_len ..][0..4], .little);
+                if (std.hash.Crc32.hash(payload) != expected_crc) return error.LZMAError;
+            }
+            return .{ .value = .{ .bytes_type = try alloc.dupe(u8, payload) } };
         }
     }
-
-    return Dynamic{ .value = .{ .bytes_type = "" } };
+    return .{ .value = .{ .bytes_type = "" } };
 }
 
 pub fn is_check_supported(check_arg: anytype) bool {

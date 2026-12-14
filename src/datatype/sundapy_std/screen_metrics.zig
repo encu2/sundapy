@@ -1,6 +1,7 @@
 const std = @import("std");
 const dynamic = @import("datatype/dynamic.zig");
 const Dynamic = dynamic.Dynamic;
+const sync = @import("gpu_sync.zig");
 
 // ============================================================================
 // Screen GUI Performance Metrics, Profiling & Frame Timing
@@ -27,15 +28,17 @@ pub var last_cpu_check_ns: i64 = 0;
 
 pub fn readTimeNs() i64 {
     var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.REALTIME, &ts);
-    return @as(i64, ts.sec) * 1000000000 + @as(i64, ts.nsec);
+    if (@as(isize, @bitCast(std.os.linux.clock_gettime(.MONOTONIC, &ts))) < 0) return 0;
+    return @as(i64, ts.sec) *| 1_000_000_000 +| @as(i64, ts.nsec);
 }
 
 pub fn updateCpuStats() f64 {
-    const total_time_ms = last_render_time_ms + last_show_time_ms;
-    const target_budget_ms: f64 = if (last_fps > 0.1) (1000.0 / last_fps) else @max(16.666, total_time_ms);
-    const cpu_load = (last_show_time_ms / @max(1.0, target_budget_ms)) * 100.0;
-    cached_cpu_pct = @max(0.5, @min(99.0, cpu_load));
+    const render_ms = if (std.math.isFinite(last_render_time_ms) and last_render_time_ms >= 0.0) last_render_time_ms else 0.0;
+    const show_ms = if (std.math.isFinite(last_show_time_ms) and last_show_time_ms >= 0.0) last_show_time_ms else 0.0;
+    const total_time_ms = render_ms + show_ms;
+    const target_budget_ms: f64 = if (std.math.isFinite(last_fps) and last_fps > 0.1) (1000.0 / last_fps) else @max(16.666, total_time_ms);
+    const cpu_load = (show_ms / @max(1.0, target_budget_ms)) * 100.0;
+    cached_cpu_pct = if (std.math.isFinite(cpu_load)) @max(0.5, @min(99.0, cpu_load)) else 0.5;
     return cached_cpu_pct;
 }
 
@@ -45,17 +48,25 @@ pub fn readMemoryStats() [2]f64 {
     defer _ = std.os.linux.close(@intCast(fd));
 
     var buf: [128]u8 = undefined;
-    const bytes = std.os.linux.read(@intCast(fd), &buf, buf.len);
-    if (bytes <= 0) return [_]f64{ 0.0, 0.0 };
+    var total_read: usize = 0;
+    while (total_read < buf.len) {
+        const rc: isize = @bitCast(std.os.linux.read(@intCast(fd), buf[total_read..].ptr, buf.len - total_read));
+        if (rc > 0) {
+            total_read += @intCast(rc);
+        } else if (rc == -4) {
+            continue;
+        } else break;
+    }
+    if (total_read == 0) return [_]f64{ 0.0, 0.0 };
 
-    var tokens = std.mem.tokenizeScalar(u8, buf[0..@intCast(bytes)], ' ');
+    var tokens = std.mem.tokenizeScalar(u8, buf[0..total_read], ' ');
     const vms_pages_tok = tokens.next() orelse return [_]f64{ 0.0, 0.0 };
     const rss_pages_tok = tokens.next() orelse return [_]f64{ 0.0, 0.0 };
 
     const vms_pages = std.fmt.parseFloat(f64, vms_pages_tok) catch 0.0;
     const rss_pages = std.fmt.parseFloat(f64, rss_pages_tok) catch 0.0;
 
-    const page_mb = 4096.0 / (1024.0 * 1024.0);
+    const page_mb = @as(f64, @floatFromInt(std.heap.pageSize())) / (1024.0 * 1024.0);
     return [_]f64{ rss_pages * page_mb, vms_pages * page_mb };
 }
 
@@ -76,6 +87,7 @@ var nvml_device: ?*anyopaque = null;
 var nvml_init_done: bool = false;
 var cached_gpu_pct: f64 = 0.0;
 var last_gpu_check_ns: i64 = 0;
+var nvml_mtx: sync.FutexMutex = .{};
 
 fn tryInitNvml() void {
     if (nvml_init_done) return;
@@ -84,6 +96,7 @@ fn tryInitNvml() void {
     const nvml_paths = [_][*:0]const u8{
         "/usr/lib/libnvidia-ml.so.1",
         "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+        "/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1",
         "/usr/lib64/libnvidia-ml.so.1",
         "libnvidia-ml.so.1",
     };
@@ -101,21 +114,23 @@ fn tryInitNvml() void {
 
     if (init_fn == null or get_hdl_fn == null or get_util_fn == null) return;
 
-    const initFn: *const fn () callconv(.c) c_int = @ptrCast(init_fn.?);
+    const initFn: *const fn () callconv(.c) c_int = @ptrCast(@alignCast(init_fn.?));
     if (initFn() != NVML_SUCCESS) return;
 
-    const getHdlFn: *const fn (u32, *?*anyopaque) callconv(.c) c_int = @ptrCast(get_hdl_fn.?);
+    const getHdlFn: *const fn (u32, *?*anyopaque) callconv(.c) c_int = @ptrCast(@alignCast(get_hdl_fn.?));
     var dev: ?*anyopaque = null;
     if (getHdlFn(0, &dev) != NVML_SUCCESS) return;
 
     nvml_device = dev;
-    nvml_get_util = @ptrCast(get_util_fn.?);
+    nvml_get_util = @ptrCast(@alignCast(get_util_fn.?));
 }
 
 pub fn getGpuUsagePct() f64 {
+    nvml_mtx.lock();
+    defer nvml_mtx.unlock();
     tryInitNvml();
     const now = readTimeNs();
-    if (now - last_gpu_check_ns < 100_000_000 and last_gpu_check_ns > 0) {
+    if (last_gpu_check_ns > 0 and (now -| last_gpu_check_ns) < 100_000_000) {
         return cached_gpu_pct;
     }
     last_gpu_check_ns = now;
@@ -133,21 +148,27 @@ pub fn getGpuUsagePct() f64 {
     if (nvml_val > 0.0) {
         cached_gpu_pct = nvml_val;
     } else {
-        const total_time_ms = last_render_time_ms + last_show_time_ms;
-        const target_budget_ms: f64 = if (last_fps > 0.1) (1000.0 / last_fps) else @max(16.666, total_time_ms);
-        const load = (last_render_time_ms / @max(1.0, target_budget_ms)) * 100.0;
-        cached_gpu_pct = @max(0.0, @min(99.0, load));
+        const render_ms = if (std.math.isFinite(last_render_time_ms) and last_render_time_ms >= 0.0) last_render_time_ms else 0.0;
+        const show_ms = if (std.math.isFinite(last_show_time_ms) and last_show_time_ms >= 0.0) last_show_time_ms else 0.0;
+        const total_time_ms = render_ms + show_ms;
+        const target_budget_ms: f64 = if (std.math.isFinite(last_fps) and last_fps > 0.1) (1000.0 / last_fps) else @max(16.666, total_time_ms);
+        const load = (render_ms / @max(1.0, target_budget_ms)) * 100.0;
+        cached_gpu_pct = if (std.math.isFinite(load)) @max(0.0, @min(99.0, load)) else 0.0;
     }
     return cached_gpu_pct;
 }
 
 pub fn record_render_time(render_ms_dyn: Dynamic) anyerror!Dynamic {
+    var val: f64 = last_render_time_ms;
     if (render_ms_dyn.value == .float_type) {
-        last_render_time_ms = render_ms_dyn.value.float_type;
+        val = render_ms_dyn.value.float_type;
     } else if (render_ms_dyn.value == .i64_type) {
-        last_render_time_ms = @floatFromInt(render_ms_dyn.value.i64_type);
+        val = @floatFromInt(render_ms_dyn.value.i64_type);
     }
-    total_render_time_ms += last_render_time_ms;
+    if (std.math.isFinite(val) and val >= 0.0) {
+        last_render_time_ms = val;
+        total_render_time_ms += val;
+    }
     return Dynamic.initNone();
 }
 
@@ -158,20 +179,25 @@ pub fn sleep_until_next_frame(target_fps_dyn: Dynamic) anyerror!Dynamic {
     } else if (target_fps_dyn.value == .i64_type) {
         target_fps = @floatFromInt(target_fps_dyn.value.i64_type);
     }
-    if (target_fps <= 0.0) target_fps = 120.0;
+    if (!std.math.isFinite(target_fps) or target_fps <= 0.0) target_fps = 120.0;
+    target_fps = std.math.clamp(target_fps, 0.1, 10000.0);
 
     const target_interval_ns: i64 = @intFromFloat(1e9 / target_fps);
     const now = readTimeNs();
-    const elapsed_ns = now - last_frame_timestamp_ns;
+    const elapsed_ns = now -| last_frame_timestamp_ns;
 
     if (elapsed_ns < target_interval_ns) {
         const sleep_ns = target_interval_ns - elapsed_ns;
         if (sleep_ns > 200_000) {
-            const req = std.os.linux.timespec{
+            var req = std.os.linux.timespec{
                 .sec = @intCast(@divFloor(sleep_ns, 1000000000)),
                 .nsec = @intCast(@mod(sleep_ns, 1000000000)),
             };
-            _ = std.os.linux.nanosleep(&req, null);
+            var rem: std.os.linux.timespec = undefined;
+            while (@as(isize, @bitCast(std.os.linux.nanosleep(&req, &rem))) == -4) {
+                if (rem.sec < 0 or rem.nsec < 0) break;
+                req = rem;
+            }
         }
     }
 

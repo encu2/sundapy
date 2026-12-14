@@ -2,7 +2,7 @@ const std = @import("std");
 const Dynamic = @import("datatype/dynamic.zig").Dynamic;
 
 fn cv_get(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (a.len < 1) return error.TypeError;
+    if (a.len < 1 or a[0].value != .dict_type) return error.TypeError;
     const s = a[0].value.dict_type;
     const has_val = s.get(Dynamic.initStr("_has_val")) orelse Dynamic.initBool(false);
     if (has_val.toBool()) {
@@ -13,7 +13,7 @@ fn cv_get(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynami
 }
 
 fn cv_set(alloc: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (a.len < 2) return error.TypeError;
+    if (a.len < 2 or a[0].value != .dict_type) return error.TypeError;
     const s = a[0].value.dict_type;
     const old_val = s.get(Dynamic.initStr("_value")) orelse (s.get(Dynamic.initStr("_default")) orelse Dynamic.initNone());
     const had_val = s.get(Dynamic.initStr("_has_val")) orelse Dynamic.initBool(false);
@@ -26,7 +26,7 @@ fn cv_set(alloc: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dy
 }
 
 fn cv_reset(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (a.len < 2) return error.TypeError;
+    if (a.len < 2 or a[0].value != .dict_type) return error.TypeError;
     const s = a[0].value.dict_type;
     const tok = a[1];
     if (tok.value == .dict_type) {

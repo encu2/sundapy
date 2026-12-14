@@ -6,10 +6,10 @@ const Dynamic = dynamic.Dynamic;
 // Screen GUI Input Handling, Raw Terminal Poll & Action Mapping
 // ============================================================================
 
-pub var key_states: [256]bool = [_]bool{false} ** 256;
+pub var key_states: [256]bool = @splat(false);
 pub var orig_termios: ?std.posix.termios = null;
 pub var term_raw_enabled: bool = false;
-pub var term_key_decay: [256]u8 = [_]u8{0} ** 256;
+pub var term_key_decay: [256]u8 = @splat(0);
 
 pub fn getKeyCodeFromName(kname: []const u8) ?u8 {
     if (kname.len == 1) {
@@ -246,6 +246,11 @@ pub var num_registered_actions: usize = 0;
 
 pub fn clear_registered_keys() anyerror!Dynamic {
     num_registered_actions = 0;
+    if (cached_action_dict) |*d| {
+        d.value.dict_type.lock();
+        defer d.value.dict_type.unlock();
+        d.value.dict_type.map.clearRetainingCapacity();
+    }
     return Dynamic.initBool(true);
 }
 

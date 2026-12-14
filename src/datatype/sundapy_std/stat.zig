@@ -47,7 +47,18 @@ pub const ST_CTIME: usize = 9;
 
 fn getMode(mode_arg: anytype) i64 {
     const d = Dynamic.fromAny(mode_arg);
-    return if (d.value == .i64_type) d.value.i64_type else 0;
+    return switch (d.value) {
+        .i64_type => |v| v,
+        .i32_type => |v| v,
+        .i16_type => |v| v,
+        .i8_type => |v| v,
+        .u32_type => |v| v,
+        .u16_type => |v| v,
+        .u8_type => |v| v,
+        .u64_type => |v| if (v <= std.math.maxInt(i64)) @intCast(v) else 0,
+        .bool_type => |v| @intFromBool(v),
+        else => 0,
+    };
 }
 
 pub fn S_ISDIR(mode: anytype) bool { return (getMode(mode) & S_IFMT) == S_IFDIR; }
@@ -96,13 +107,13 @@ pub fn builtin_getattr(attr: []const u8) Dynamic {
     if (std.mem.eql(u8, attr, "ST_ATIME")) return Dynamic.initInt(@intCast(ST_ATIME));
     if (std.mem.eql(u8, attr, "ST_MTIME")) return Dynamic.initInt(@intCast(ST_MTIME));
     if (std.mem.eql(u8, attr, "ST_CTIME")) return Dynamic.initInt(@intCast(ST_CTIME));
-    if (std.mem.eql(u8, attr, "S_ISDIR")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(S_ISDIR(a[0])); } }.f } };
-    if (std.mem.eql(u8, attr, "S_ISREG")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(S_ISREG(a[0])); } }.f } };
-    if (std.mem.eql(u8, attr, "S_ISLNK")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(S_ISLNK(a[0])); } }.f } };
-    if (std.mem.eql(u8, attr, "S_ISCHR")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(S_ISCHR(a[0])); } }.f } };
-    if (std.mem.eql(u8, attr, "S_ISBLK")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(S_ISBLK(a[0])); } }.f } };
-    if (std.mem.eql(u8, attr, "S_ISFIFO")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(S_ISFIFO(a[0])); } }.f } };
-    if (std.mem.eql(u8, attr, "S_ISSOCK")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(S_ISSOCK(a[0])); } }.f } };
+    if (std.mem.eql(u8, attr, "S_ISDIR")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return Dynamic.initBool(S_ISDIR(a[0])); } }.f } };
+    if (std.mem.eql(u8, attr, "S_ISREG")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return Dynamic.initBool(S_ISREG(a[0])); } }.f } };
+    if (std.mem.eql(u8, attr, "S_ISLNK")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return Dynamic.initBool(S_ISLNK(a[0])); } }.f } };
+    if (std.mem.eql(u8, attr, "S_ISCHR")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return Dynamic.initBool(S_ISCHR(a[0])); } }.f } };
+    if (std.mem.eql(u8, attr, "S_ISBLK")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return Dynamic.initBool(S_ISBLK(a[0])); } }.f } };
+    if (std.mem.eql(u8, attr, "S_ISFIFO")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return Dynamic.initBool(S_ISFIFO(a[0])); } }.f } };
+    if (std.mem.eql(u8, attr, "S_ISSOCK")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return Dynamic.initBool(S_ISSOCK(a[0])); } }.f } };
     return Dynamic.initNone();
 }
 

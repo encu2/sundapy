@@ -12,11 +12,11 @@ const compress_engine = @import("gpu_compress.zig");
 const builtin = @import("builtin");
 
 fn get_time_ns() i64 {
-    if (builtin.os.tag == .linux) {
+    if (builtin.target.os.tag == .linux) {
         var ts: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
         return @as(i64, ts.sec) * 1_000_000_000 + @as(i64, ts.nsec);
-    } else if (builtin.os.tag == .windows) {
+    } else if (builtin.target.os.tag == .windows) {
         return @as(i64, @intCast(std.os.windows.QueryPerformanceCounter() catch 0));
     } else {
         return 1_000_000;

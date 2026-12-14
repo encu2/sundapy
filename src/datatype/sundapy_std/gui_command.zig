@@ -108,6 +108,7 @@ pub const CommandBuffer = struct {
 
     pub fn initAllocated(allocator: std.mem.Allocator, max_cmds: usize, max_text: usize) !CommandBuffer {
         const cmd_mem = try allocator.alloc(PackedDrawCommand, max_cmds);
+        errdefer allocator.free(cmd_mem);
         const text_mem = try allocator.alloc(u8, max_text);
         return .{
             .commands = cmd_mem,
@@ -147,9 +148,9 @@ pub const CommandBuffer = struct {
 
     pub fn pushText(self: *CommandBuffer, x: i16, y: i16, text: []const u8, scale: u8, col: ColorRGBA8) bool {
         if (self.command_count >= self.commands.len) return false;
-        if (self.text_pool_len + text.len > self.text_pool.len) return false;
+        if (text.len > self.text_pool.len - self.text_pool_len or text.len > std.math.maxInt(u16)) return false;
 
-        const offset: u32 = @intCast(self.text_pool_len);
+        const offset = std.math.cast(u32, self.text_pool_len) orelse return false;
         @memcpy(self.text_pool[offset .. offset + text.len], text);
         self.text_pool_len += text.len;
 
@@ -157,6 +158,9 @@ pub const CommandBuffer = struct {
     }
 
     pub fn execute(self: *const CommandBuffer, buf: *GpuBuffer, w: usize, h: usize) void {
+        const sw: i32 = @intCast(@min(w, @as(usize, std.math.maxInt(i32))));
+        const sh: i32 = @intCast(@min(h, @as(usize, std.math.maxInt(i32))));
+        const screen_rect = ClipRect.init(0, 0, sw, sh);
         var scissor = gui_clip.ScissorStack.init();
         var i: usize = 0;
 
@@ -183,9 +187,9 @@ pub const CommandBuffer = struct {
                     }
                 },
                 .pixel => {
-                    const px = cmd.x;
-                    const py = cmd.y;
-                    if (px >= 0 and py >= 0 and px < @as(i16, @intCast(w)) and py < @as(i16, @intCast(h))) {
+                    const px: i32 = cmd.x;
+                    const py: i32 = cmd.y;
+                    if (px >= 0 and py >= 0 and px < sw and py < sh) {
                         if (active_clip == null or active_clip.?.contains(px, py)) {
                             const idx = (@as(usize, @intCast(py)) * w + @as(usize, @intCast(px))) * 3;
                             if (idx + 2 < buf.data.len) {
@@ -197,7 +201,6 @@ pub const CommandBuffer = struct {
                     }
                 },
                 .rect => {
-                    const screen_rect = ClipRect.init(0, 0, @intCast(w), @intCast(h));
                     const base_clip = if (active_clip) |c| c.intersect(screen_rect) orelse continue else screen_rect;
                     const clipped = base_clip.intersect(ClipRect.init(cmd.x, cmd.y, cmd.w, cmd.h)) orelse continue;
 
@@ -216,7 +219,7 @@ pub const CommandBuffer = struct {
                     }
                 },
                 .rect_outline => {
-                    // 4 border segments
+                    if (cmd.w == 0 or cmd.h == 0) continue;
                     const rx: i32 = cmd.x;
                     const ry: i32 = cmd.y;
                     const rw: i32 = cmd.w;
@@ -238,9 +241,9 @@ pub const CommandBuffer = struct {
                     drawCircleFast(buf, w, h, cmd.x, cmd.y, @intCast(cmd.w), rf, gf, bf, false, active_clip);
                 },
                 .text => {
-                    const offset = cmd.data;
-                    const len = cmd.w;
-                    if (offset + len <= self.text_pool_len) {
+                    const offset: usize = cmd.data;
+                    const len: usize = cmd.w;
+                    if (offset <= self.text_pool_len and len <= self.text_pool_len - offset and offset + len <= self.text_pool.len) {
                         const str = self.text_pool[offset .. offset + len];
                         gui_font.draw_text_clipped(buf, w, h, str, cmd.x, cmd.y, cmd.flags, rf, gf, bf, active_clip);
                     }
@@ -257,7 +260,9 @@ pub const CommandBuffer = struct {
 };
 
 fn drawLineFast(buf: *GpuBuffer, w: usize, h: usize, x0_in: i32, y0_in: i32, x1_in: i32, y1_in: i32, r: f32, g: f32, b: f32, clip: ?ClipRect) void {
-    const screen_rect = ClipRect.init(0, 0, @intCast(w), @intCast(h));
+    const sw: i32 = @intCast(@min(w, @as(usize, std.math.maxInt(i32))));
+    const sh: i32 = @intCast(@min(h, @as(usize, std.math.maxInt(i32))));
+    const screen_rect = ClipRect.init(0, 0, sw, sh);
     const effective_clip = if (clip) |c| c.intersect(screen_rect) orelse return else screen_rect;
 
     var p0 = struct { x: i32, y: i32 }{ .x = x0_in, .y = y0_in };
@@ -269,11 +274,11 @@ fn drawLineFast(buf: *GpuBuffer, w: usize, h: usize, x0_in: i32, y0_in: i32, x1_
     const x1 = p1.x;
     const y1 = p1.y;
 
-    const dx = @abs(x1 - x0);
-    const dy = -@as(i32, @intCast(@abs(y1 - y0)));
+    const dx: i64 = @intCast(@abs(@as(i64, x1) - @as(i64, x0)));
+    const dy: i64 = -@as(i64, @intCast(@abs(@as(i64, y1) - @as(i64, y0))));
     const sx: i32 = if (x0 < x1) 1 else -1;
     const sy: i32 = if (y0 < y1) 1 else -1;
-    var err = @as(i32, @intCast(dx)) + dy;
+    var err: i64 = dx + dy;
 
     while (true) {
         if (effective_clip.contains(x0, y0)) {
@@ -290,38 +295,41 @@ fn drawLineFast(buf: *GpuBuffer, w: usize, h: usize, x0_in: i32, y0_in: i32, x1_
             err += dy;
             x0 += sx;
         }
-        if (e2 <= @as(i32, @intCast(dx))) {
-            err += @as(i32, @intCast(dx));
+        if (e2 <= dx) {
+            err += dx;
             y0 += sy;
         }
     }
 }
 
 fn drawCircleFast(buf: *GpuBuffer, w: usize, h: usize, cx: i32, cy: i32, rad: i32, r: f32, g: f32, b: f32, fill: bool, clip: ?ClipRect) void {
-    const screen_rect = ClipRect.init(0, 0, @intCast(w), @intCast(h));
+    const sw: i32 = @intCast(@min(w, @as(usize, std.math.maxInt(i32))));
+    const sh: i32 = @intCast(@min(h, @as(usize, std.math.maxInt(i32))));
+    const screen_rect = ClipRect.init(0, 0, sw, sh);
     const effective_clip = if (clip) |c| c.intersect(screen_rect) orelse return else screen_rect;
 
     const clip_res = gui_clip.clipCircle(effective_clip, cx, cy, rad);
     if (clip_res == .culled) return;
 
     if (fill) {
-        var dy = -rad;
-        while (dy <= rad) : (dy += 1) {
-            const py = cy + dy;
-            if (py < effective_clip.y or py >= effective_clip.bottom()) continue;
-            const r2 = rad * rad;
+        const y_min = @max(effective_clip.y, cy -| rad);
+        const y_max = @min(effective_clip.bottom() - 1, cy +| rad);
+        const x_min = @max(effective_clip.x, cx -| rad);
+        const x_max = @min(effective_clip.right() - 1, cx +| rad);
+        const r2: i64 = @as(i64, rad) * @as(i64, rad);
+        var py = y_min;
+        while (py <= y_max) : (py += 1) {
+            const dy: i64 = @as(i64, py) - @as(i64, cy);
             const dy2 = dy * dy;
-            var dx = -rad;
-            while (dx <= rad) : (dx += 1) {
+            var px = x_min;
+            while (px <= x_max) : (px += 1) {
+                const dx: i64 = @as(i64, px) - @as(i64, cx);
                 if (dx * dx + dy2 <= r2) {
-                    const px = cx + dx;
-                    if (px >= effective_clip.x and px < effective_clip.right()) {
-                        const idx = (@as(usize, @intCast(py)) * w + @as(usize, @intCast(px))) * 3;
-                        if (idx + 2 < buf.data.len) {
-                            buf.data[idx] = r;
-                            buf.data[idx + 1] = g;
-                            buf.data[idx + 2] = b;
-                        }
+                    const idx = (@as(usize, @intCast(py)) * w + @as(usize, @intCast(px))) * 3;
+                    if (idx + 2 < buf.data.len) {
+                        buf.data[idx] = r;
+                        buf.data[idx + 1] = g;
+                        buf.data[idx + 2] = b;
                     }
                 }
             }

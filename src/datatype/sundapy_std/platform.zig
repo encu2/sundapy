@@ -16,7 +16,8 @@ inline fn kwGet(kwargs: ?Dynamic, key: []const u8) ?Dynamic {
 inline fn asI64(d: Dynamic) !i64 {
     return switch (d.value) {
         .i64_type => |v| v, .i32_type => |v| v, .i16_type => |v| v, .i8_type => |v| v,
-        .u64_type => |v| @intCast(v), .u32_type => |v| v, .u16_type => |v| v, .u8_type => |v| v,
+        .u64_type => |v| if (v <= std.math.maxInt(i64)) @intCast(v) else error.Overflow,
+        .u32_type => |v| v, .u16_type => |v| v, .u8_type => |v| v,
         .bool_type => |v| if (v) 1 else 0,
         else => error.TypeError,
     };
@@ -35,9 +36,16 @@ const UnameData = struct {
 };
 
 fn fetchUname(uts: *linux.utsname) UnameData {
+    const mach_fb: []const u8 = comptime switch (@import("builtin").cpu.arch) {
+        .aarch64 => "aarch64",
+        .arm => "armv7l",
+        .riscv64 => "riscv64",
+        .x86 => "i686",
+        else => "x86_64",
+    };
     const rc = linux.uname(uts);
     if (@as(isize, @bitCast(rc)) < 0) {
-        return .{ .sysname = "Linux", .nodename = "localhost", .release = "6.0.0", .version = "#1 SMP", .machine = "x86_64" };
+        return .{ .sysname = "Linux", .nodename = "localhost", .release = "6.0.0", .version = "#1 SMP", .machine = mach_fb };
     }
     return .{
         .sysname = std.mem.sliceTo(&uts.sysname, 0),
@@ -145,18 +153,23 @@ fn fn_python_compiler(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) any
 
 fn readOsReleaseFile(alloc: std.mem.Allocator) ![]u8 {
     const paths = [_][*:0]const u8{ "/etc/os-release", "/usr/lib/os-release" };
+    const max_bytes: usize = 1024 * 1024;
     for (paths) |p| {
-        const rc = linux.openat(linux.AT.FDCWD, p, .{ .CLOEXEC = true }, 0);
+        const rc = linux.openat(linux.AT.FDCWD, p, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
         if (@as(isize, @bitCast(rc)) >= 0) {
             const fd: i32 = @intCast(rc);
             defer _ = linux.close(fd);
             var buf = std.ArrayList(u8).empty;
             errdefer buf.deinit(alloc);
             var chunk: [4096]u8 = undefined;
-            while (true) {
-                const r = linux.read(fd, &chunk, chunk.len);
+            while (buf.items.len < max_bytes) {
+                const r = linux.read(fd, &chunk, @min(chunk.len, max_bytes - buf.items.len));
                 const n = @as(isize, @bitCast(r));
-                if (n <= 0) break;
+                if (n < 0) {
+                    if (linux.errno(r) == .INTR) continue;
+                    break;
+                }
+                if (n == 0) break;
                 try buf.appendSlice(alloc, chunk[0..@intCast(n)]);
             }
             return buf.toOwnedSlice(alloc);
@@ -171,6 +184,7 @@ fn unquoteVal(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
         s = s[1 .. s.len - 1];
     }
     var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
     var i: usize = 0;
     while (i < s.len) : (i += 1) {
         if (s[i] == '\\' and i + 1 < s.len) {
@@ -196,6 +210,7 @@ fn fn_freedesktop_os_release(alloc: std.mem.Allocator, _: []const Dynamic, _: ?D
             const key = std.mem.trim(u8, line[0..eq], " \t");
             if (key.len == 0) continue;
             const val = try unquoteVal(alloc, line[eq + 1 ..]);
+            errdefer alloc.free(val);
             putRaw(d, try alloc.dupe(u8, key), Dynamic.initStr(val));
         }
     }

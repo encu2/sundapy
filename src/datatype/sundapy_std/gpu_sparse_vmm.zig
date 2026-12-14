@@ -24,12 +24,12 @@ pub const VmmPageTable = struct {
 
         const gran = if (vmm.vmm_granularity > 0) vmm.vmm_granularity else 2 * 1024 * 1024;
         const page_bytes = if (custom_page_bytes) |cpb|
-            if (cpb == 0) gran else ((cpb + gran - 1) / gran) * gran
+            if (cpb == 0) gran else std.math.mul(usize, std.math.divCeil(usize, cpb, gran) catch return null, gran) catch return null
         else
             gran;
 
-        const raw_bytes = elem_count * @sizeOf(f32);
-        const aligned_bytes = if (raw_bytes == 0) page_bytes else ((raw_bytes + page_bytes - 1) / page_bytes) * page_bytes;
+        const raw_bytes = std.math.mul(usize, elem_count, @sizeOf(f32)) catch return null;
+        const aligned_bytes = if (raw_bytes == 0) page_bytes else std.math.mul(usize, std.math.divCeil(usize, raw_bytes, page_bytes) catch return null, page_bytes) catch return null;
         const pages = aligned_bytes / page_bytes;
 
         const va = vmm.reserveVirtualAddress(aligned_bytes, gran) catch {
@@ -89,9 +89,10 @@ pub const VmmPageTable = struct {
         const handle = try vmm.createPhysicalAllocation(self.page_size_bytes, driver.cuda_device);
         errdefer vmm.releasePhysicalAllocation(handle);
 
-        const page_offset = page_idx * self.page_size_bytes;
+        const page_offset = std.math.mul(usize, page_idx, self.page_size_bytes) catch return error.Overflow;
+        const page_va = std.math.add(u64, self.va_base, page_offset) catch return error.Overflow;
         try vmm.mapVirtualPage(self.va_base, self.page_size_bytes, page_offset, handle);
-        try vmm.setVirtualPageAccess(self.va_base + page_offset, self.page_size_bytes, driver.cuda_device);
+        try vmm.setVirtualPageAccess(page_va, self.page_size_bytes, driver.cuda_device);
 
         self.handles[page_idx] = handle;
         self.is_committed[page_idx] = true;
@@ -103,8 +104,10 @@ pub const VmmPageTable = struct {
         if (!self.is_committed[page_idx]) return;
 
         const page_offset = page_idx * self.page_size_bytes;
-        vmm.unmapVirtualPage(self.va_base + page_offset, self.page_size_bytes);
-        vmm.releasePhysicalAllocation(self.handles[page_idx]);
+        vmm.unmapVirtualPage(self.va_base +| page_offset, self.page_size_bytes);
+        if (self.handles[page_idx] != 0) {
+            vmm.releasePhysicalAllocation(self.handles[page_idx]);
+        }
 
         self.handles[page_idx] = 0;
         self.is_committed[page_idx] = false;
@@ -123,7 +126,8 @@ pub const VmmPageTable = struct {
 
         if (driver.cuda_api) |api| {
             var val: f32 = 0.0;
-            const offset = idx * @sizeOf(f32);
+            const offset = std.math.mul(usize, idx, @sizeOf(f32)) catch return error.Overflow;
+            if (offset +| @sizeOf(f32) > self.aligned_virtual_bytes) return error.IndexError;
             const res = api.cuMemcpyDtoH(&val, self.va_base + offset, @sizeOf(f32));
             if (res == driver.CUDA_SUCCESS) return val;
         }
@@ -139,7 +143,8 @@ pub const VmmPageTable = struct {
         }
 
         if (driver.cuda_api) |api| {
-            const offset = idx * @sizeOf(f32);
+            const offset = std.math.mul(usize, idx, @sizeOf(f32)) catch return error.Overflow;
+            if (offset +| @sizeOf(f32) > self.aligned_virtual_bytes) return error.IndexError;
             const res = api.cuMemcpyHtoD(self.va_base + offset, &val, @sizeOf(f32));
             if (res != driver.CUDA_SUCCESS) return error.GpuWriteFailed;
         }

@@ -1,13 +1,73 @@
 const std = @import("std");
 const Dynamic = @import("dynamic.zig").Dynamic;
+const arena = @import("arena.zig");
+
+fn rangeLen(r: @import("sequence/range.zig").Range) u64 {
+    if (r.step > 0) {
+        if (r.start >= r.stop) return 0;
+        const span: u64 = @as(u64, @bitCast(r.stop)) -% @as(u64, @bitCast(r.start));
+        return (span - 1) / @as(u64, @intCast(r.step)) + 1;
+    } else if (r.step < 0) {
+        if (r.start <= r.stop) return 0;
+        const span: u64 = @as(u64, @bitCast(r.start)) -% @as(u64, @bitCast(r.stop));
+        return (span - 1) / @abs(r.step) + 1;
+    }
+    return 0;
+}
+
+inline fn isAllAscii(s: []const u8) bool {
+    var i: usize = 0;
+    while (i + 8 <= s.len) : (i += 8) {
+        const w = std.mem.readInt(u64, s[i..][0..8], .little);
+        if ((w & 0x8080_8080_8080_8080) != 0) return false;
+    }
+    while (i < s.len) : (i += 1) {
+        if (s[i] >= 0x80) return false;
+    }
+    return true;
+}
+
+pub fn utf8CodepointLen(s: []const u8) usize {
+    if (isAllAscii(s)) return s.len;
+    var count: usize = 0;
+    for (s) |b| {
+        if ((b & 0xC0) != 0x80) count += 1;
+    }
+    return count;
+}
+
+fn utf8NthSlice(s: []const u8, cp_idx: usize) ?[]const u8 {
+    if (isAllAscii(s)) {
+        return if (cp_idx < s.len) s[cp_idx .. cp_idx + 1] else null;
+    }
+    var i: usize = 0;
+    var cur: usize = 0;
+    while (i < s.len) {
+        const seq_len: usize = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        const end = @min(i + seq_len, s.len);
+        if (cur == cp_idx) return s[i..end];
+        cur += 1;
+        i = end;
+    }
+    return null;
+}
 
 pub fn len(self: Dynamic) usize {
     return switch (self.value) {
-        .str_type => |s| s.len,
+        .zig_obj_type => |zo| blk: {
+            if (zo.vtable.unary_op(zo.ptr, .len) catch null) |res| {
+                const n = res.toInt();
+                if (n < 0) break :blk 0;
+                break :blk @intCast(n);
+            }
+            break :blk 0;
+        },
+        .str_type => |s| utf8CodepointLen(s),
         .bytes_type => |b| b.len,
         .bytearray_type => |ba| ba.list.items.len,
-        .range_type => |r| if (r.step > 0) @intCast(@max(0, @divTrunc(r.stop - r.start + r.step - 1, r.step))) else @intCast(@max(0, @divTrunc(r.start - r.stop - r.step - 1, -r.step))),
+        .range_type => |r| std.math.cast(usize, rangeLen(r)) orelse std.math.maxInt(usize),
         .list_type => |l| l.items.items.len,
+        .dict_type => |d| d.count(),
         .set_type => |s| s.items.items.len,
         .frozenset_type => |f| f.items.len,
         .tuple_type => |t| t.items.len,
@@ -19,10 +79,13 @@ pub fn len(self: Dynamic) usize {
 
 pub fn getItem(self: Dynamic, idx: usize) Dynamic {
     return switch (self.value) {
-        .str_type => |s| .{ .value = .{ .str_type = s[idx..idx+1] } },
-        .range_type => |r| .{ .value = .{ .i64_type = r.start + @as(i64, @intCast(idx)) * r.step } },
+        .str_type => |s| .{ .value = .{ .str_type = utf8NthSlice(s, idx) orelse "" } },
+        .bytes_type => |b| Dynamic.initInt(b[idx]),
+        .bytearray_type => |ba| Dynamic.initInt(ba.list.items[idx]),
+        .range_type => |r| .{ .value = .{ .i64_type = @intCast(@as(i128, r.start) + @as(i128, @intCast(idx)) * @as(i128, r.step)) } },
         .list_type => |l| l.items.items[idx],
         .tuple_type => |t| t.items[idx],
+        .zig_obj_type => |zo| if (zo.vtable.get_item) |gi| (gi(zo.ptr, Dynamic.initInt(@intCast(idx))) catch .{ .value = .{ .none_type = {} } }) else .{ .value = .{ .none_type = {} } },
         .py_obj_type => |p| if (p) |obj| @import("python_abi.zig").sundapyBridge.getItem(obj, idx) else .{ .value = .{ .none_type = {} } },
         .gpu_buffer_type => |g| @import("gpu_types.zig").bufferGetItem(g, Dynamic.initInt(@intCast(idx))) catch .{ .value = .{ .none_type = {} } },
         else => .{ .value = .{ .none_type = {} } },
@@ -34,7 +97,7 @@ pub fn getDynamicItem(self: Dynamic, index: Dynamic) !Dynamic {
         if (self.value.dict_type.get(Dynamic.initStr("__getitem__"))) |gi| {
             if (gi.value == .func_type_slice) {
                 const args = [_]Dynamic{ self, index };
-                return gi.value.func_type_slice(std.heap.page_allocator, &args, null);
+                return gi.value.func_type_slice(arena.alloc, &args, null);
             }
         }
         if (self.value.dict_type.get(index)) |val| {
@@ -58,11 +121,18 @@ pub fn getDynamicItem(self: Dynamic, index: Dynamic) !Dynamic {
     } else if (self.value == .range_type) {
         if (index.value != .i64_type) return error.TypeError;
         const r = self.value.range_type;
-        var idx = index.value.i64_type;
-        const r_len_i: i64 = if (r.step > 0) @max(0, @divTrunc(r.stop - r.start + r.step - 1, r.step)) else @max(0, @divTrunc(r.start - r.stop - r.step - 1, -r.step));
-        if (idx < 0) idx += r_len_i;
-        if (idx < 0 or idx >= r_len_i) return error.IndexError;
-        return Dynamic.initInt(r.start + idx * r.step);
+        const r_len = rangeLen(r);
+        const raw_idx = index.value.i64_type;
+        const uidx: u64 = if (raw_idx >= 0) blk: {
+            const u: u64 = @intCast(raw_idx);
+            if (u >= r_len) return error.IndexError;
+            break :blk u;
+        } else blk: {
+            const a: u64 = @abs(raw_idx);
+            if (a > r_len) return error.IndexError;
+            break :blk r_len - a;
+        };
+        return Dynamic.initInt(@intCast(@as(i128, r.start) + @as(i128, @intCast(uidx)) * @as(i128, r.step)));
     } else if (self.value == .bytes_type) {
         if (index.value != .i64_type) return error.TypeError;
         const b = self.value.bytes_type;
@@ -81,17 +151,19 @@ pub fn getDynamicItem(self: Dynamic, index: Dynamic) !Dynamic {
         return Dynamic.initInt(ba.list.items[@intCast(idx)]);
     } else if (self.value == .str_type) {
         if (index.value != .i64_type) return error.TypeError;
+        const cp_len: i64 = @intCast(utf8CodepointLen(self.value.str_type));
         var idx = index.value.i64_type;
-        if (idx < 0) idx = @as(i64, @intCast(self.value.str_type.len)) + idx;
-        if (idx < 0 or idx >= self.value.str_type.len) return error.IndexError;
-        const start = @as(usize, @intCast(idx));
-        const end = start + 1;
-        return Dynamic.initStr(self.value.str_type[start..end]);
+        if (idx < 0) idx += cp_len;
+        if (idx < 0 or idx >= cp_len) return error.IndexError;
+        const ch = utf8NthSlice(self.value.str_type, @intCast(idx)) orelse return error.IndexError;
+        return Dynamic.initStr(ch);
+    } else if (self.value == .zig_obj_type) {
+        const zo = self.value.zig_obj_type;
+        if (zo.vtable.get_item) |gi| return gi(zo.ptr, index);
+        return error.TypeError;
     } else if (self.value == .py_obj_type) {
         if (self.value.py_obj_type) |obj| {
-            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            defer arena.deinit();
-            return @import("python_abi.zig").sundapyBridge.getDynamicItem(obj, arena.allocator(), index) catch return error.KeyError;
+            return @import("python_abi.zig").sundapyBridge.getDynamicItem(obj, arena.alloc, index) catch return error.KeyError;
         }
     } else if (self.value == .gpu_buffer_type) {
         return @import("gpu_types.zig").bufferGetItem(self.value.gpu_buffer_type, index);
@@ -106,7 +178,7 @@ pub fn setDynamicItem(self: Dynamic, index: Dynamic, value: Dynamic) !void {
         if (self.value.dict_type.get(Dynamic.initStr("__setitem__"))) |si| {
             if (si.value == .func_type_slice) {
                 const args = [_]Dynamic{ self, index, value };
-                _ = try si.value.func_type_slice(std.heap.page_allocator, &args, null);
+                _ = try si.value.func_type_slice(arena.alloc, &args, null);
                 return;
             }
         }
@@ -129,6 +201,10 @@ pub fn setDynamicItem(self: Dynamic, index: Dynamic, value: Dynamic) !void {
         if (v < 0 or v > 255) return error.ValueError;
         items[@intCast(idx)] = @intCast(v);
         return;
+    } else if (self.value == .zig_obj_type) {
+        const zo = self.value.zig_obj_type;
+        if (zo.vtable.set_item) |si| return si(zo.ptr, index, value);
+        return error.TypeError;
     } else if (self.value == .py_obj_type) {
         if (self.value.py_obj_type) |obj| {
             return @import("python_abi.zig").sundapyBridge.setDynamicItem(obj, index, value);
@@ -143,6 +219,13 @@ pub fn delDynamicItem(self: anytype, index: Dynamic) !void {
     const is_ptr = comptime (@typeInfo(@TypeOf(self)) == .pointer);
     const self_val = if (is_ptr) self.* else self;
     if (self_val.value == .dict_type) {
+        if (self_val.value.dict_type.get(Dynamic.initStr("__delitem__"))) |di| {
+            if (di.value == .func_type_slice) {
+                const args = [_]Dynamic{ self_val, index };
+                _ = try di.value.func_type_slice(arena.alloc, &args, null);
+                return;
+            }
+        }
         if (!self_val.value.dict_type.remove(index)) {
             return error.KeyError;
         }
@@ -156,6 +239,10 @@ pub fn delDynamicItem(self: anytype, index: Dynamic) !void {
         var self_ptr = @constCast(if (is_ptr) self else &self);
         _ = self_ptr.value.list_type.items.orderedRemove(@intCast(idx));
         return;
+    } else if (self_val.value == .zig_obj_type) {
+        const zo = self_val.value.zig_obj_type;
+        if (zo.vtable.del_item) |di| return di(zo.ptr, index);
+        return error.TypeError;
     } else if (self_val.value == .py_obj_type) {
         if (self_val.value.py_obj_type) |obj| {
             return @import("python_abi.zig").sundapyBridge.delDynamicItem(obj, index);
@@ -165,143 +252,6 @@ pub fn delDynamicItem(self: anytype, index: Dynamic) !void {
 }
 
 
-const SliceIndices = struct {
-    start: i64,
-    stop: i64,
-    step: i64,
-};
-
-fn sliceIndexOpt(d: Dynamic) ?i64 {
-    return switch (d.value) {
-        .i64_type => |v| v,
-        .bool_type => |v| if (v) 1 else 0,
-        else => null,
-    };
-}
-
-fn adjustSliceIndices(length: usize, start: Dynamic, stop: Dynamic, step: Dynamic) !SliceIndices {
-    const len_i64: i64 = @intCast(length);
-    const step_val: i64 = sliceIndexOpt(step) orelse 1;
-    if (step_val == 0) return error.ValueError;
-
-    var start_val: i64 = 0;
-    var stop_val: i64 = 0;
-
-    const opt_start = sliceIndexOpt(start);
-    const opt_stop = sliceIndexOpt(stop);
-
-    if (step_val > 0) {
-        start_val = opt_start orelse 0;
-        stop_val = opt_stop orelse len_i64;
-        if (start_val < 0) start_val += len_i64;
-        if (start_val < 0) start_val = 0;
-        if (start_val > len_i64) start_val = len_i64;
-        if (stop_val < 0) stop_val += len_i64;
-        if (stop_val < 0) stop_val = 0;
-        if (stop_val > len_i64) stop_val = len_i64;
-    } else {
-        start_val = opt_start orelse (len_i64 - 1);
-        stop_val = opt_stop orelse -1;
-        if (start_val < 0) start_val += len_i64;
-        if (start_val < -1) start_val = -1;
-        if (start_val >= len_i64) start_val = len_i64 - 1;
-        if (opt_stop != null) {
-            if (stop_val < 0) stop_val += len_i64;
-            if (stop_val < -1) stop_val = -1;
-            if (stop_val >= len_i64) stop_val = len_i64 - 1;
-        } else {
-            stop_val = -1;
-        }
-    }
-
-    return .{ .start = start_val, .stop = stop_val, .step = step_val };
-}
-
-pub fn getDynamicSlice(self: Dynamic, start: Dynamic, stop: Dynamic, step: Dynamic) !Dynamic {
-    if (self.value == .py_obj_type) {
-        if (self.value.py_obj_type) |obj| {
-            return @import("python_abi.zig").sundapyBridge.getDynamicSlice(obj, start, stop, step);
-        }
-        return error.TypeError;
-    } else if (self.value == .str_type) {
-        const s = self.value.str_type;
-        const indices = try adjustSliceIndices(s.len, start, stop, step);
-        if (indices.step == 1) {
-            if (indices.start >= indices.stop) return Dynamic.initStr("");
-            const ustart: usize = @intCast(indices.start);
-            const ustop: usize = @intCast(indices.stop);
-            return Dynamic.initStr(s[ustart..ustop]);
-        }
-        const alloc = std.heap.page_allocator;
-        var buf = std.ArrayList(u8).empty;
-        var i = indices.start;
-        if (indices.step > 0) {
-            while (i < indices.stop) : (i += indices.step) {
-                try buf.append(alloc, s[@intCast(i)]);
-            }
-        } else {
-            while (i > indices.stop) : (i += indices.step) {
-                try buf.append(alloc, s[@intCast(i)]);
-            }
-        }
-        return Dynamic.initStr(try buf.toOwnedSlice(alloc));
-    } else if (self.value == .bytes_type) {
-        const b = self.value.bytes_type;
-        const indices = try adjustSliceIndices(b.len, start, stop, step);
-        if (indices.step == 1) {
-            if (indices.start >= indices.stop) return Dynamic{ .value = .{ .bytes_type = "" } };
-            const ustart: usize = @intCast(indices.start);
-            const ustop: usize = @intCast(indices.stop);
-            return Dynamic{ .value = .{ .bytes_type = b[ustart..ustop] } };
-        }
-        const alloc = std.heap.page_allocator;
-        var buf = std.ArrayList(u8).empty;
-        var i = indices.start;
-        if (indices.step > 0) {
-            while (i < indices.stop) : (i += indices.step) {
-                try buf.append(alloc, b[@intCast(i)]);
-            }
-        } else {
-            while (i > indices.stop) : (i += indices.step) {
-                try buf.append(alloc, b[@intCast(i)]);
-            }
-        }
-        return Dynamic{ .value = .{ .bytes_type = try buf.toOwnedSlice(alloc) } };
-    } else if (self.value == .list_type) {
-        const items = self.value.list_type.items.items;
-        const indices = try adjustSliceIndices(items.len, start, stop, step);
-        const alloc = std.heap.page_allocator;
-        var new_list = std.ArrayList(Dynamic).empty;
-        var i = indices.start;
-        if (indices.step > 0) {
-            while (i < indices.stop) : (i += indices.step) {
-                try new_list.append(alloc, items[@intCast(i)]);
-            }
-        } else {
-            while (i > indices.stop) : (i += indices.step) {
-                try new_list.append(alloc, items[@intCast(i)]);
-            }
-        }
-        return Dynamic.initList(new_list);
-    } else if (self.value == .tuple_type) {
-        const items = self.value.tuple_type.items;
-        const indices = try adjustSliceIndices(items.len, start, stop, step);
-        const alloc = std.heap.page_allocator;
-        var new_items = std.ArrayList(Dynamic).empty;
-        defer new_items.deinit(alloc);
-        var i = indices.start;
-        if (indices.step > 0) {
-            while (i < indices.stop) : (i += indices.step) {
-                try new_items.append(alloc, items[@intCast(i)]);
-            }
-        } else {
-            while (i > indices.stop) : (i += indices.step) {
-                try new_items.append(alloc, items[@intCast(i)]);
-            }
-        }
-        const tuple = try @import("sequence/list.zig").Tuple.init(alloc, new_items.items);
-        return Dynamic{ .value = .{ .tuple_type = tuple } };
-    }
-    return error.TypeError;
-}
+pub const getDynamicSlice = @import("dynamic_items.zig").getDynamicSlice;
+pub const setDynamicSlice = @import("dynamic_items.zig").setDynamicSlice;
 

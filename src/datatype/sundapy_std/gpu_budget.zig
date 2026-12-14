@@ -5,6 +5,7 @@ const gpu_types = @import("datatype/gpu_types.zig");
 const GpuBuffer = gpu_types.GpuBuffer;
 const compress_types = @import("gpu_compress_types.zig");
 const CodecType = compress_types.CodecType;
+const sync = @import("gpu_sync.zig");
 
 // ============================================================================
 // Production GPU & System Memory Budget Subsystem
@@ -20,24 +21,31 @@ pub const MemoryBudgetState = struct {
     compressed_bytes: usize = 0, // Total compressed payload bytes
     saved_bytes: usize = 0, // Bytes saved by compression
     oom_prevented_count: usize = 0, // Number of zero-OOM saves triggered
-    tracked_buffers: [MAX_TRACKED_BUFFERS]?*GpuBuffer = [_]?*GpuBuffer{null} ** MAX_TRACKED_BUFFERS,
+    tracked_buffers: [MAX_TRACKED_BUFFERS]?*GpuBuffer = @splat(null),
     buffer_count: usize = 0,
 };
 
 var global_budget: MemoryBudgetState = .{};
+var budget_mtx: sync.FutexMutex = .{};
 
 pub fn setMemoryBudget(bytes: usize) void {
+    budget_mtx.lock();
+    defer budget_mtx.unlock();
     global_budget.budget_limit_bytes = bytes;
 }
 
 pub fn getMemoryBudget() MemoryBudgetState {
+    budget_mtx.lock();
+    defer budget_mtx.unlock();
     return global_budget;
 }
 
 pub fn registerBuffer(buf: *GpuBuffer) void {
-    const raw_bytes = buf.size * buf.dtype.sizeOf();
-    global_budget.total_physical_bytes += raw_bytes;
-    global_budget.virtual_uncompressed_bytes += raw_bytes;
+    budget_mtx.lock();
+    defer budget_mtx.unlock();
+    const raw_bytes = std.math.mul(usize, buf.size, buf.dtype.sizeOf()) catch return;
+    global_budget.total_physical_bytes +|= raw_bytes;
+    global_budget.virtual_uncompressed_bytes +|= raw_bytes;
 
     for (&global_budget.tracked_buffers) |*slot| {
         if (slot.* == null) {
@@ -49,7 +57,9 @@ pub fn registerBuffer(buf: *GpuBuffer) void {
 }
 
 pub fn unregisterBuffer(buf: *GpuBuffer) void {
-    const raw_bytes = buf.size * buf.dtype.sizeOf();
+    budget_mtx.lock();
+    defer budget_mtx.unlock();
+    const raw_bytes = std.math.mul(usize, buf.size, buf.dtype.sizeOf()) catch 0;
     if (global_budget.total_physical_bytes >= raw_bytes) {
         global_budget.total_physical_bytes -= raw_bytes;
     }
@@ -69,11 +79,11 @@ pub fn unregisterBuffer(buf: *GpuBuffer) void {
 pub fn recordCompression(orig_bytes: usize, comp_bytes: usize) void {
     if (orig_bytes > comp_bytes) {
         const diff = orig_bytes - comp_bytes;
-        global_budget.saved_bytes += diff;
+        global_budget.saved_bytes +|= diff;
         if (global_budget.total_physical_bytes >= diff) {
             global_budget.total_physical_bytes -= diff;
         }
-        global_budget.compressed_bytes += comp_bytes;
+        global_budget.compressed_bytes +|= comp_bytes;
     }
 }
 
@@ -83,7 +93,7 @@ pub fn recordDecompression(orig_bytes: usize, comp_bytes: usize) void {
         if (global_budget.saved_bytes >= diff) {
             global_budget.saved_bytes -= diff;
         }
-        global_budget.total_physical_bytes += diff;
+        global_budget.total_physical_bytes +|= diff;
         if (global_budget.compressed_bytes >= comp_bytes) {
             global_budget.compressed_bytes -= comp_bytes;
         }
@@ -91,25 +101,32 @@ pub fn recordDecompression(orig_bytes: usize, comp_bytes: usize) void {
 }
 
 pub fn autoCompactIfNeeded(req_bytes: usize) bool {
-    if (global_budget.budget_limit_bytes > 0 and global_budget.total_physical_bytes + req_bytes > global_budget.budget_limit_bytes) {
+    budget_mtx.lock();
+    const limit = global_budget.budget_limit_bytes;
+    const needed = if (limit > 0) (global_budget.total_physical_bytes +| req_bytes > limit) else false;
+    budget_mtx.unlock();
+    if (needed) {
         _ = compactMemory();
-        return (global_budget.total_physical_bytes + req_bytes <= global_budget.budget_limit_bytes);
+        budget_mtx.lock();
+        defer budget_mtx.unlock();
+        return (global_budget.total_physical_bytes +| req_bytes <= global_budget.budget_limit_bytes);
     }
     return true;
 }
 
 pub fn compactMemory() usize {
+    budget_mtx.lock();
+    defer budget_mtx.unlock();
     var reclaimed_bytes: usize = 0;
     const fpc = @import("gpu_codec_fpc.zig");
 
     for (global_budget.tracked_buffers) |slot| {
         if (slot) |buf| {
             const is_comp = if (buf.compression_info) |ci| ci.is_compressed else false;
-            if (!is_comp and buf.size > 16) {
-                // Compress with lossless FPC
+            if (!is_comp and buf.data.len > 16) {
+                const orig_b = std.math.mul(usize, buf.data.len, @sizeOf(f32)) catch continue;
                 const comp = fpc.compress(std.heap.c_allocator, buf.data) catch continue;
-                const orig_b = buf.size * @sizeOf(f32);
-                if (comp.len < orig_b) {
+                if (comp.len > 0 and comp.len < orig_b) {
                     const saved = orig_b - comp.len;
                     reclaimed_bytes += saved;
                     recordCompression(orig_b, comp.len);
@@ -186,14 +203,20 @@ pub fn getMemoryStats(allocator: std.mem.Allocator) !Dynamic {
 }
 
 pub fn printMemoryReport() void {
-    const stats_dict = getMemoryStats(std.heap.c_allocator) catch return;
-    _ = stats_dict;
+    budget_mtx.lock();
+    const alloc_b = global_budget.total_physical_bytes;
+    const virt_b = global_budget.virtual_uncompressed_bytes;
+    const saved_b = global_budget.saved_bytes;
+    const buf_count = global_budget.buffer_count;
+    const oom_cnt = global_budget.oom_prevented_count;
+    budget_mtx.unlock();
+
     const mb_div: f64 = 1024.0 * 1024.0;
-    const alloc_mb = @as(f64, @floatFromInt(global_budget.total_physical_bytes)) / mb_div;
-    const virt_mb = @as(f64, @floatFromInt(global_budget.virtual_uncompressed_bytes)) / mb_div;
-    const saved_mb = @as(f64, @floatFromInt(global_budget.saved_bytes)) / mb_div;
-    const ratio = if (global_budget.total_physical_bytes > 0)
-        @as(f64, @floatFromInt(global_budget.virtual_uncompressed_bytes)) / @as(f64, @floatFromInt(global_budget.total_physical_bytes))
+    const alloc_mb = @as(f64, @floatFromInt(alloc_b)) / mb_div;
+    const virt_mb = @as(f64, @floatFromInt(virt_b)) / mb_div;
+    const saved_mb = @as(f64, @floatFromInt(saved_b)) / mb_div;
+    const ratio = if (alloc_b > 0)
+        @as(f64, @floatFromInt(virt_b)) / @as(f64, @floatFromInt(alloc_b))
     else
         1.0;
 
@@ -209,5 +232,5 @@ pub fn printMemoryReport() void {
         \\ Zero-OOM Saves Triggered: {d}
         \\=================================================================
         \\
-    , .{ alloc_mb, virt_mb, saved_mb, ratio, global_budget.buffer_count, global_budget.oom_prevented_count });
+    , .{ alloc_mb, virt_mb, saved_mb, ratio, buf_count, oom_cnt });
 }

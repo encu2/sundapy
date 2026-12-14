@@ -1,6 +1,8 @@
 const std = @import("std");
 const Dynamic = @import("datatype/dynamic.zig").Dynamic;
 
+const MAX_COOKIES: usize = 4096;
+
 fn toSlice(d: Dynamic) []const u8 {
     return switch (d.value) {
         .str_type => |s| s,
@@ -9,50 +11,47 @@ fn toSlice(d: Dynamic) []const u8 {
     };
 }
 
-pub fn Cookie(
-    version: Dynamic,
-    name: Dynamic,
-    value: Dynamic,
-    port: Dynamic,
-    domain: Dynamic,
-    path: Dynamic,
-    secure: Dynamic,
-    expires: Dynamic,
-) anyerror!Dynamic {
+fn validCookiePart(s: []const u8) bool {
+    for (s) |c| {
+        if (c < 0x20 or c == 0x7f or c == ';') return false;
+    }
+    return true;
+}
+
+pub fn Cookie(version: Dynamic, name_arg: Dynamic, value_arg: Dynamic, port: Dynamic, domain: Dynamic, path: Dynamic, secure: Dynamic, expires: Dynamic) anyerror!Dynamic {
+    _ = port;
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
+    _ = d.setSubscript(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true));
     _ = d.setSubscript(Dynamic.initStr("version"), version);
-    _ = d.setSubscript(Dynamic.initStr("name"), name);
-    _ = d.setSubscript(Dynamic.initStr("value"), value);
-    _ = d.setSubscript(Dynamic.initStr("port"), port);
+    _ = d.setSubscript(Dynamic.initStr("name"), name_arg);
+    _ = d.setSubscript(Dynamic.initStr("value"), value_arg);
     _ = d.setSubscript(Dynamic.initStr("domain"), domain);
     _ = d.setSubscript(Dynamic.initStr("path"), path);
     _ = d.setSubscript(Dynamic.initStr("secure"), secure);
     _ = d.setSubscript(Dynamic.initStr("expires"), expires);
-    _ = d.setSubscript(Dynamic.initStr("discard"), Dynamic.initBool(true));
-    _ = d.setSubscript(Dynamic.initStr("comment"), Dynamic.initNone());
-    _ = d.setSubscript(Dynamic.initStr("comment_url"), Dynamic.initNone());
-    _ = d.setSubscript(Dynamic.initStr("rfc2109"), Dynamic.initBool(false));
     return d;
 }
 
 pub fn CookieJar() anyerror!Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
-    const cookies_list = Dynamic.initList(.empty);
-    _ = d.setSubscript(Dynamic.initStr("_cookies"), cookies_list);
+    _ = d.setSubscript(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true));
+    _ = d.setSubscript(Dynamic.initStr("_cookies"), Dynamic.initList(.empty));
 
-    // set_cookie(cookie)
-    const set_cookie_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("set_cookie"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            if (args.len < 2) return Dynamic.initNone();
-            var self_dict = args[0];
+            if (args.len < 2 or args[0].value != .dict_type) return Dynamic.initNone();
+            const self_dict = args[0];
             const cookie = args[1];
+            const c_name = toSlice(cookie.getSubscript(Dynamic.initStr("name")));
+            const c_val = toSlice(cookie.getSubscript(Dynamic.initStr("value")));
+            const c_domain = toSlice(cookie.getSubscript(Dynamic.initStr("domain")));
+            if (c_name.len == 0 or !validCookiePart(c_name) or !validCookiePart(c_val) or !validCookiePart(c_domain)) {
+                return error.ValueError;
+            }
             var cl = self_dict.getSubscript(Dynamic.initStr("_cookies"));
             if (cl.value == .list_type) {
-                // Remove if already exists with same name and domain
-                const c_name = toSlice(cookie.getSubscript(Dynamic.initStr("name")));
-                const c_domain = toSlice(cookie.getSubscript(Dynamic.initStr("domain")));
                 var i: usize = 0;
                 while (i < cl.value.list_type.items.items.len) {
                     const item = cl.value.list_type.items.items[i];
@@ -64,24 +63,21 @@ pub fn CookieJar() anyerror!Dynamic {
                         i += 1;
                     }
                 }
-                _ = cl.value.list_type.items.append(al, cookie) catch {};
+                if (cl.value.list_type.items.items.len >= MAX_COOKIES) return error.TooManyCookies;
+                try cl.value.list_type.items.append(al, cookie);
             }
             return Dynamic.initNone();
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("set_cookie"), set_cookie_fn);
+    }.f } });
 
-    // extract_cookies(response, request)
-    const extract_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("extract_cookies"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
             if (args.len < 2) return Dynamic.initNone();
-            var self_dict = args[0];
+            const self_dict = args[0];
             const resp = args[1];
-
             var set_cookie_headers = std.ArrayList([]const u8).empty;
             defer set_cookie_headers.deinit(al);
 
-            // Check if resp has getheaders or headers
             const gh = resp.getSubscript(Dynamic.initStr("getheaders"));
             if (gh.value == .func_type_slice) {
                 const hl = gh.value.func_type_slice(al, &[_]Dynamic{resp}, null) catch Dynamic.initList(.empty);
@@ -90,7 +86,7 @@ pub fn CookieJar() anyerror!Dynamic {
                         if (item.value == .tuple_type and item.value.tuple_type.items.len >= 2) {
                             const k = toSlice(item.value.tuple_type.items[0]);
                             if (std.ascii.eqlIgnoreCase(k, "Set-Cookie") or std.ascii.eqlIgnoreCase(k, "Set-Cookie2")) {
-                                _ = set_cookie_headers.append(al, toSlice(item.value.tuple_type.items[1])) catch {};
+                                try set_cookie_headers.append(al, toSlice(item.value.tuple_type.items[1]));
                             }
                         }
                     }
@@ -99,20 +95,19 @@ pub fn CookieJar() anyerror!Dynamic {
                 const hdrs = resp.getSubscript(Dynamic.initStr("headers"));
                 if (hdrs.value == .dict_type) {
                     const val = hdrs.getSubscript(Dynamic.initStr("Set-Cookie"));
-                    if (val.value == .str_type) {
-                        _ = set_cookie_headers.append(al, val.value.str_type) catch {};
-                    }
+                    if (val.value == .str_type) try set_cookie_headers.append(al, val.value.str_type);
                 }
             }
 
+            var cl = self_dict.getSubscript(Dynamic.initStr("_cookies"));
             for (set_cookie_headers.items) |hdr| {
                 var it = std.mem.splitScalar(u8, hdr, ';');
                 var c_name: []const u8 = "";
                 var c_val: []const u8 = "";
                 var c_path: []const u8 = "/";
                 var c_domain: []const u8 = "";
+                var c_secure = false;
                 var is_first = true;
-
                 while (it.next()) |part| {
                     const trimmed = std.mem.trim(u8, part, " \t\r\n");
                     if (trimmed.len == 0) continue;
@@ -128,39 +123,45 @@ pub fn CookieJar() anyerror!Dynamic {
                         } else if (std.ascii.eqlIgnoreCase(k, "Domain")) {
                             c_domain = v;
                         }
+                    } else if (std.ascii.eqlIgnoreCase(trimmed, "Secure")) {
+                        c_secure = true;
                     }
                 }
-
-                if (c_name.len > 0) {
-                    const new_c = try Cookie(Dynamic.initInt(0), Dynamic.initStr(al.dupe(u8, c_name) catch c_name), Dynamic.initStr(al.dupe(u8, c_val) catch c_val), Dynamic.initNone(), Dynamic.initStr(al.dupe(u8, c_domain) catch c_domain), Dynamic.initStr(al.dupe(u8, c_path) catch c_path), Dynamic.initBool(false), Dynamic.initNone());
-                    var cl = self_dict.getSubscript(Dynamic.initStr("_cookies"));
-                    if (cl.value == .list_type) {
-                        _ = cl.value.list_type.items.append(al, new_c) catch {};
+                if (c_name.len > 0 and validCookiePart(c_name) and validCookiePart(c_val) and validCookiePart(c_domain) and validCookiePart(c_path)) {
+                    if (cl.value == .list_type and cl.value.list_type.items.items.len < MAX_COOKIES) {
+                        const new_c = try Cookie(
+                            Dynamic.initInt(0),
+                            Dynamic.initStr(try al.dupe(u8, c_name)),
+                            Dynamic.initStr(try al.dupe(u8, c_val)),
+                            Dynamic.initNone(),
+                            Dynamic.initStr(try al.dupe(u8, c_domain)),
+                            Dynamic.initStr(try al.dupe(u8, c_path)),
+                            Dynamic.initBool(c_secure),
+                            Dynamic.initNone(),
+                        );
+                        try cl.value.list_type.items.append(al, new_c);
                     }
                 }
             }
-
             return Dynamic.initNone();
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("extract_cookies"), extract_fn);
+    }.f } });
 
-    // add_cookie_header(request)
-    const add_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("add_cookie_header"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
             if (args.len < 2) return Dynamic.initNone();
             const self_dict = args[0];
             var req = args[1];
-
             const cl = self_dict.getSubscript(Dynamic.initStr("_cookies"));
             if (cl.value != .list_type or cl.value.list_type.items.items.len == 0) return Dynamic.initNone();
 
             var res = std.ArrayList(u8).empty;
+            errdefer res.deinit(al);
             var first = true;
             for (cl.value.list_type.items.items) |c| {
                 const k = toSlice(c.getSubscript(Dynamic.initStr("name")));
                 const v = toSlice(c.getSubscript(Dynamic.initStr("value")));
-                if (k.len > 0) {
+                if (k.len > 0 and validCookiePart(k) and validCookiePart(v)) {
                     if (!first) try res.appendSlice(al, "; ");
                     first = false;
                     try res.appendSlice(al, k);
@@ -168,24 +169,19 @@ pub fn CookieJar() anyerror!Dynamic {
                     try res.appendSlice(al, v);
                 }
             }
-
-            const cookie_str = Dynamic.initStr(res.toOwnedSlice(al) catch "");
+            const cookie_str = Dynamic.initStr(try res.toOwnedSlice(al));
             const add_hdr_fn = req.getSubscript(Dynamic.initStr("add_unredirected_header"));
             if (add_hdr_fn.value == .func_type_slice) {
                 _ = add_hdr_fn.value.func_type_slice(al, &[_]Dynamic{ req, Dynamic.initStr("Cookie"), cookie_str }, null) catch {};
             } else {
                 var hdrs = req.getSubscript(Dynamic.initStr("headers"));
-                if (hdrs.value == .dict_type) {
-                    _ = hdrs.setSubscript(Dynamic.initStr("Cookie"), cookie_str);
-                }
+                if (hdrs.value == .dict_type) _ = hdrs.setSubscript(Dynamic.initStr("Cookie"), cookie_str);
             }
             return Dynamic.initNone();
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("add_cookie_header"), add_fn);
+    }.f } });
 
-    // clear()
-    const clear_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("clear"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
             if (args.len > 0 and args[0].value == .dict_type) {
                 var self_dict = args[0];
@@ -193,8 +189,7 @@ pub fn CookieJar() anyerror!Dynamic {
             }
             return Dynamic.initNone();
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("clear"), clear_fn);
+    }.f } });
 
     return d;
 }

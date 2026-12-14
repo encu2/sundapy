@@ -75,22 +75,22 @@ fn dyn_dst(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dy
     return zi.dst(dt);
 }
 
-pub fn createZoneInfo(key_str: []const u8) Dynamic {
-    const alloc = std.heap.c_allocator;
-    const zi = alloc.create(ZoneInfoObj) catch unreachable;
+pub fn createZoneInfo(key_str: []const u8) anyerror!Dynamic {
+    const alloc = @import("datatype/arena.zig").alloc;
+    const zi = try alloc.create(ZoneInfoObj);
     zi.* = ZoneInfoObj.init(alloc, key_str);
     last_zoneinfo = zi;
 
-    var d = Dynamic.initDict(alloc);
-    _ = d.dictSet(Dynamic.initStr("key"), Dynamic.initStr(zi.key)) catch {};
-    _ = d.dictSet(Dynamic.initStr("tzname"), Dynamic{ .value = .{ .func_type_slice = dyn_tzname } }) catch {};
-    _ = d.dictSet(Dynamic.initStr("utcoffset"), Dynamic{ .value = .{ .func_type_slice = dyn_utcoffset } }) catch {};
-    _ = d.dictSet(Dynamic.initStr("dst"), Dynamic{ .value = .{ .func_type_slice = dyn_dst } }) catch {};
-    _ = d.dictSet(Dynamic.initStr("_ptr"), Dynamic.initObject(zi)) catch {};
+    var d = try Dynamic.tryInitDict(alloc);
+    try d.dictSet(Dynamic.initStr("key"), Dynamic.initStr(zi.key));
+    try d.dictSet(Dynamic.initStr("tzname"), Dynamic{ .value = .{ .func_type_slice = dyn_tzname } });
+    try d.dictSet(Dynamic.initStr("utcoffset"), Dynamic{ .value = .{ .func_type_slice = dyn_utcoffset } });
+    try d.dictSet(Dynamic.initStr("dst"), Dynamic{ .value = .{ .func_type_slice = dyn_dst } });
+    try d.dictSet(Dynamic.initStr("_ptr"), Dynamic.initObject(zi));
     return d;
 }
 
-pub fn ZoneInfo(key_arg: anytype) Dynamic {
+pub fn ZoneInfo(key_arg: anytype) anyerror!Dynamic {
     const d = Dynamic.fromAny(key_arg);
     const key_str: []const u8 = switch (d.value) {
         .str_type => |s| s,

@@ -2,38 +2,50 @@ const std = @import("std");
 const dynamic = @import("datatype/dynamic.zig");
 const Dynamic = dynamic.Dynamic;
 
+const MAX_ENCODE_DEPTH: usize = 512;
+
 pub fn writeIndent(writer: anytype, indent_level: usize, indent_spaces: usize) !void {
     if (indent_spaces == 0) return;
-    const total = indent_level * indent_spaces;
-    for (0..total) |_| {
-        try writer.writeByte(' ');
+    const capped_spaces = @min(indent_spaces, 64);
+    var total = std.math.mul(usize, indent_level, capped_spaces) catch 32768;
+    const spaces_chunk: [64]u8 = @splat(' ');
+    while (total > 0) {
+        const chunk = @min(total, spaces_chunk.len);
+        try writer.writeAll(spaces_chunk[0..chunk]);
+        total -= chunk;
     }
 }
 
 pub fn escapeString(s: []const u8, writer: anytype) !void {
     try writer.writeByte('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try writer.writeAll("\\\""),
-            '\\' => try writer.writeAll("\\\\"),
-            '\n' => try writer.writeAll("\\n"),
-            '\r' => try writer.writeAll("\\r"),
-            '\t' => try writer.writeAll("\\t"),
-            0x08 => try writer.writeAll("\\b"),
-            0x0C => try writer.writeAll("\\f"),
-            else => {
-                if (c < 0x20) {
-                    try writer.print("\\u{x:0>4}", .{c});
-                } else {
-                    try writer.writeByte(c);
-                }
-            },
+    var run_start: usize = 0;
+    for (s, 0..) |c, i| {
+        const esc: ?[]const u8 = switch (c) {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            0x08 => "\\b",
+            0x0C => "\\f",
+            else => null,
+        };
+        if (esc) |e| {
+            if (i > run_start) try writer.writeAll(s[run_start..i]);
+            try writer.writeAll(e);
+            run_start = i + 1;
+        } else if (c < 0x20) {
+            if (i > run_start) try writer.writeAll(s[run_start..i]);
+            try writer.print("\\u{x:0>4}", .{c});
+            run_start = i + 1;
         }
     }
+    if (run_start < s.len) try writer.writeAll(s[run_start..]);
     try writer.writeByte('"');
 }
 
 pub fn encodeValue(val: Dynamic, writer: anytype, alloc: std.mem.Allocator, indent_level: usize, indent_spaces: usize) !void {
+    if (indent_level >= MAX_ENCODE_DEPTH) return error.RecursionError;
     switch (val.value) {
         .none_type => try writer.writeAll("null"),
         .bool_type => |b| try writer.writeAll(if (b) "true" else "false"),
@@ -47,6 +59,7 @@ pub fn encodeValue(val: Dynamic, writer: anytype, alloc: std.mem.Allocator, inde
         .u32_type => |v| try writer.print("{d}", .{v}),
         .u64_type => |v| try writer.print("{d}", .{v}),
         .u128_type => |v| try writer.print("{d}", .{v}),
+        .wide_int_type => |w| switch (w.*) { .s => |v| try writer.print("{d}", .{v}), .u => |v| try writer.print("{d}", .{v}) },
         .float_type => |f| {
             if (std.math.isNan(f)) {
                 try writer.writeAll("NaN");
@@ -135,10 +148,12 @@ pub fn encodeValue(val: Dynamic, writer: anytype, alloc: std.mem.Allocator, inde
                     .u32_type => |v| std.fmt.bufPrint(&key_buf, "{d}", .{v}) catch "",
                     .u64_type => |v| std.fmt.bufPrint(&key_buf, "{d}", .{v}) catch "",
                     .u128_type => |v| std.fmt.bufPrint(&key_buf, "{d}", .{v}) catch "",
+                    .wide_int_type => |w| @import("datatype/numeric/int.zig").wideAllocPrint(alloc, w) catch "",
                     .float_type => |f| std.fmt.bufPrint(&key_buf, "{d}", .{f}) catch "",
                     .bool_type => |b| if (b) "true" else "false",
                     else => "",
                 };
+                defer if (k_dyn.value == .wide_int_type and k_str.len > 0) alloc.free(k_str);
                 try escapeString(k_str, writer);
                 try writer.writeAll(": ");
                 try encodeValue(entry.value_ptr.value, writer, alloc, indent_level + 1, indent_spaces);

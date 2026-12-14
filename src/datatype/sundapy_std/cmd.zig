@@ -58,7 +58,7 @@ pub const Cmd = struct {
         }
         const cmd_name = line[0..cmd_end];
         const arg = std.mem.trimStart(u8, line[cmd_end..], " \t");
-        self.lastcmd = line;
+        self.lastcmd = self.alloc.dupe(u8, line) catch line;
 
         if (cmd_name.len == 0) {
             return self.default(line);
@@ -102,9 +102,11 @@ pub const Cmd = struct {
             var eof = false;
             while (len < buf.len) {
                 var ch: [1]u8 = undefined;
-                const rc = std.os.linux.read(0, &ch, 1);
-                const n: isize = @bitCast(rc);
-                if (n <= 0) {
+                const n = std.posix.read(0, &ch) catch |err| switch (err) {
+                    error.WouldBlock => continue,
+                    else => 0,
+                };
+                if (n == 0) {
                     eof = (len == 0);
                     break;
                 }
@@ -173,24 +175,24 @@ fn dyn_postcmd(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerro
     return if (args.len > offset) args[offset] else Dynamic.initBool(false);
 }
 
-pub fn createCmd() Dynamic {
-    const alloc = std.heap.c_allocator;
-    const c = alloc.create(Cmd) catch unreachable;
+pub fn createCmd() anyerror!Dynamic {
+    const alloc = @import("datatype/arena.zig").alloc;
+    const c = try alloc.create(Cmd);
     c.* = Cmd.init(alloc);
     last_cmd = c;
 
-    var d = Dynamic.initDict(alloc);
+    var d = try Dynamic.tryInitDict(alloc);
     c.dict_ref = d;
-    _ = d.dictSet(Dynamic.initStr("prompt"), Dynamic.initStr("(Cmd) ")) catch {};
-    _ = d.dictSet(Dynamic.initStr("identchars"), Dynamic.initStr("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")) catch {};
-    _ = d.dictSet(Dynamic.initStr("lastcmd"), Dynamic.initStr("")) catch {};
-    _ = d.dictSet(Dynamic.initStr("cmdloop"), Dynamic{ .value = .{ .func_type_slice = dyn_cmdloop } }) catch {};
-    _ = d.dictSet(Dynamic.initStr("onecmd"), Dynamic{ .value = .{ .func_type_slice = dyn_onecmd } }) catch {};
-    _ = d.dictSet(Dynamic.initStr("emptyline"), Dynamic{ .value = .{ .func_type_slice = dyn_emptyline } }) catch {};
-    _ = d.dictSet(Dynamic.initStr("default"), Dynamic{ .value = .{ .func_type_slice = dyn_default } }) catch {};
-    _ = d.dictSet(Dynamic.initStr("precmd"), Dynamic{ .value = .{ .func_type_slice = dyn_precmd } }) catch {};
-    _ = d.dictSet(Dynamic.initStr("postcmd"), Dynamic{ .value = .{ .func_type_slice = dyn_postcmd } }) catch {};
-    _ = d.dictSet(Dynamic.initStr("_ptr"), Dynamic.initObject(c)) catch {};
+    try d.dictSet(Dynamic.initStr("prompt"), Dynamic.initStr("(Cmd) "));
+    try d.dictSet(Dynamic.initStr("identchars"), Dynamic.initStr("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"));
+    try d.dictSet(Dynamic.initStr("lastcmd"), Dynamic.initStr(""));
+    try d.dictSet(Dynamic.initStr("cmdloop"), Dynamic{ .value = .{ .func_type_slice = dyn_cmdloop } });
+    try d.dictSet(Dynamic.initStr("onecmd"), Dynamic{ .value = .{ .func_type_slice = dyn_onecmd } });
+    try d.dictSet(Dynamic.initStr("emptyline"), Dynamic{ .value = .{ .func_type_slice = dyn_emptyline } });
+    try d.dictSet(Dynamic.initStr("default"), Dynamic{ .value = .{ .func_type_slice = dyn_default } });
+    try d.dictSet(Dynamic.initStr("precmd"), Dynamic{ .value = .{ .func_type_slice = dyn_precmd } });
+    try d.dictSet(Dynamic.initStr("postcmd"), Dynamic{ .value = .{ .func_type_slice = dyn_postcmd } });
+    try d.dictSet(Dynamic.initStr("_ptr"), Dynamic.initObject(c));
     return d;
 }
 

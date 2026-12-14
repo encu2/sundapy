@@ -95,71 +95,66 @@ pub const Hash = struct {
         }
     }
 
-    pub fn digest(self: *const Hash) Dynamic {
-        const alloc = std.heap.c_allocator;
+    pub fn digest(self: *const Hash) anyerror!Dynamic {
+        const alloc = @import("datatype/arena.zig").alloc;
         var state_copy = self.state;
         switch (state_copy) {
             .sha256 => |*h| {
                 var out: [32]u8 = undefined;
                 h.final(&out);
-                return Dynamic{ .value = .{ .bytes_type = alloc.dupe(u8, &out) catch unreachable } };
+                return Dynamic{ .value = .{ .bytes_type = try alloc.dupe(u8, &out) } };
             },
             .sha512 => |*h| {
                 var out: [64]u8 = undefined;
                 h.final(&out);
-                return Dynamic{ .value = .{ .bytes_type = alloc.dupe(u8, &out) catch unreachable } };
+                return Dynamic{ .value = .{ .bytes_type = try alloc.dupe(u8, &out) } };
             },
             .md5 => |*h| {
                 var out: [16]u8 = undefined;
                 h.final(&out);
-                return Dynamic{ .value = .{ .bytes_type = alloc.dupe(u8, &out) catch unreachable } };
+                return Dynamic{ .value = .{ .bytes_type = try alloc.dupe(u8, &out) } };
             },
             .sha1 => |*h| {
                 var out: [20]u8 = undefined;
                 h.final(&out);
-                return Dynamic{ .value = .{ .bytes_type = alloc.dupe(u8, &out) catch unreachable } };
+                return Dynamic{ .value = .{ .bytes_type = try alloc.dupe(u8, &out) } };
             },
             .blake2b => |*h| {
                 var out: [64]u8 = undefined;
                 h.final(&out);
-                return Dynamic{ .value = .{ .bytes_type = alloc.dupe(u8, &out) catch unreachable } };
+                return Dynamic{ .value = .{ .bytes_type = try alloc.dupe(u8, &out) } };
             },
         }
     }
 
-    pub fn hexdigest(self: *const Hash) Dynamic {
-        const alloc = std.heap.c_allocator;
+    pub fn hexdigest(self: *const Hash) anyerror!Dynamic {
+        const alloc = @import("datatype/arena.zig").alloc;
         var state_copy = self.state;
         switch (state_copy) {
             .sha256 => |*h| {
                 var out: [32]u8 = undefined;
                 h.final(&out);
-                const hex_str = toHex(&out, alloc) catch unreachable;
-                return Dynamic.initStr(hex_str);
+                return Dynamic.initStr(try toHex(&out, alloc));
             },
             .sha512 => |*h| {
                 var out: [64]u8 = undefined;
                 h.final(&out);
-                const hex_str = toHex(&out, alloc) catch unreachable;
-                return Dynamic.initStr(hex_str);
+                return Dynamic.initStr(try toHex(&out, alloc));
             },
             .md5 => |*h| {
                 var out: [16]u8 = undefined;
                 h.final(&out);
-                const hex_str = toHex(&out, alloc) catch unreachable;
-                return Dynamic.initStr(hex_str);
+                return Dynamic.initStr(try toHex(&out, alloc));
             },
             .sha1 => |*h| {
                 var out: [20]u8 = undefined;
                 h.final(&out);
-                const hex_str = toHex(&out, alloc) catch unreachable;
-                return Dynamic.initStr(hex_str);
+                return Dynamic.initStr(try toHex(&out, alloc));
             },
             .blake2b => |*h| {
                 var out: [64]u8 = undefined;
                 h.final(&out);
-                const hex_str = toHex(&out, alloc) catch unreachable;
-                return Dynamic.initStr(hex_str);
+                return Dynamic.initStr(try toHex(&out, alloc));
             },
         }
     }

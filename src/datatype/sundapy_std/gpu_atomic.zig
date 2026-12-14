@@ -9,21 +9,25 @@ const GpuBuffer = gpu_types.GpuBuffer;
 // ============================================================================
 
 fn resolveBufferIndex(buf: *GpuBuffer, index: Dynamic) !usize {
+    const valid_len = @min(buf.size, buf.data.len);
     if (index.value == .i64_type) {
         const i = index.value.i64_type;
-        if (i < 0 or i >= buf.size) return error.IndexError;
-        return @intCast(i);
+        if (i < 0) return error.IndexError;
+        const u: usize = @intCast(i);
+        if (u >= valid_len) return error.IndexError;
+        return u;
     } else if (index.value == .tuple_type or index.value == .list_type) {
         const items = if (index.value == .tuple_type) index.value.tuple_type.items else index.value.list_type.items.items;
-        if (buf.ndim > 0 and items.len == buf.ndim) {
+        if (buf.ndim > 0 and buf.ndim <= 4 and items.len == buf.ndim) {
             var offset: usize = 0;
             for (items, 0..) |item, dim_i| {
                 if (item.value != .i64_type) return error.TypeError;
                 const coord = item.value.i64_type;
                 if (coord < 0 or coord >= buf.shape[dim_i]) return error.IndexError;
-                offset += @as(usize, @intCast(coord)) * buf.strides[dim_i];
+                const term = std.math.mul(usize, @intCast(coord), buf.strides[dim_i]) catch return error.IndexError;
+                offset = std.math.add(usize, offset, term) catch return error.IndexError;
             }
-            if (offset >= buf.size) return error.IndexError;
+            if (offset >= valid_len) return error.IndexError;
             return offset;
         }
     }

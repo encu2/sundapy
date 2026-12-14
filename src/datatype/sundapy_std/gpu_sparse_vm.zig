@@ -50,7 +50,8 @@ pub const SparseVirtualBuffer = struct {
         // 2. Software emulation fallback path
         const page_bytes = if (custom_page_bytes) |cpb| @max(VM_PAGE_BYTES, cpb) else VM_PAGE_BYTES;
         const page_floats = page_bytes / @sizeOf(f32);
-        const pages = if (elem_count == 0) 1 else (elem_count + page_floats - 1) / page_floats;
+        const pages = if (elem_count == 0) 1 else ((elem_count - 1) / page_floats) + 1;
+        const virt_bytes = std.math.mul(usize, elem_count, @sizeOf(f32)) catch return error.Overflow;
 
         const st = try SoftwarePageTable.init(allocator, pages, page_bytes);
         errdefer st.deinit();
@@ -58,7 +59,7 @@ pub const SparseVirtualBuffer = struct {
         self.* = SparseVirtualBuffer{
             .allocator = allocator,
             .virtual_elem_count = elem_count,
-            .virtual_size_bytes = elem_count * @sizeOf(f32),
+            .virtual_size_bytes = virt_bytes,
             .page_size_bytes = page_bytes,
             .page_size_floats = page_floats,
             .total_pages = pages,
@@ -144,18 +145,20 @@ pub const SparseVirtualBuffer = struct {
     }
 
     pub fn commitRange(self: *SparseVirtualBuffer, start_elem: usize, count: usize) !void {
-        const end_elem = @min(self.virtual_elem_count, start_elem + count);
+        if (self.page_size_floats == 0) return;
+        const end_elem = @min(self.virtual_elem_count, start_elem +| count);
         if (start_elem >= end_elem) return;
         const start_page = start_elem / self.page_size_floats;
-        const end_page = (end_elem + self.page_size_floats - 1) / self.page_size_floats;
+        const end_page = ((end_elem - 1) / self.page_size_floats) + 1;
         for (start_page..end_page) |p| try self.commitPage(p);
     }
 
     pub fn decommitRange(self: *SparseVirtualBuffer, start_elem: usize, count: usize) void {
-        const end_elem = @min(self.virtual_elem_count, start_elem + count);
+        if (self.page_size_floats == 0) return;
+        const end_elem = @min(self.virtual_elem_count, start_elem +| count);
         if (start_elem >= end_elem) return;
         const start_page = start_elem / self.page_size_floats;
-        const end_page = (end_elem + self.page_size_floats - 1) / self.page_size_floats;
+        const end_page = ((end_elem - 1) / self.page_size_floats) + 1;
         for (start_page..end_page) |p| self.decommitPage(p);
     }
 
@@ -325,6 +328,7 @@ pub fn sparse_buffer(size_dyn: Dynamic, page_size_dyn: ?Dynamic) anyerror!Dynami
 
     initSparseVmBridge();
     const svm = try SparseVirtualBuffer.init(std.heap.c_allocator, elem_count, page_bytes);
+    errdefer svm.deinit();
     const buf = try svm.toGpuBuffer();
     return buf.asDynamic();
 }

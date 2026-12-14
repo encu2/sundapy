@@ -127,8 +127,29 @@ pub fn shouldExtractForModule(raw_mod: []const u8, file_name: []const u8) bool {
     if (std.mem.startsWith(u8, mod, "http")) {
         return std.mem.startsWith(u8, file_name, "http");
     }
-    if (std.mem.startsWith(u8, mod, "concurrent")) {
-        return std.mem.startsWith(u8, file_name, "concurrent");
+    if (std.mem.startsWith(u8, mod, "concurrent") or std.mem.eql(u8, mod, "interpreters")) {
+        return std.mem.startsWith(u8, file_name, "concurrent") or std.mem.eql(u8, file_name, "interpreters.zig");
+    }
+    if (std.mem.eql(u8, mod, "profiling") or std.mem.eql(u8, mod, "timeit")) {
+        return std.mem.eql(u8, file_name, "profiling.zig") or std.mem.eql(u8, file_name, "timeit.zig");
+    }
+    if (std.mem.eql(u8, mod, "asyncio") or std.mem.eql(u8, mod, "io_uring") or
+        std.mem.eql(u8, mod, "selectors") or std.mem.eql(u8, mod, "select"))
+    {
+        return std.mem.eql(u8, file_name, "asyncio.zig") or
+            std.mem.eql(u8, file_name, "asyncio_loop.zig") or
+            std.mem.eql(u8, file_name, "io_uring.zig") or
+            std.mem.eql(u8, file_name, "selectors.zig") or
+            std.mem.eql(u8, file_name, "select.zig");
+    }
+    if (std.mem.eql(u8, mod, "collections") or std.mem.eql(u8, mod, "collections_abc")) {
+        return std.mem.eql(u8, file_name, "collections.zig") or std.mem.eql(u8, file_name, "collections_abc.zig");
+    }
+    if (std.mem.eql(u8, mod, "sentinels") or std.mem.eql(u8, mod, "typing")) {
+        return std.mem.eql(u8, file_name, "sentinels.zig") or std.mem.eql(u8, file_name, "typing.zig");
+    }
+    if (std.mem.eql(u8, mod, "socket") or std.mem.eql(u8, mod, "socket_ops")) {
+        return std.mem.eql(u8, file_name, "socket.zig") or std.mem.eql(u8, file_name, "socket_ops.zig");
     }
     if (std.mem.eql(u8, mod, "token") or std.mem.eql(u8, mod, "tokenize")) {
         return std.mem.eql(u8, file_name, "token.zig") or std.mem.eql(u8, file_name, "tokenize.zig");
@@ -138,10 +159,17 @@ pub fn shouldExtractForModule(raw_mod: []const u8, file_name: []const u8) bool {
             std.mem.eql(u8, file_name, "pickletools.zig") or
             std.mem.eql(u8, file_name, "shelve.zig");
     }
-    if (std.mem.eql(u8, mod, "compression") or std.mem.eql(u8, mod, "zlib") or
+    if (std.mem.eql(u8, mod, "string") or std.mem.eql(u8, mod, "string_templatelib") or std.mem.eql(u8, mod, "templatelib")) {
+        return std.mem.eql(u8, file_name, "string.zig") or std.mem.eql(u8, file_name, "string_templatelib.zig");
+    }
+    if (std.mem.eql(u8, mod, "compression") or std.mem.eql(u8, mod, "compression_zstd") or
+        std.mem.eql(u8, mod, "zstd") or std.mem.eql(u8, mod, "zlib") or
         std.mem.eql(u8, mod, "gzip") or std.mem.eql(u8, mod, "bz2") or std.mem.eql(u8, mod, "lzma"))
     {
         return std.mem.eql(u8, file_name, "compression.zig") or
+            std.mem.eql(u8, file_name, "compression_zstd.zig") or
+            std.mem.eql(u8, file_name, "zstd_encoder.zig") or
+            std.mem.eql(u8, file_name, "deflate_codec.zig") or
             std.mem.eql(u8, file_name, "zlib.zig") or
             std.mem.eql(u8, file_name, "gzip.zig") or
             std.mem.eql(u8, file_name, "bz2.zig") or
@@ -163,19 +191,46 @@ pub fn provisionStdlib(allocator: std.mem.Allocator, io: std.Io, mod: []const u8
     const cwd = std.Io.Dir.cwd();
     cwd.createDirPath(io, ".cache/src") catch {};
 
+    // Seed with the hand-maintained module groups, then follow `@import("x.zig")` edges between
+    // embedded stdlib files so transitive dependencies (e.g. datetime -> time) are never missing.
+    var selected: [embedded_stdlib.files.len]bool = @splat(false);
+    var worklist: std.ArrayList(usize) = .empty;
+    defer worklist.deinit(allocator);
+    for (embedded_stdlib.files, 0..) |entry, idx| {
+        if (shouldExtractForModule(mod, entry[0])) {
+            selected[idx] = true;
+            try worklist.append(allocator, idx);
+        }
+    }
+    while (worklist.pop()) |idx| {
+        const data = embedded_stdlib.files[idx][1];
+        var it = std.mem.splitSequence(u8, data, "@import(\"");
+        _ = it.next();
+        while (it.next()) |rest| {
+            const end = std.mem.indexOfScalar(u8, rest, '"') orelse continue;
+            const dep = rest[0..end];
+            if (!std.mem.endsWith(u8, dep, ".zig") or std.mem.indexOfScalar(u8, dep, '/') != null) continue;
+            for (embedded_stdlib.files, 0..) |cand, cidx| {
+                if (!selected[cidx] and std.mem.eql(u8, cand[0], dep)) {
+                    selected[cidx] = true;
+                    try worklist.append(allocator, cidx);
+                }
+            }
+        }
+    }
+
     var extracted_count: usize = 0;
-    for (embedded_stdlib.files) |entry| {
+    for (embedded_stdlib.files, 0..) |entry, idx| {
+        if (!selected[idx]) continue;
         const rel_name = entry[0];
         const data = entry[1];
-        if (shouldExtractForModule(mod, rel_name)) {
-            const dest_path = try std.fmt.allocPrint(allocator, ".cache/src/{s}", .{rel_name});
-            defer allocator.free(dest_path);
-            if (std.fs.path.dirname(dest_path)) |parent_dir| {
-                cwd.createDirPath(io, parent_dir) catch {};
-            }
-            try cwd.writeFile(io, .{ .sub_path = dest_path, .data = data });
-            extracted_count += 1;
+        const dest_path = try std.fmt.allocPrint(allocator, ".cache/src/{s}", .{rel_name});
+        defer allocator.free(dest_path);
+        if (std.fs.path.dirname(dest_path)) |parent_dir| {
+            cwd.createDirPath(io, parent_dir) catch {};
         }
+        try cwd.writeFile(io, .{ .sub_path = dest_path, .data = data });
+        extracted_count += 1;
     }
     return extracted_count > 0;
 }

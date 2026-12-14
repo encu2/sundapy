@@ -18,19 +18,40 @@ pub const Tuple = struct {
         if (self.allocator) |alloc| {
             alloc.free(self.items);
         }
+        self.items = &.{};
+        self.allocator = null;
     }
 };
 
 pub const List = struct {
-    items: std.ArrayList(Dynamic),
+    items: *std.ArrayList(Dynamic),
+    allocator: std.mem.Allocator = @import("../arena.zig").default_alloc,
 
-    pub fn init() List {
-        return .{
-            .items = .empty,
-        };
+    pub fn tryInit(allocator: std.mem.Allocator) !List {
+        const ptr = try allocator.create(std.ArrayList(Dynamic));
+        ptr.* = .empty;
+        return .{ .items = ptr, .allocator = allocator };
+    }
+
+    pub fn tryInitFrom(allocator: std.mem.Allocator, list: std.ArrayList(Dynamic)) !List {
+        const ptr = try allocator.create(std.ArrayList(Dynamic));
+        ptr.* = list;
+        return .{ .items = ptr, .allocator = allocator };
+    }
+
+    pub fn initWithAllocator(allocator: std.mem.Allocator) !List {
+        return tryInit(allocator);
+    }
+
+    pub inline fn activeAlloc(self: *List, fallback: std.mem.Allocator) std.mem.Allocator {
+        if (self.items.capacity == 0) {
+            _ = fallback;
+        }
+        return self.allocator;
     }
 
     pub fn deinit(self: *List) void {
-        self.items.deinit(std.heap.c_allocator);
+        if (self.items.capacity > 0) self.items.deinit(self.allocator);
+        self.allocator.destroy(self.items);
     }
 };

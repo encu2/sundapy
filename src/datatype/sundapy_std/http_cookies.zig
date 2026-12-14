@@ -9,9 +9,46 @@ fn toSlice(d: Dynamic) []const u8 {
     };
 }
 
+fn hasCtrlOrNul(s: []const u8) bool {
+    for (s) |c| {
+        if (c == '\r' or c == '\n' or c == 0) return true;
+    }
+    return false;
+}
+
+fn validCookiePart(s: []const u8) bool {
+    for (s) |c| {
+        if (c < 0x20 or c == 0x7f or c == ';') return false;
+    }
+    return true;
+}
+
+fn appendJsEscaped(al: std.mem.Allocator, list: *std.ArrayList(u8), s: []const u8) !void {
+    for (s) |c| {
+        switch (c) {
+            '\\' => try list.appendSlice(al, "\\\\"),
+            '"' => try list.appendSlice(al, "\\\""),
+            '\'' => try list.appendSlice(al, "\\'"),
+            '<' => try list.appendSlice(al, "\\u003c"),
+            '>' => try list.appendSlice(al, "\\u003e"),
+            '&' => try list.appendSlice(al, "\\u0026"),
+            '\n' => try list.appendSlice(al, "\\n"),
+            '\r' => try list.appendSlice(al, "\\r"),
+            else => if (c < 0x20 or c == 0x7f) {
+                var ubuf: [6]u8 = undefined;
+                const esc = std.fmt.bufPrint(&ubuf, "\\u{x:0>4}", .{c}) catch "\\u0000";
+                try list.appendSlice(al, esc);
+            } else {
+                try list.append(al, c);
+            },
+        }
+    }
+}
+
 pub fn Morsel() anyerror!Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
+    _ = d.setSubscript(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true));
     _ = d.setSubscript(Dynamic.initStr("key"), Dynamic.initStr(""));
     _ = d.setSubscript(Dynamic.initStr("value"), Dynamic.initStr(""));
     _ = d.setSubscript(Dynamic.initStr("coded_value"), Dynamic.initStr(""));
@@ -23,87 +60,82 @@ pub fn Morsel() anyerror!Dynamic {
     _ = d.setSubscript(Dynamic.initStr("httponly"), Dynamic.initBool(false));
     _ = d.setSubscript(Dynamic.initStr("samesite"), Dynamic.initStr(""));
 
-    // set(key, val, coded_val)
-    const set_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("set"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            if (args.len < 4) return Dynamic.initNone();
+            if (args.len < 4) return error.TypeError;
             var self_dict = args[0];
             _ = self_dict.setSubscript(Dynamic.initStr("key"), args[1]);
             _ = self_dict.setSubscript(Dynamic.initStr("value"), args[2]);
             _ = self_dict.setSubscript(Dynamic.initStr("coded_value"), args[3]);
             return Dynamic.initNone();
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("set"), set_fn);
+    }.f } });
 
-    // output(attrs=None, header="Set-Cookie: ")
-    const output_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("output"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
             if (args.len == 0) return Dynamic.initStr("");
             const self_dict = args[0];
-            const header = if (args.len > 2) toSlice(args[2]) else "Set-Cookie: ";
+            const header = if (args.len > 2 and args[2].value != .none_type) toSlice(args[2]) else "Set-Cookie: ";
             const k = toSlice(self_dict.getSubscript(Dynamic.initStr("key")));
             const v = toSlice(self_dict.getSubscript(Dynamic.initStr("coded_value")));
             const val = if (v.len > 0) v else toSlice(self_dict.getSubscript(Dynamic.initStr("value")));
+            const path = toSlice(self_dict.getSubscript(Dynamic.initStr("path")));
+            const domain = toSlice(self_dict.getSubscript(Dynamic.initStr("domain")));
+            if (hasCtrlOrNul(header) or !validCookiePart(k) or !validCookiePart(val) or !validCookiePart(path) or !validCookiePart(domain)) {
+                return error.ValueError;
+            }
 
             var res = std.ArrayList(u8).empty;
+            errdefer res.deinit(al);
             try res.appendSlice(al, header);
             try res.appendSlice(al, k);
             try res.append(al, '=');
             try res.appendSlice(al, val);
-
-            const path = toSlice(self_dict.getSubscript(Dynamic.initStr("path")));
             if (path.len > 0) {
                 try res.appendSlice(al, "; Path=");
                 try res.appendSlice(al, path);
             }
-            const domain = toSlice(self_dict.getSubscript(Dynamic.initStr("domain")));
             if (domain.len > 0) {
                 try res.appendSlice(al, "; Domain=");
                 try res.appendSlice(al, domain);
             }
-            if (self_dict.getSubscript(Dynamic.initStr("httponly")).toBool()) {
-                try res.appendSlice(al, "; HttpOnly");
-            }
-            if (self_dict.getSubscript(Dynamic.initStr("secure")).toBool()) {
-                try res.appendSlice(al, "; Secure");
-            }
-            return Dynamic.initStr(res.toOwnedSlice(al) catch "");
+            if (self_dict.getSubscript(Dynamic.initStr("httponly")).toBool()) try res.appendSlice(al, "; HttpOnly");
+            if (self_dict.getSubscript(Dynamic.initStr("secure")).toBool()) try res.appendSlice(al, "; Secure");
+            return Dynamic.initStr(try res.toOwnedSlice(al));
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("output"), output_fn);
+    }.f } });
 
-    // js_output()
-    const js_output_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("js_output"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
             if (args.len == 0) return Dynamic.initStr("");
             const self_dict = args[0];
             const k = toSlice(self_dict.getSubscript(Dynamic.initStr("key")));
             const v = toSlice(self_dict.getSubscript(Dynamic.initStr("coded_value")));
             const val = if (v.len > 0) v else toSlice(self_dict.getSubscript(Dynamic.initStr("value")));
-            var buf: [512]u8 = undefined;
-            const s = std.fmt.bufPrint(&buf, "<script>\ndocument.cookie = \"{s}={s}\";\n</script>", .{ k, val }) catch "";
-            return Dynamic.initStr(al.dupe(u8, s) catch "");
+            var res = std.ArrayList(u8).empty;
+            errdefer res.deinit(al);
+            try res.appendSlice(al, "<script>\ndocument.cookie = \"");
+            try appendJsEscaped(al, &res, k);
+            try res.append(al, '=');
+            try appendJsEscaped(al, &res, val);
+            try res.appendSlice(al, "\";\n</script>");
+            return Dynamic.initStr(try res.toOwnedSlice(al));
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("js_output"), js_output_fn);
+    }.f } });
 
     return d;
 }
 
-var last_cookie: ?Dynamic = null;
-
 pub fn SimpleCookie(rawdata_arg: Dynamic) anyerror!Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
-    last_cookie = d;
+    _ = d.setSubscript(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true));
 
-    // load(rawdata)
     const load_fn = Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            var self_dict = if (args.len > 1 and args[0].value == .dict_type) args[0] else (last_cookie orelse return Dynamic.initNone());
-            const raw = if (args.len > 1 and args[0].value == .dict_type) toSlice(args[1]) else (if (args.len > 0) toSlice(args[0]) else "");
-
+            if (args.len < 2 or args[0].value != .dict_type) return Dynamic.initNone();
+            var self_dict = args[0];
+            const raw = toSlice(args[1]);
             var it = std.mem.splitAny(u8, raw, ";,");
             while (it.next()) |chunk| {
                 const trimmed = std.mem.trim(u8, chunk, " \t\r\n");
@@ -111,12 +143,14 @@ pub fn SimpleCookie(rawdata_arg: Dynamic) anyerror!Dynamic {
                 if (std.mem.indexOfScalar(u8, trimmed, '=')) |eq| {
                     const k = std.mem.trim(u8, trimmed[0..eq], " \t");
                     const v = std.mem.trim(u8, trimmed[eq + 1 ..], " \t");
-                    if (k.len > 0) {
+                    if (k.len > 0 and validCookiePart(k) and validCookiePart(v)) {
                         var m = try Morsel();
-                        _ = m.setSubscript(Dynamic.initStr("key"), Dynamic.initStr(al.dupe(u8, k) catch k));
-                        _ = m.setSubscript(Dynamic.initStr("value"), Dynamic.initStr(al.dupe(u8, v) catch v));
-                        _ = m.setSubscript(Dynamic.initStr("coded_value"), Dynamic.initStr(al.dupe(u8, v) catch v));
-                        _ = self_dict.setSubscript(Dynamic.initStr(al.dupe(u8, k) catch k), m);
+                        const kd = try al.dupe(u8, k);
+                        const vd = try al.dupe(u8, v);
+                        _ = m.setSubscript(Dynamic.initStr("key"), Dynamic.initStr(kd));
+                        _ = m.setSubscript(Dynamic.initStr("value"), Dynamic.initStr(vd));
+                        _ = m.setSubscript(Dynamic.initStr("coded_value"), Dynamic.initStr(vd));
+                        _ = self_dict.setSubscript(Dynamic.initStr(kd), m);
                     }
                 }
             }
@@ -125,16 +159,17 @@ pub fn SimpleCookie(rawdata_arg: Dynamic) anyerror!Dynamic {
     }.f } };
     _ = d.setSubscript(Dynamic.initStr("load"), load_fn);
 
-    // output(attrs=None, header="Set-Cookie: ", sep="\r\n")
-    const output_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("output"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            const has_self = (args.len > 0 and args[0].value == .dict_type);
-            const self_dict = if (has_self) args[0] else (last_cookie orelse return Dynamic.initStr(""));
-            const offset: usize = if (has_self) 1 else 0;
-            const header = if (args.len > offset + 1) toSlice(args[offset + 1]) else "Set-Cookie: ";
-            const sep = if (args.len > offset + 2) toSlice(args[offset + 2]) else "\r\n";
+            if (args.len == 0 or args[0].value != .dict_type) return Dynamic.initStr("");
+            const self_dict = args[0];
+            const header = if (args.len > 2 and args[2].value != .none_type) toSlice(args[2]) else "Set-Cookie: ";
+            const sep = if (args.len > 3 and args[3].value != .none_type) toSlice(args[3]) else "\r\n";
+            if (hasCtrlOrNul(header)) return error.ValueError;
+            if (!std.mem.eql(u8, sep, "\r\n") and !std.mem.eql(u8, sep, "\n") and hasCtrlOrNul(sep)) return error.ValueError;
 
             var res = std.ArrayList(u8).empty;
+            errdefer res.deinit(al);
             self_dict.value.dict_type.lock();
             defer self_dict.value.dict_type.unlock();
             var it = self_dict.value.dict_type.map.iterator();
@@ -142,39 +177,34 @@ pub fn SimpleCookie(rawdata_arg: Dynamic) anyerror!Dynamic {
             while (it.next()) |entry| {
                 const k_str = toSlice(entry.value_ptr.key);
                 if (std.mem.startsWith(u8, k_str, "_") or std.mem.eql(u8, k_str, "load") or std.mem.eql(u8, k_str, "output") or std.mem.eql(u8, k_str, "js_output")) continue;
-                const m = entry.value_ptr.value;
                 if (!first) try res.appendSlice(al, sep);
                 first = false;
-
+                const m = entry.value_ptr.value;
                 if (m.value == .dict_type) {
                     const out_fn = m.getSubscript(Dynamic.initStr("output"));
                     if (out_fn.value == .func_type_slice) {
                         const out_str = try out_fn.value.func_type_slice(al, &[_]Dynamic{ m, Dynamic.initNone(), Dynamic.initStr(header) }, null);
                         try res.appendSlice(al, toSlice(out_str));
-                    } else {
-                        try res.appendSlice(al, header);
-                        try res.appendSlice(al, k_str);
-                        try res.append(al, '=');
-                        try res.appendSlice(al, toSlice(m.getSubscript(Dynamic.initStr("value"))));
+                        continue;
                     }
-                } else {
-                    try res.appendSlice(al, header);
-                    try res.appendSlice(al, k_str);
-                    try res.append(al, '=');
-                    try res.appendSlice(al, toSlice(m));
                 }
+                const mval = if (m.value == .dict_type) toSlice(m.getSubscript(Dynamic.initStr("value"))) else toSlice(m);
+                if (!validCookiePart(k_str) or !validCookiePart(mval)) return error.ValueError;
+                try res.appendSlice(al, header);
+                try res.appendSlice(al, k_str);
+                try res.append(al, '=');
+                try res.appendSlice(al, mval);
             }
-            return Dynamic.initStr(res.toOwnedSlice(al) catch "");
+            return Dynamic.initStr(try res.toOwnedSlice(al));
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("output"), output_fn);
+    }.f } });
 
-    // js_output()
-    const js_output_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("js_output"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            const has_self = (args.len > 0 and args[0].value == .dict_type);
-            const self_dict = if (has_self) args[0] else (last_cookie orelse return Dynamic.initStr(""));
+            if (args.len == 0 or args[0].value != .dict_type) return Dynamic.initStr("");
+            const self_dict = args[0];
             var res = std.ArrayList(u8).empty;
+            errdefer res.deinit(al);
             self_dict.value.dict_type.lock();
             defer self_dict.value.dict_type.unlock();
             var it = self_dict.value.dict_type.map.iterator();
@@ -190,15 +220,13 @@ pub fn SimpleCookie(rawdata_arg: Dynamic) anyerror!Dynamic {
                     }
                 }
             }
-            return Dynamic.initStr(res.toOwnedSlice(al) catch "");
+            return Dynamic.initStr(try res.toOwnedSlice(al));
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("js_output"), js_output_fn);
+    }.f } });
 
     if (rawdata_arg.value == .str_type and rawdata_arg.value.str_type.len > 0) {
         _ = try load_fn.value.func_type_slice(alloc, &[_]Dynamic{ d, rawdata_arg }, null);
     }
-
     return d;
 }
 

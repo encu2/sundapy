@@ -49,11 +49,12 @@ pub const WaveReader = struct {
         var found_fmt = false;
         var found_data = false;
 
-        while (idx + 8 <= bytes.len) {
+        while (bytes.len - idx >= 8) {
             const chunk_id = bytes[idx .. idx + 4];
-            const chunk_sz = std.mem.readInt(u32, bytes[idx + 4 .. idx + 8][0..4], .little);
+            const chunk_sz_u32 = std.mem.readInt(u32, bytes[idx + 4 .. idx + 8][0..4], .little);
+            const chunk_sz = std.math.cast(usize, chunk_sz_u32) orelse break;
             idx += 8;
-            if (idx + chunk_sz > bytes.len) break;
+            if (chunk_sz > bytes.len - idx) break;
 
             if (std.mem.eql(u8, chunk_id, "fmt ")) {
                 if (chunk_sz >= 16) {
@@ -62,10 +63,11 @@ pub const WaveReader = struct {
                     const ch = std.mem.readInt(u16, bytes[idx + 2 .. idx + 4][0..2], .little);
                     const rate = std.mem.readInt(u32, bytes[idx + 4 .. idx + 8][0..4], .little);
                     const bits = std.mem.readInt(u16, bytes[idx + 14 .. idx + 16][0..2], .little);
+                    if (ch == 0 or bits == 0) return error.UnsupportedFormat;
 
                     self.params.nchannels = @intCast(ch);
                     self.params.framerate = @intCast(rate);
-                    self.params.sampwidth = @intCast((bits + 7) / 8);
+                    self.params.sampwidth = @intCast((@as(u32, bits) + 7) / 8);
                     found_fmt = true;
                 }
             } else if (std.mem.eql(u8, chunk_id, "data")) {
@@ -74,7 +76,8 @@ pub const WaveReader = struct {
                 self.params.nframes = @intCast(chunk_sz / frame_size);
                 found_data = true;
             }
-            idx += chunk_sz + (chunk_sz % 2);
+            idx += chunk_sz;
+            if ((chunk_sz & 1) == 1 and idx < bytes.len) idx += 1;
         }
         if (!found_fmt or !found_data) return error.InvalidHeader;
     }
@@ -113,15 +116,17 @@ pub const WaveWriter = struct {
     }
 
     pub fn close(self: *WaveWriter) void {
-        if (self.filename.len == 0) return;
+        if (self.filename.len == 0 or std.mem.indexOfScalar(u8, self.filename, 0) != null) return;
         const alloc = self.alloc;
-        const data_sz: u32 = @intCast(self.frames.items.len);
-        const riff_sz: u32 = 36 + data_sz;
-        const rate: u32 = @intCast(self.params.framerate);
-        const ch: u16 = @intCast(self.params.nchannels);
-        const bits: u16 = @intCast(self.params.sampwidth * 8);
-        const block_align: u16 = ch * @as(u16, @intCast(self.params.sampwidth));
-        const byte_rate: u32 = rate * @as(u32, block_align);
+        const data_sz = std.math.cast(u32, self.frames.items.len) orelse return;
+        const riff_sz = std.math.add(u32, 36, data_sz) catch return;
+        const rate = std.math.cast(u32, self.params.framerate) orelse return;
+        const ch = std.math.cast(u16, self.params.nchannels) orelse return;
+        const sw_u16 = std.math.cast(u16, self.params.sampwidth) orelse return;
+        if (ch == 0 or sw_u16 == 0 or rate == 0) return;
+        const bits = std.math.mul(u16, sw_u16, 8) catch return;
+        const block_align = std.math.mul(u16, ch, sw_u16) catch return;
+        const byte_rate = std.math.mul(u32, rate, block_align) catch return;
 
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(alloc);

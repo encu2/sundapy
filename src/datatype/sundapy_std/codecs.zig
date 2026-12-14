@@ -66,8 +66,14 @@ pub fn builtin_getattr(attr: []const u8) Dynamic {
     if (std.mem.eql(u8, attr, "BOM_UTF8")) return Dynamic{ .value = .{ .bytes_type = BOM_UTF8 } };
     if (std.mem.eql(u8, attr, "BOM_UTF16")) return Dynamic{ .value = .{ .bytes_type = BOM_UTF16 } };
     if (std.mem.eql(u8, attr, "BOM_UTF32")) return Dynamic{ .value = .{ .bytes_type = BOM_UTF32 } };
-    if (std.mem.eql(u8, attr, "encode")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return encode(a[0], if (a.len > 1) a[1] else Dynamic.initStr("utf-8"), if (a.len > 2) a[2] else Dynamic.initStr("strict")); } }.f } };
-    if (std.mem.eql(u8, attr, "decode")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return decode(a[0], if (a.len > 1) a[1] else Dynamic.initStr("utf-8"), if (a.len > 2) a[2] else Dynamic.initStr("strict")); } }.f } };
+    if (std.mem.eql(u8, attr, "encode")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+        if (a.len < 1) return error.TypeError;
+        return encode(a[0], if (a.len > 1) a[1] else Dynamic.initStr("utf-8"), if (a.len > 2) a[2] else Dynamic.initStr("strict"));
+    } }.f } };
+    if (std.mem.eql(u8, attr, "decode")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
+        if (a.len < 1) return error.TypeError;
+        return decode(a[0], if (a.len > 1) a[1] else Dynamic.initStr("utf-8"), if (a.len > 2) a[2] else Dynamic.initStr("strict"));
+    } }.f } };
     return Dynamic.initNone();
 }
 

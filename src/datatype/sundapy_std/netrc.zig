@@ -32,48 +32,79 @@ pub const NetrcParser = struct {
     }
 
     pub fn parse(self: *NetrcParser, text: []const u8) void {
-        var it = std.mem.tokenizeAny(u8, text, " \t\r\n");
         var current_machine: ?[]const u8 = null;
         var current_entry = AuthEntry{};
         var in_default = false;
+        var in_macdef = false;
+        var expect_val: enum { none, machine, login, account, password, macdef_name } = .none;
 
-        while (it.next()) |token| {
-            if (std.mem.startsWith(u8, token, "#")) {
-                // skip comment line if it occurs
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |raw_line| {
+            const line_cr = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r') raw_line[0 .. raw_line.len - 1] else raw_line;
+            if (in_macdef) {
+                if (std.mem.trim(u8, line_cr, " \t").len == 0) in_macdef = false;
                 continue;
             }
-            if (std.mem.eql(u8, token, "machine")) {
-                if (current_machine) |m| {
-                    self.hosts.put(m, current_entry) catch {};
-                    current_entry = AuthEntry{};
-                } else if (in_default) {
-                    self.default_auth = current_entry;
-                    current_entry = AuthEntry{};
-                    in_default = false;
+            const comment_stripped = if (std.mem.indexOfScalar(u8, line_cr, '#')) |cpos| line_cr[0..cpos] else line_cr;
+            var it = std.mem.tokenizeAny(u8, comment_stripped, " \t");
+            while (it.next()) |token| {
+                switch (expect_val) {
+                    .machine => {
+                        expect_val = .none;
+                        current_machine = self.alloc.dupe(u8, token) catch null;
+                        continue;
+                    },
+                    .login => {
+                        expect_val = .none;
+                        current_entry.login = self.alloc.dupe(u8, token) catch token;
+                        continue;
+                    },
+                    .account => {
+                        expect_val = .none;
+                        current_entry.account = self.alloc.dupe(u8, token) catch token;
+                        continue;
+                    },
+                    .password => {
+                        expect_val = .none;
+                        current_entry.password = self.alloc.dupe(u8, token) catch token;
+                        continue;
+                    },
+                    .macdef_name => {
+                        expect_val = .none;
+                        in_macdef = true;
+                        break;
+                    },
+                    .none => {},
                 }
-                current_machine = it.next();
-            } else if (std.mem.eql(u8, token, "default")) {
-                if (current_machine) |m| {
-                    self.hosts.put(m, current_entry) catch {};
-                    current_entry = AuthEntry{};
-                    current_machine = null;
+                if (std.mem.eql(u8, token, "machine")) {
+                    if (current_machine) |m| {
+                        self.hosts.put(m, current_entry) catch {};
+                        current_entry = AuthEntry{};
+                    } else if (in_default) {
+                        self.default_auth = current_entry;
+                        current_entry = AuthEntry{};
+                        in_default = false;
+                    }
+                    expect_val = .machine;
+                } else if (std.mem.eql(u8, token, "default")) {
+                    if (current_machine) |m| {
+                        self.hosts.put(m, current_entry) catch {};
+                        current_entry = AuthEntry{};
+                        current_machine = null;
+                    } else if (in_default) {
+                        self.default_auth = current_entry;
+                        current_entry = AuthEntry{};
+                    }
+                    in_default = true;
+                } else if (std.mem.eql(u8, token, "login")) {
+                    expect_val = .login;
+                } else if (std.mem.eql(u8, token, "account")) {
+                    expect_val = .account;
+                } else if (std.mem.eql(u8, token, "password")) {
+                    expect_val = .password;
+                } else if (std.mem.eql(u8, token, "macdef")) {
+                    expect_val = .macdef_name;
                 }
-                in_default = true;
-            } else if (std.mem.eql(u8, token, "login")) {
-                if (it.next()) |val| {
-                    current_entry.login = self.alloc.dupe(u8, val) catch val;
-                }
-            } else if (std.mem.eql(u8, token, "account")) {
-                if (it.next()) |val| {
-                    current_entry.account = self.alloc.dupe(u8, val) catch val;
-                }
-            } else if (std.mem.eql(u8, token, "password")) {
-                if (it.next()) |val| {
-                    current_entry.password = self.alloc.dupe(u8, val) catch val;
-                }
-            } else if (std.mem.eql(u8, token, "macdef")) {
-                _ = it.next(); // name of macro
-                // Skip macro lines until empty line
             }
         }
         if (current_machine) |m| {
@@ -99,37 +130,14 @@ fn toSlice(d: Dynamic) []const u8 {
     };
 }
 
-var last_netrc: ?*NetrcParser = null;
-
 fn dyn_authenticators(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-    if (args.len > 0) {
-        var parser: *NetrcParser = undefined;
-        var host_arg: Dynamic = undefined;
-
-        if (args[0].value == .dict_type) {
-            if (args[0].dictGet(Dynamic.initStr("_ptr")) catch null) |ptr_dyn| {
-                if (ptr_dyn.value == .py_obj_type and ptr_dyn.value.py_obj_type != null) {
-                    parser = @ptrCast(@alignCast(ptr_dyn.value.py_obj_type));
-                    host_arg = if (args.len > 1) args[1] else Dynamic.initStr("");
-                } else if (last_netrc) |ln| {
-                    parser = ln;
-                    host_arg = args[0];
-                } else return Dynamic.initNone();
-            } else if (last_netrc) |ln| {
-                parser = ln;
-                host_arg = args[0];
-            } else return Dynamic.initNone();
-        } else if (last_netrc) |ln| {
-            parser = ln;
-            host_arg = args[0];
-        } else {
-            return Dynamic.initNone();
-        }
-
-        const host = toSlice(host_arg);
-        if (parser.authenticators(host)) |entry| {
-            return entry.toTuple(alloc);
-        }
+    if (args.len < 2 or args[0].value != .dict_type) return error.TypeError;
+    const ptr_dyn = (args[0].dictGet(Dynamic.initStr("_ptr")) catch null) orelse return Dynamic.initNone();
+    if (ptr_dyn.value != .py_obj_type or ptr_dyn.value.py_obj_type == null) return Dynamic.initNone();
+    const parser: *NetrcParser = @ptrCast(@alignCast(ptr_dyn.value.py_obj_type.?));
+    const host = toSlice(args[1]);
+    if (parser.authenticators(host)) |entry| {
+        return entry.toTuple(alloc);
     }
     return Dynamic.initNone();
 }
@@ -137,33 +145,37 @@ fn dyn_authenticators(alloc: std.mem.Allocator, args: []const Dynamic, _: ?Dynam
 pub fn makeNetrc(alloc: std.mem.Allocator, file_path: ?[]const u8) Dynamic {
     const ptr = alloc.create(NetrcParser) catch return Dynamic.initNone();
     ptr.* = NetrcParser.init(alloc);
-    last_netrc = ptr;
 
-    var content: []const u8 = "";
+    var content_opt: ?[]u8 = null;
+    defer if (content_opt) |c| alloc.free(c);
     var threaded = std.Io.Threaded.init(alloc, .{});
     defer threaded.deinit();
     const io = threaded.io();
     var dir = std.Io.Dir.cwd();
 
     if (file_path) |p| {
-        content = dir.readFileAlloc(io, p, alloc, @enumFromInt(4 * 1024 * 1024)) catch "";
+        if (p.len > 0 and std.mem.indexOfScalar(u8, p, 0) == null) {
+            content_opt = dir.readFileAlloc(io, p, alloc, @enumFromInt(4 * 1024 * 1024)) catch null;
+        }
     } else {
         if (std.c.getenv("HOME")) |home_raw| {
             const home = std.mem.span(home_raw);
             if (home.len > 0) {
                 const default_path = std.fmt.allocPrint(alloc, "{s}/.netrc", .{home}) catch "";
+                defer if (default_path.len > 0) alloc.free(default_path);
                 if (default_path.len > 0) {
-                    content = dir.readFileAlloc(io, default_path, alloc, @enumFromInt(4 * 1024 * 1024)) catch "";
+                    content_opt = dir.readFileAlloc(io, default_path, alloc, @enumFromInt(4 * 1024 * 1024)) catch null;
                 }
             }
         }
     }
 
-    if (content.len > 0) {
-        ptr.parse(content);
+    if (content_opt) |c| {
+        if (c.len > 0) ptr.parse(c);
     }
 
     var d = Dynamic.initDict(alloc);
+    _ = d.setDynamicItem(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true)) catch {};
     _ = d.setDynamicItem(Dynamic.initStr("authenticators"), Dynamic{ .value = .{ .func_type_slice = dyn_authenticators } }) catch {};
     _ = d.setDynamicItem(Dynamic.initStr("_ptr"), Dynamic.initObject(ptr)) catch {};
     return d;

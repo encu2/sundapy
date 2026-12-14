@@ -84,10 +84,10 @@ pub fn join2(a: anytype, b: anytype) Dynamic {
     if (sa.len == 0) return Dynamic.initStr(sb);
     if (sb.len == 0) return Dynamic.initStr(sa);
     const need_slash = sa[sa.len - 1] != '/';
-    const joined = if (need_slash)
-        std.fmt.allocPrint(alloc, "{s}/{s}", .{ sa, sb }) catch unreachable
+    const joined = (if (need_slash)
+        std.fmt.allocPrint(alloc, "{s}/{s}", .{ sa, sb })
     else
-        std.fmt.allocPrint(alloc, "{s}{s}", .{ sa, sb }) catch unreachable;
+        std.fmt.allocPrint(alloc, "{s}{s}", .{ sa, sb })) catch return Dynamic.initStr("");
     return Dynamic.initStr(joined);
 }
 
@@ -99,15 +99,27 @@ pub fn joinPath(parts: []const []const u8) Dynamic {
         if (part.len == 0) continue;
         if (part[0] == '/') {
             result.clearRetainingCapacity();
-            result.appendSlice(alloc, part) catch unreachable;
+            result.appendSlice(alloc, part) catch {
+                result.deinit(alloc);
+                return Dynamic.initStr("");
+            };
         } else {
             if (result.items.len > 0 and result.items[result.items.len - 1] != '/') {
-                result.append(alloc, '/') catch unreachable;
+                result.append(alloc, '/') catch {
+                    result.deinit(alloc);
+                    return Dynamic.initStr("");
+                };
             }
-            result.appendSlice(alloc, part) catch unreachable;
+            result.appendSlice(alloc, part) catch {
+                result.deinit(alloc);
+                return Dynamic.initStr("");
+            };
         }
     }
-    return Dynamic.initStr(result.toOwnedSlice(alloc) catch unreachable);
+    return Dynamic.initStr(result.toOwnedSlice(alloc) catch {
+        result.deinit(alloc);
+        return Dynamic.initStr("");
+    });
 }
 
 pub fn dyn_join(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
@@ -117,14 +129,14 @@ pub fn dyn_join(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerr
     for (args) |a| {
         if (a.value == .list_type) {
             for (a.value.list_type.items.items) |item| {
-                parts.append(alloc, toSlice(item)) catch unreachable;
+                parts.append(alloc, toSlice(item)) catch return Dynamic.initStr("");
             }
         } else if (a.value == .tuple_type) {
             for (a.value.tuple_type.items) |item| {
-                parts.append(alloc, toSlice(item)) catch unreachable;
+                parts.append(alloc, toSlice(item)) catch return Dynamic.initStr("");
             }
         } else {
-            parts.append(alloc, toSlice(a)) catch unreachable;
+            parts.append(alloc, toSlice(a)) catch return Dynamic.initStr("");
         }
     }
     return joinPath(parts.items);
@@ -137,14 +149,14 @@ pub fn join(args: anytype) Dynamic {
     defer parts.deinit(alloc);
     if (d.value == .list_type) {
         for (d.value.list_type.items.items) |item| {
-            parts.append(alloc, toSlice(item)) catch unreachable;
+            parts.append(alloc, toSlice(item)) catch return Dynamic.initStr("");
         }
     } else if (d.value == .tuple_type) {
         for (d.value.tuple_type.items) |item| {
-            parts.append(alloc, toSlice(item)) catch unreachable;
+            parts.append(alloc, toSlice(item)) catch return Dynamic.initStr("");
         }
     } else {
-        parts.append(alloc, toSlice(d)) catch unreachable;
+        parts.append(alloc, toSlice(d)) catch return Dynamic.initStr("");
     }
     return joinPath(parts.items);
 }
@@ -165,28 +177,43 @@ pub fn normpath(path: anytype) Dynamic {
             if (segments.items.len > 0 and !std.mem.eql(u8, segments.items[segments.items.len - 1], "..")) {
                 _ = segments.pop();
             } else if (!is_absolute) {
-                segments.append(alloc, seg) catch unreachable;
+                segments.append(alloc, seg) catch return Dynamic.initStr(p);
             }
         } else {
-            segments.append(alloc, seg) catch unreachable;
+            segments.append(alloc, seg) catch return Dynamic.initStr(p);
         }
     }
 
     var res = std.ArrayList(u8).empty;
     if (two_slashes) {
-        res.appendSlice(alloc, "//") catch unreachable;
+        res.appendSlice(alloc, "//") catch {
+            res.deinit(alloc);
+            return Dynamic.initStr(p);
+        };
     } else if (is_absolute) {
-        res.append(alloc, '/') catch unreachable;
+        res.append(alloc, '/') catch {
+            res.deinit(alloc);
+            return Dynamic.initStr(p);
+        };
     }
     for (segments.items, 0..) |seg, i| {
-        if (i > 0) res.append(alloc, '/') catch unreachable;
-        res.appendSlice(alloc, seg) catch unreachable;
+        if (i > 0) res.append(alloc, '/') catch {
+            res.deinit(alloc);
+            return Dynamic.initStr(p);
+        };
+        res.appendSlice(alloc, seg) catch {
+            res.deinit(alloc);
+            return Dynamic.initStr(p);
+        };
     }
     if (res.items.len == 0) {
         res.deinit(alloc);
         return Dynamic.initStr(if (is_absolute) "/" else ".");
     }
-    return Dynamic.initStr(res.toOwnedSlice(alloc) catch unreachable);
+    return Dynamic.initStr(res.toOwnedSlice(alloc) catch {
+        res.deinit(alloc);
+        return Dynamic.initStr(p);
+    });
 }
 
 pub fn abspath(path: anytype) Dynamic {
@@ -197,18 +224,18 @@ pub fn abspath(path: anytype) Dynamic {
     const signed_len = @as(isize, @bitCast(cwd_len));
     const cwd_slice = if (signed_len > 0) std.mem.sliceTo(cwd_buf[0..@intCast(signed_len)], 0) else "/";
     const alloc = std.heap.c_allocator;
-    const combined = std.fmt.allocPrint(alloc, "{s}/{s}", .{ cwd_slice, p }) catch unreachable;
+    const combined = std.fmt.allocPrint(alloc, "{s}/{s}", .{ cwd_slice, p }) catch return normpath(p);
     defer alloc.free(combined);
     return normpath(combined);
 }
 
 pub fn expanduser(path: anytype) Dynamic {
     const p = toSlice(Dynamic.fromAny(path));
-    if (p.len > 0 and p[0] == '~') {
+    if (p.len > 0 and p[0] == '~' and (p.len == 1 or p[1] == '/')) {
         const home_raw = std.c.getenv("HOME");
         const home = if (home_raw) |h| std.mem.span(h) else "/root";
         const alloc = std.heap.c_allocator;
-        const expanded = std.fmt.allocPrint(alloc, "{s}{s}", .{ home, p[1..] }) catch unreachable;
+        const expanded = std.fmt.allocPrint(alloc, "{s}{s}", .{ home, p[1..] }) catch return Dynamic.initStr(p);
         return Dynamic.initStr(expanded);
     }
     return Dynamic.initStr(p);

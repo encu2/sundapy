@@ -21,9 +21,10 @@ pub const Profile = struct {
     }
 
     fn now() f64 {
-        var ts: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
-        return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) / 1e9;
+        var threaded = std.Io.Threaded.init(std.heap.c_allocator, .{});
+        defer threaded.deinit();
+        const ts = std.Io.Clock.Timestamp.now(threaded.io(), .awake);
+        return @as(f64, @floatFromInt(ts.raw.nanoseconds)) / 1e9;
     }
 
     pub fn enable(self: *Profile) void {
@@ -134,26 +135,26 @@ fn dyn_prof_runcall(_: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynami
     return p.runcall(func, func_args, kwargs);
 }
 
-pub fn createProfile() Dynamic {
-    const alloc = std.heap.c_allocator;
-    const p = alloc.create(Profile) catch unreachable;
+pub fn createProfile() anyerror!Dynamic {
+    const alloc = @import("datatype/arena.zig").alloc;
+    const p = try alloc.create(Profile);
     p.* = Profile.init(alloc);
     last_profile = p;
 
-    var d = Dynamic.initDict(alloc);
-    _ = d.dictSet(Dynamic.initStr("enable"), Dynamic{ .value = .{ .func_type_slice = dyn_prof_enable } }) catch {};
-    _ = d.dictSet(Dynamic.initStr("disable"), Dynamic{ .value = .{ .func_type_slice = dyn_prof_disable } }) catch {};
-    _ = d.dictSet(Dynamic.initStr("create_stats"), Dynamic{ .value = .{ .func_type_slice = dyn_prof_create_stats } }) catch {};
-    _ = d.dictSet(Dynamic.initStr("print_stats"), Dynamic{ .value = .{ .func_type_slice = dyn_prof_print_stats } }) catch {};
-    _ = d.dictSet(Dynamic.initStr("dump_stats"), Dynamic{ .value = .{ .func_type_slice = dyn_prof_dump_stats } }) catch {};
-    _ = d.dictSet(Dynamic.initStr("runcall"), Dynamic{ .value = .{ .func_type_slice = dyn_prof_runcall } }) catch {};
-    _ = d.dictSet(Dynamic.initStr("_ptr"), Dynamic.initObject(p)) catch {};
+    var d = try Dynamic.tryInitDict(alloc);
+    try d.dictSet(Dynamic.initStr("enable"), Dynamic{ .value = .{ .func_type_slice = dyn_prof_enable } });
+    try d.dictSet(Dynamic.initStr("disable"), Dynamic{ .value = .{ .func_type_slice = dyn_prof_disable } });
+    try d.dictSet(Dynamic.initStr("create_stats"), Dynamic{ .value = .{ .func_type_slice = dyn_prof_create_stats } });
+    try d.dictSet(Dynamic.initStr("print_stats"), Dynamic{ .value = .{ .func_type_slice = dyn_prof_print_stats } });
+    try d.dictSet(Dynamic.initStr("dump_stats"), Dynamic{ .value = .{ .func_type_slice = dyn_prof_dump_stats } });
+    try d.dictSet(Dynamic.initStr("runcall"), Dynamic{ .value = .{ .func_type_slice = dyn_prof_runcall } });
+    try d.dictSet(Dynamic.initStr("_ptr"), Dynamic.initObject(p));
     return d;
 }
 
 pub fn run(cmd: anytype, filename: anytype, sort: anytype) void {
     _ = filename; _ = sort;
-    const d = createProfile();
+    const d = createProfile() catch return;
     if (d.dictGet(Dynamic.initStr("_ptr")) catch null) |p_dyn| {
         if (p_dyn.value == .py_obj_type and p_dyn.value.py_obj_type != null) {
             const p: *Profile = @ptrCast(@alignCast(p_dyn.value.py_obj_type));

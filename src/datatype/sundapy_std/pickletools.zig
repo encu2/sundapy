@@ -16,58 +16,85 @@ const OpStep = struct {
     next_pos: usize,
 };
 
+fn writeAllStdout(data: []const u8) void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = std.os.linux.write(1, data.ptr + off, data.len - off);
+        const err = std.os.linux.errno(rc);
+        if (err == .INTR or err == .AGAIN) continue;
+        if (err != .SUCCESS or rc == 0) break;
+        off += rc;
+    }
+}
+
 fn decodeOp(src: []const u8, pos: usize) OpStep {
     const op = src[pos];
     var cur = pos + 1;
+    const avail = src.len - cur;
     switch (op) {
         0x80 => {
-            const v: i64 = if (cur < src.len) src[cur] else 0;
-            return .{ .name = "PROTO", .arg = Dynamic.initInt(v), .next_pos = @min(src.len, cur + 1) };
+            const v: i64 = if (avail >= 1) src[cur] else 0;
+            return .{ .name = "PROTO", .arg = Dynamic.initInt(v), .next_pos = cur + @min(avail, 1) };
         },
-        0x95 => return .{ .name = "FRAME", .arg = Dynamic.initInt(if (cur + 8 <= src.len) @bitCast(std.mem.readInt(u64, src[cur..][0..8], .little)) else 0), .next_pos = @min(src.len, cur + 8) },
+        0x95 => return .{ .name = "FRAME", .arg = Dynamic.initInt(if (avail >= 8) @bitCast(std.mem.readInt(u64, src[cur..][0..8], .little)) else 0), .next_pos = cur + @min(avail, 8) },
         '.' => return .{ .name = "STOP", .arg = Dynamic.initNone(), .next_pos = cur },
         'N' => return .{ .name = "NONE", .arg = Dynamic.initNone(), .next_pos = cur },
         0x88 => return .{ .name = "NEWTRUE", .arg = Dynamic.initBool(true), .next_pos = cur },
         0x89 => return .{ .name = "NEWFALSE", .arg = Dynamic.initBool(false), .next_pos = cur },
         'K' => {
-            const v: i64 = if (cur < src.len) src[cur] else 0;
-            return .{ .name = "BININT1", .arg = Dynamic.initInt(v), .next_pos = @min(src.len, cur + 1) };
+            const v: i64 = if (avail >= 1) src[cur] else 0;
+            return .{ .name = "BININT1", .arg = Dynamic.initInt(v), .next_pos = cur + @min(avail, 1) };
         },
         'M' => {
-            const v: i64 = if (cur + 2 <= src.len) std.mem.readInt(u16, src[cur..][0..2], .little) else 0;
-            return .{ .name = "BININT2", .arg = Dynamic.initInt(v), .next_pos = @min(src.len, cur + 2) };
+            const v: i64 = if (avail >= 2) std.mem.readInt(u16, src[cur..][0..2], .little) else 0;
+            return .{ .name = "BININT2", .arg = Dynamic.initInt(v), .next_pos = cur + @min(avail, 2) };
         },
         'J' => {
-            const v: i64 = if (cur + 4 <= src.len) std.mem.readInt(i32, src[cur..][0..4], .little) else 0;
-            return .{ .name = "BININT", .arg = Dynamic.initInt(v), .next_pos = @min(src.len, cur + 4) };
+            const v: i64 = if (avail >= 4) std.mem.readInt(i32, src[cur..][0..4], .little) else 0;
+            return .{ .name = "BININT", .arg = Dynamic.initInt(v), .next_pos = cur + @min(avail, 4) };
+        },
+        0x8a => {
+            const n: usize = if (avail >= 1) src[cur] else 0;
+            const take_hdr = @min(avail, 1);
+            cur += take_hdr;
+            const body_avail = src.len - cur;
+            const take = @min(body_avail, n);
+            var v: i64 = 0;
+            if (take > 0 and take <= 8) {
+                const fill: u8 = if ((src[cur + take - 1] & 0x80) != 0) 0xff else 0x00;
+                var buf: [8]u8 = @splat(fill);
+                @memcpy(buf[0..take], src[cur .. cur + take]);
+                v = std.mem.readInt(i64, &buf, .little);
+            }
+            return .{ .name = "LONG1", .arg = Dynamic.initInt(v), .next_pos = cur + take };
         },
         'G' => {
-            const u: u64 = if (cur + 8 <= src.len) std.mem.readInt(u64, src[cur..][0..8], .big) else 0;
-            return .{ .name = "BINFLOAT", .arg = Dynamic.initFloat(@bitCast(u)), .next_pos = @min(src.len, cur + 8) };
+            const u: u64 = if (avail >= 8) std.mem.readInt(u64, src[cur..][0..8], .big) else 0;
+            return .{ .name = "BINFLOAT", .arg = Dynamic.initFloat(@bitCast(u)), .next_pos = cur + @min(avail, 8) };
         },
         0x8c => {
-            const n: usize = if (cur < src.len) src[cur] else 0;
-            cur = @min(src.len, cur + 1);
-            const end = @min(src.len, cur + n);
-            return .{ .name = "SHORT_BINUNICODE", .arg = Dynamic.initStr(src[cur..end]), .next_pos = end };
+            const n: usize = if (avail >= 1) src[cur] else 0;
+            cur += @min(avail, 1);
+            const take = @min(src.len - cur, n);
+            return .{ .name = "SHORT_BINUNICODE", .arg = Dynamic.initStr(src[cur .. cur + take]), .next_pos = cur + take };
         },
         'X' => {
-            const n: usize = if (cur + 4 <= src.len) std.mem.readInt(u32, src[cur..][0..4], .little) else 0;
-            cur = @min(src.len, cur + 4);
-            const end = @min(src.len, cur + n);
-            return .{ .name = "BINUNICODE", .arg = Dynamic.initStr(src[cur..end]), .next_pos = end };
+            const n: usize = if (avail >= 4) (std.math.cast(usize, std.mem.readInt(u32, src[cur..][0..4], .little)) orelse src.len) else 0;
+            cur += @min(avail, 4);
+            const take = @min(src.len - cur, n);
+            return .{ .name = "BINUNICODE", .arg = Dynamic.initStr(src[cur .. cur + take]), .next_pos = cur + take };
         },
         'C' => {
-            const n: usize = if (cur < src.len) src[cur] else 0;
-            cur = @min(src.len, cur + 1);
-            const end = @min(src.len, cur + n);
-            return .{ .name = "SHORT_BINBYTES", .arg = Dynamic{ .value = .{ .bytes_type = src[cur..end] } }, .next_pos = end };
+            const n: usize = if (avail >= 1) src[cur] else 0;
+            cur += @min(avail, 1);
+            const take = @min(src.len - cur, n);
+            return .{ .name = "SHORT_BINBYTES", .arg = Dynamic{ .value = .{ .bytes_type = src[cur .. cur + take] } }, .next_pos = cur + take };
         },
         'B' => {
-            const n: usize = if (cur + 4 <= src.len) std.mem.readInt(u32, src[cur..][0..4], .little) else 0;
-            cur = @min(src.len, cur + 4);
-            const end = @min(src.len, cur + n);
-            return .{ .name = "BINBYTES", .arg = Dynamic{ .value = .{ .bytes_type = src[cur..end] } }, .next_pos = end };
+            const n: usize = if (avail >= 4) (std.math.cast(usize, std.mem.readInt(u32, src[cur..][0..4], .little)) orelse src.len) else 0;
+            cur += @min(avail, 4);
+            const take = @min(src.len - cur, n);
+            return .{ .name = "BINBYTES", .arg = Dynamic{ .value = .{ .bytes_type = src[cur .. cur + take] } }, .next_pos = cur + take };
         },
         ']' => return .{ .name = "EMPTY_LIST", .arg = Dynamic.initNone(), .next_pos = cur },
         'a' => return .{ .name = "APPEND", .arg = Dynamic.initNone(), .next_pos = cur },
@@ -91,7 +118,10 @@ pub fn dis(pickle_arg: anytype, out_arg: anytype) anyerror!void {
     var pos: usize = 0;
     while (pos < src.len) {
         const step = decodeOp(src, pos);
-        const arg_s = if (step.arg.isNone()) "" else step.arg.builtin_repr(alloc).value.str_type;
+        const arg_s: []const u8 = if (step.arg.isNone()) "" else blk: {
+            const repr_d = step.arg.builtin_repr(alloc);
+            break :blk if (repr_d.value == .str_type) repr_d.value.str_type else "";
+        };
         const line = try std.fmt.allocPrint(alloc, "{d:4}: {s:<16} {s}\n", .{ pos, step.name, arg_s });
         defer alloc.free(line);
         try buf.appendSlice(alloc, line);
@@ -105,13 +135,14 @@ pub fn dis(pickle_arg: anytype, out_arg: anytype) anyerror!void {
             return;
         }
     }
-    _ = std.os.linux.write(1, buf.items.ptr, buf.items.len);
+    writeAllStdout(buf.items);
 }
 
 pub fn genops(pickle_arg: anytype) anyerror!Dynamic {
     const src = toSlice(Dynamic.fromAny(pickle_arg));
     const alloc = std.heap.c_allocator;
     var list = std.ArrayList(Dynamic).empty;
+    errdefer list.deinit(alloc);
 
     var pos: usize = 0;
     while (pos < src.len) {
@@ -125,7 +156,7 @@ pub fn genops(pickle_arg: anytype) anyerror!Dynamic {
         pos = step.next_pos;
         if (std.mem.eql(u8, step.name, "STOP")) break;
     }
-    return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+    return Dynamic.initList(list);
 }
 
 pub fn optimize(pickle_arg: anytype) Dynamic {

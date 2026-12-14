@@ -15,7 +15,7 @@ fn extractSlice(d: Dynamic) []const u8 {
 const hex_chars = "0123456789abcdef";
 
 const hex_decode_table = blk: {
-    var t: [256]u8 = [_]u8{0xff} ** 256;
+    var t: [256]u8 = @splat(0xff);
     for ('0'..('9' + 1)) |c| t[c] = @intCast(c - '0');
     for ('a'..('f' + 1)) |c| t[c] = @intCast(c - 'a' + 10);
     for ('A'..('F' + 1)) |c| t[c] = @intCast(c - 'A' + 10);
@@ -38,7 +38,8 @@ const crc32_table = blk: {
 pub fn hexlify(data_arg: anytype) anyerror!Dynamic {
     const src = extractSlice(Dynamic.fromAny(data_arg));
     const alloc = std.heap.c_allocator;
-    const out = try alloc.alloc(u8, src.len * 2);
+    const out_len = try std.math.mul(usize, src.len, 2);
+    const out = try alloc.alloc(u8, out_len);
     for (src, 0..) |byte, i| {
         out[i * 2] = hex_chars[byte >> 4];
         out[i * 2 + 1] = hex_chars[byte & 0x0f];
@@ -97,9 +98,11 @@ pub fn b2a_base64_nl(data_arg: anytype, newline_arg: anytype) anyerror!Dynamic {
     if (!add_nl) return b64_res;
 
     const alloc = std.heap.c_allocator;
+    if (b64_res.value != .bytes_type) return b64_res;
     const b = b64_res.value.bytes_type;
-    const out = try alloc.alloc(u8, b.len + 1);
+    const out = try alloc.alloc(u8, try std.math.add(usize, b.len, 1));
     @memcpy(out[0..b.len], b);
+    if (b.len > 0) alloc.free(b);
     out[b.len] = '\n';
     return Dynamic{ .value = .{ .bytes_type = out } };
 }

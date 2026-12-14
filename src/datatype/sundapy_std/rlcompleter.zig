@@ -32,6 +32,8 @@ pub const CompleterState = struct {
             }
             if (self.namespace) |ns| {
                 if (ns.value == .dict_type) {
+                    ns.value.dict_type.lock();
+                    defer ns.value.dict_type.unlock();
                     var it = ns.value.dict_type.map.iterator();
                     while (it.next()) |entry| {
                         const k_dyn = entry.value_ptr.key;
@@ -45,8 +47,7 @@ pub const CompleterState = struct {
                 }
             }
         }
-        if (state < 0) return null;
-        const ustate: usize = @intCast(state);
+        const ustate = std.math.cast(usize, state) orelse return null;
         if (ustate < self.matches.items.len) {
             return self.matches.items[ustate];
         }
@@ -54,7 +55,7 @@ pub const CompleterState = struct {
     }
 };
 
-var global_completer: ?*CompleterState = null;
+var global_completer: std.atomic.Value(?*CompleterState) = .init(null);
 
 fn dyn_complete(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
     if (args.len == 0) return Dynamic.initNone();
@@ -69,13 +70,13 @@ fn dyn_complete(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerr
                 comp = @ptrCast(@alignCast(ptr_dyn.value.py_obj_type));
                 text_arg = if (args.len > 1) args[1] else Dynamic.initStr("");
                 state_arg = if (args.len > 2) args[2] else Dynamic.initInt(0);
-            } else if (global_completer) |gc| {
+            } else if (global_completer.load(.acquire)) |gc| {
                 comp = gc;
             } else return Dynamic.initNone();
-        } else if (global_completer) |gc| {
+        } else if (global_completer.load(.acquire)) |gc| {
             comp = gc;
         } else return Dynamic.initNone();
-    } else if (global_completer) |gc| {
+    } else if (global_completer.load(.acquire)) |gc| {
         comp = gc;
     } else {
         return Dynamic.initNone();
@@ -96,7 +97,7 @@ fn dyn_complete(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerr
 pub fn makeCompleter(alloc: std.mem.Allocator, ns: ?Dynamic) Dynamic {
     const ptr = alloc.create(CompleterState) catch return Dynamic.initNone();
     ptr.* = CompleterState.init(alloc, ns);
-    global_completer = ptr;
+    global_completer.store(ptr, .release);
 
     var d = Dynamic.initDict(alloc);
     _ = d.setDynamicItem(Dynamic.initStr("complete"), Dynamic{ .value = .{ .func_type_slice = dyn_complete } }) catch {};

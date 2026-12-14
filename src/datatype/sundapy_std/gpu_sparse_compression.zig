@@ -24,29 +24,32 @@ pub fn compressFrame(slice: []const f32, store: *std.ArrayList(u8)) ?struct { of
         i += count;
     }
 
-    const byte_len = packets.items.len * @sizeOf(RlePacket);
+    const byte_len = std.math.mul(usize, packets.items.len, @sizeOf(RlePacket)) catch return null;
     // Only compress if saving at least 50% of the 4KB page
     if (byte_len >= (slice.len * @sizeOf(f32)) / 2) return null;
 
-    const offset: u32 = @intCast(store.items.len);
+    const offset = std.math.cast(u32, store.items.len) orelse return null;
+    const len_u16 = std.math.cast(u16, byte_len) orelse return null;
     const bytes_ptr: [*]const u8 = @ptrCast(packets.items.ptr);
     store.appendSlice(std.heap.c_allocator, bytes_ptr[0..byte_len]) catch return null;
-    return .{ .offset = offset, .len = @intCast(byte_len) };
+    return .{ .offset = offset, .len = len_u16 };
 }
 
 pub fn decompressToSlice(store: []const u8, offset: u32, byte_len: u16, out: []f32) void {
-    if (offset + byte_len > store.len) {
+    const off: usize = offset;
+    const blen: usize = byte_len;
+    if (off > store.len or blen > store.len - off) {
         @memset(out, 0.0);
         return;
     }
 
-    const raw = store[offset .. offset + byte_len];
-    const num_packets = byte_len / @sizeOf(RlePacket);
-    const packets: [*]const RlePacket = @ptrCast(@alignCast(raw.ptr));
+    const raw = store[off .. off + blen];
+    const num_packets = blen / @sizeOf(RlePacket);
 
     var out_idx: usize = 0;
     for (0..num_packets) |p_i| {
-        const pkt = packets[p_i];
+        var pkt: RlePacket = undefined;
+        @memcpy(std.mem.asBytes(&pkt), raw[p_i * @sizeOf(RlePacket) ..][0..@sizeOf(RlePacket)]);
         const end = @min(out.len, out_idx + pkt.count);
         @memset(out[out_idx..end], pkt.value);
         out_idx = end;

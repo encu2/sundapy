@@ -10,15 +10,27 @@ fn toSlice(d: Dynamic) []const u8 {
     };
 }
 
+fn isSafeResourcePath(res: []const u8) bool {
+    if (res.len == 0 or res[0] == '/') return false;
+    if (std.mem.indexOfScalar(u8, res, 0) != null) return false;
+    var seg_it = std.mem.splitScalar(u8, res, '/');
+    while (seg_it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
 pub fn get_data(package_arg: anytype, resource_arg: anytype) anyerror!Dynamic {
     const pkg = toSlice(Dynamic.fromAny(package_arg));
     const res = toSlice(Dynamic.fromAny(resource_arg));
+    if (std.mem.indexOfScalar(u8, pkg, 0) != null or !isSafeResourcePath(res)) return error.OSError;
     const alloc = std.heap.c_allocator;
 
     var full_path = std.ArrayList(u8).empty;
     defer full_path.deinit(alloc);
 
     if (pkg.len > 0) {
+        if (!isSafeResourcePath(pkg)) return error.OSError;
         try full_path.appendSlice(alloc, pkg);
         try full_path.append(alloc, '/');
     }
@@ -49,7 +61,7 @@ pub fn iter_modules(path_arg: anytype, prefix_arg: anytype) Dynamic {
     const io = threaded.io();
 
     var dir = std.Io.Dir.cwd().openDir(io, search_dir, .{ .iterate = true }) catch {
-        return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+        return Dynamic.initList(list);
     };
     defer dir.close(io);
 
@@ -80,7 +92,7 @@ pub fn iter_modules(path_arg: anytype, prefix_arg: anytype) Dynamic {
             list.append(alloc, tup) catch continue;
         }
     }
-    return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+    return Dynamic.initList(list);
 }
 
 pub fn extend_path(path_arg: anytype, name_arg: anytype) Dynamic {

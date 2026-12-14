@@ -1,5 +1,6 @@
 const std = @import("std");
 const Dynamic = @import("datatype/dynamic.zig").Dynamic;
+const arena = @import("datatype/arena.zig");
 
 pub const keywords = [_][]const u8{
     "False", "None", "True", "and", "as", "assert", "async", "await",
@@ -37,29 +38,27 @@ pub fn issoftkeyword(s_arg: anytype) bool {
     return false;
 }
 
-pub fn get_kwlist() Dynamic {
-    const alloc = std.heap.c_allocator;
+pub fn get_kwlist() anyerror!Dynamic {
+    const alloc = arena.alloc;
     var list = std.ArrayList(Dynamic).empty;
-    for (keywords) |k| {
-        list.append(alloc, Dynamic.initStr(k)) catch unreachable;
-    }
-    return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+    errdefer list.deinit(alloc);
+    for (keywords) |k| try list.append(alloc, Dynamic.initStr(k));
+    return Dynamic.initListWith(alloc, list);
 }
 
-pub fn get_softkwlist() Dynamic {
-    const alloc = std.heap.c_allocator;
+pub fn get_softkwlist() anyerror!Dynamic {
+    const alloc = arena.alloc;
     var list = std.ArrayList(Dynamic).empty;
-    for (softkeywords) |k| {
-        list.append(alloc, Dynamic.initStr(k)) catch unreachable;
-    }
-    return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+    errdefer list.deinit(alloc);
+    for (softkeywords) |k| try list.append(alloc, Dynamic.initStr(k));
+    return Dynamic.initListWith(alloc, list);
 }
 
 pub fn builtin_getattr(attr: []const u8) Dynamic {
-    if (std.mem.eql(u8, attr, "iskeyword")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(if (a.len > 0) iskeyword(a[0]) else false); } }.f } };
-    if (std.mem.eql(u8, attr, "issoftkeyword")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(if (a.len > 0) issoftkeyword(a[0]) else false); } }.f } };
-    if (std.mem.eql(u8, attr, "kwlist")) return get_kwlist();
-    if (std.mem.eql(u8, attr, "softkwlist")) return get_softkwlist();
+    if (std.mem.eql(u8, attr, "iskeyword")) return .{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(if (a.len > 0) iskeyword(a[0]) else false); } }.f } };
+    if (std.mem.eql(u8, attr, "issoftkeyword")) return .{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return Dynamic.initBool(if (a.len > 0) issoftkeyword(a[0]) else false); } }.f } };
+    if (std.mem.eql(u8, attr, "kwlist")) return get_kwlist() catch Dynamic.initList(arena.alloc);
+    if (std.mem.eql(u8, attr, "softkwlist")) return get_softkwlist() catch Dynamic.initList(arena.alloc);
     return Dynamic.initNone();
 }
 

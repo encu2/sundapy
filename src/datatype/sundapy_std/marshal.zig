@@ -12,7 +12,16 @@ fn toSlice(d: Dynamic) []const u8 {
     };
 }
 
-fn writeMarshalVal(d: Dynamic, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+const MAX_MARSHAL_DEPTH: usize = 256;
+
+fn writeIntLe(comptime T: type, out: *std.ArrayList(u8), alloc: std.mem.Allocator, val: T) !void {
+    var buf: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &buf, val, .little);
+    try out.appendSlice(alloc, &buf);
+}
+
+fn writeMarshalVal(d: Dynamic, out: *std.ArrayList(u8), alloc: std.mem.Allocator, depth: usize) !void {
+    if (depth >= MAX_MARSHAL_DEPTH) return error.RecursionError;
     switch (d.value) {
         .none_type => {
             try out.append(alloc, 'N');
@@ -23,51 +32,50 @@ fn writeMarshalVal(d: Dynamic, out: *std.ArrayList(u8), alloc: std.mem.Allocator
         .i64_type => |i| {
             if (i >= -2147483648 and i <= 2147483647) {
                 try out.append(alloc, 'i');
-                const i32_val: i32 = @intCast(i);
-                try out.appendSlice(alloc, std.mem.asBytes(&i32_val));
+                try writeIntLe(i32, out, alloc, @intCast(i));
             } else {
                 try out.append(alloc, 'I');
-                try out.appendSlice(alloc, std.mem.asBytes(&i));
+                try writeIntLe(i64, out, alloc, i);
             }
         },
         .float_type => |f| {
             try out.append(alloc, 'g');
-            try out.appendSlice(alloc, std.mem.asBytes(&f));
+            try writeIntLe(u64, out, alloc, @bitCast(f));
         },
         .str_type => |s| {
+            if (s.len > std.math.maxInt(u32)) return error.OverflowError;
             try out.append(alloc, 'u');
-            const len: u32 = @truncate(s.len);
-            try out.appendSlice(alloc, std.mem.asBytes(&len));
+            try writeIntLe(u32, out, alloc, @intCast(s.len));
             try out.appendSlice(alloc, s);
         },
         .bytes_type => |b| {
+            if (b.len > std.math.maxInt(u32)) return error.OverflowError;
             try out.append(alloc, 's');
-            const len: u32 = @truncate(b.len);
-            try out.appendSlice(alloc, std.mem.asBytes(&len));
+            try writeIntLe(u32, out, alloc, @intCast(b.len));
             try out.appendSlice(alloc, b);
         },
         .list_type => |l| {
+            if (l.items.items.len > std.math.maxInt(u32)) return error.OverflowError;
             try out.append(alloc, '[');
-            const count: u32 = @truncate(l.items.items.len);
-            try out.appendSlice(alloc, std.mem.asBytes(&count));
+            try writeIntLe(u32, out, alloc, @intCast(l.items.items.len));
             for (l.items.items) |item| {
-                try writeMarshalVal(item, out, alloc);
+                try writeMarshalVal(item, out, alloc, depth + 1);
             }
         },
         .tuple_type => |t| {
+            if (t.items.len > std.math.maxInt(u32)) return error.OverflowError;
             try out.append(alloc, '(');
-            const count: u32 = @truncate(t.items.len);
-            try out.appendSlice(alloc, std.mem.asBytes(&count));
+            try writeIntLe(u32, out, alloc, @intCast(t.items.len));
             for (t.items) |item| {
-                try writeMarshalVal(item, out, alloc);
+                try writeMarshalVal(item, out, alloc, depth + 1);
             }
         },
         .dict_type => |dt| {
             try out.append(alloc, '{');
             var iter = dt.map.iterator();
             while (iter.next()) |entry| {
-                try writeMarshalVal(entry.value_ptr.key, out, alloc);
-                try writeMarshalVal(entry.value_ptr.value, out, alloc);
+                try writeMarshalVal(entry.value_ptr.key, out, alloc, depth + 1);
+                try writeMarshalVal(entry.value_ptr.value, out, alloc, depth + 1);
             }
             try out.append(alloc, '0'); // End of dict marker
         },
@@ -85,12 +93,13 @@ pub fn dumps(val_arg: anytype, version_arg: anytype) anyerror!Dynamic {
     var out = std.ArrayList(u8).empty;
     defer out.deinit(alloc);
 
-    try writeMarshalVal(d, &out, alloc);
+    try writeMarshalVal(d, &out, alloc, 0);
     return Dynamic{ .value = .{ .bytes_type = try out.toOwnedSlice(alloc) } };
 }
 
-fn readMarshalVal(src: []const u8, idx: *usize, alloc: std.mem.Allocator) !Dynamic {
-    if (idx.* >= src.len) return Dynamic.initNone();
+fn readMarshalVal(src: []const u8, idx: *usize, alloc: std.mem.Allocator, depth: usize) !Dynamic {
+    if (depth >= MAX_MARSHAL_DEPTH) return error.MarshalError;
+    if (idx.* >= src.len) return error.MarshalError;
     const tag = src[idx.*];
     idx.* += 1;
 
@@ -99,76 +108,88 @@ fn readMarshalVal(src: []const u8, idx: *usize, alloc: std.mem.Allocator) !Dynam
         'T' => return Dynamic.initBool(true),
         'F' => return Dynamic.initBool(false),
         'i' => {
-            if (idx.* + 4 > src.len) return error.MarshalError;
+            if (src.len - idx.* < 4) return error.MarshalError;
             const val = std.mem.readInt(i32, src[idx.*..][0..4], .little);
             idx.* += 4;
             return Dynamic.initInt(val);
         },
         'I' => {
-            if (idx.* + 8 > src.len) return error.MarshalError;
+            if (src.len - idx.* < 8) return error.MarshalError;
             const val = std.mem.readInt(i64, src[idx.*..][0..8], .little);
             idx.* += 8;
             return Dynamic.initInt(val);
         },
         'g' => {
-            if (idx.* + 8 > src.len) return error.MarshalError;
+            if (src.len - idx.* < 8) return error.MarshalError;
             const val: f64 = @bitCast(std.mem.readInt(u64, src[idx.*..][0..8], .little));
             idx.* += 8;
             return Dynamic.initFloat(val);
         },
         'u' => {
-            if (idx.* + 4 > src.len) return error.MarshalError;
-            const len = std.mem.readInt(u32, src[idx.*..][0..4], .little);
+            if (src.len - idx.* < 4) return error.MarshalError;
+            const len_u32 = std.mem.readInt(u32, src[idx.*..][0..4], .little);
             idx.* += 4;
-            if (idx.* + len > src.len) return error.MarshalError;
+            const len = std.math.cast(usize, len_u32) orelse return error.MarshalError;
+            if (len > src.len - idx.*) return error.MarshalError;
             const s = src[idx.* .. idx.* + len];
             idx.* += len;
             return Dynamic.initStr(try alloc.dupe(u8, s));
         },
         's' => {
-            if (idx.* + 4 > src.len) return error.MarshalError;
-            const len = std.mem.readInt(u32, src[idx.*..][0..4], .little);
+            if (src.len - idx.* < 4) return error.MarshalError;
+            const len_u32 = std.mem.readInt(u32, src[idx.*..][0..4], .little);
             idx.* += 4;
-            if (idx.* + len > src.len) return error.MarshalError;
+            const len = std.math.cast(usize, len_u32) orelse return error.MarshalError;
+            if (len > src.len - idx.*) return error.MarshalError;
             const b = src[idx.* .. idx.* + len];
             idx.* += len;
             return Dynamic{ .value = .{ .bytes_type = try alloc.dupe(u8, b) } };
         },
         '[' => {
-            if (idx.* + 4 > src.len) return error.MarshalError;
-            const count = std.mem.readInt(u32, src[idx.*..][0..4], .little);
+            if (src.len - idx.* < 4) return error.MarshalError;
+            const count_u32 = std.mem.readInt(u32, src[idx.*..][0..4], .little);
             idx.* += 4;
+            const count = std.math.cast(usize, count_u32) orelse return error.MarshalError;
+            if (count > src.len - idx.*) return error.MarshalError;
             var list = std.ArrayList(Dynamic).empty;
+            errdefer list.deinit(alloc);
             try list.ensureTotalCapacity(alloc, count);
-            var i: u32 = 0;
+            var i: usize = 0;
             while (i < count) : (i += 1) {
-                const elem = try readMarshalVal(src, idx, alloc);
+                const elem = try readMarshalVal(src, idx, alloc, depth + 1);
                 try list.append(alloc, elem);
             }
             return Dynamic.initList(list);
         },
         '(' => {
-            if (idx.* + 4 > src.len) return error.MarshalError;
-            const count = std.mem.readInt(u32, src[idx.*..][0..4], .little);
+            if (src.len - idx.* < 4) return error.MarshalError;
+            const count_u32 = std.mem.readInt(u32, src[idx.*..][0..4], .little);
             idx.* += 4;
+            const count = std.math.cast(usize, count_u32) orelse return error.MarshalError;
+            if (count > src.len - idx.*) return error.MarshalError;
             const items = try alloc.alloc(Dynamic, count);
-            var i: u32 = 0;
+            errdefer alloc.free(items);
+            var i: usize = 0;
             while (i < count) : (i += 1) {
-                items[i] = try readMarshalVal(src, idx, alloc);
+                items[i] = try readMarshalVal(src, idx, alloc, depth + 1);
             }
             return Dynamic{ .value = .{ .tuple_type = .{ .items = items, .allocator = alloc } } };
         },
         '{' => {
             var dict = Dynamic.initDict(alloc);
-            while (idx.* < src.len and src[idx.*] != '0') {
-                const k = try readMarshalVal(src, idx, alloc);
-                const v = try readMarshalVal(src, idx, alloc);
+            while (true) {
+                if (idx.* >= src.len) return error.MarshalError;
+                if (src[idx.*] == '0') {
+                    idx.* += 1;
+                    break;
+                }
+                const k = try readMarshalVal(src, idx, alloc, depth + 1);
+                const v = try readMarshalVal(src, idx, alloc, depth + 1);
                 _ = try dict.setDynamicItem(k, v);
             }
-            if (idx.* < src.len and src[idx.*] == '0') idx.* += 1;
             return dict;
         },
-        else => return Dynamic.initNone(),
+        else => return error.MarshalError,
     }
 }
 
@@ -176,7 +197,7 @@ pub fn loads(bytes_arg: anytype) anyerror!Dynamic {
     const src = toSlice(Dynamic.fromAny(bytes_arg));
     const alloc = std.heap.c_allocator;
     var idx: usize = 0;
-    return readMarshalVal(src, &idx, alloc);
+    return readMarshalVal(src, &idx, alloc, 0);
 }
 
 pub fn dump(val_arg: anytype, file_arg: anytype, version_arg: anytype) anyerror!void {

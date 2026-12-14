@@ -32,7 +32,7 @@ fn getUtilDict() Dynamic {
     d.setSubscript(Dynamic.initStr("spec_from_file_location"), Dynamic{ .value = .{ .func_type_slice = fn_find_spec } });
     d.setSubscript(Dynamic.initStr("module_from_spec"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            if (a.len == 0) return Dynamic.initNone();
+            if (a.len == 0 or a[0].value != .dict_type) return Dynamic.initNone();
             const nm = a[0].value.dict_type.get(Dynamic.initStr("name")) orelse Dynamic.initStr("module");
             var mod = Dynamic.initDict(std.heap.c_allocator);
             mod.setSubscript(Dynamic.initStr("__name__"), nm);
@@ -74,8 +74,8 @@ pub fn reload(module_arg: anytype) Dynamic {
 pub fn invalidate_caches() void {}
 
 pub fn builtin_getattr(attr: []const u8) Dynamic {
-    if (std.mem.eql(u8, attr, "import_module")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return import_module(a[0], if (a.len > 1) a[1] else Dynamic.initNone()); } }.f } };
-    if (std.mem.eql(u8, attr, "reload")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { return reload(a[0]); } }.f } };
+    if (std.mem.eql(u8, attr, "import_module")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return import_module(a[0], if (a.len > 1) a[1] else Dynamic.initNone()); } }.f } };
+    if (std.mem.eql(u8, attr, "reload")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, a: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { if (a.len == 0) return error.TypeError; return reload(a[0]); } }.f } };
     if (std.mem.eql(u8, attr, "invalidate_caches")) return Dynamic{ .value = .{ .func_type_slice = struct { fn f(_: std.mem.Allocator, _: []const Dynamic, _: ?Dynamic) anyerror!Dynamic { invalidate_caches(); return Dynamic.initNone(); } }.f } };
     if (std.mem.eql(u8, attr, "util")) return getUtilDict();
     return Dynamic.initNone();

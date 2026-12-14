@@ -4,21 +4,31 @@ const Dynamic = dynamic.Dynamic;
 const gpu_types = @import("datatype/gpu_types.zig");
 const GpuBuffer = gpu_types.GpuBuffer;
 const spmd = @import("gpu_spmd.zig");
+const sync = @import("gpu_sync.zig");
 
 // ============================================================================
 // Numba-Style Block Shared Memory Scratchpad & Intra-Warp Shuffles
 // ============================================================================
 
-// Static cache aligned to 64 bytes (L1 cache line size) for zero-malloc block scratchpad
-var shared_scratchpad: [65536]f32 align(64) = [_]f32{0.0} ** 65536;
+// Static cache aligned to cache line for zero-malloc block scratchpad
+var shared_scratchpad: [65536]f32 align(std.atomic.cache_line) = @splat(0.0);
 var shared_alloc_offset: usize = 0;
+var shared_mtx: sync.FutexMutex = .{};
 
 pub fn shared_array(size_dyn: Dynamic) anyerror!Dynamic {
     const s: usize = if (size_dyn.value == .i64_type) @intCast(@max(1, size_dyn.value.i64_type)) else 256;
-    if (shared_alloc_offset + s <= shared_scratchpad.len) {
-        const slice = shared_scratchpad[shared_alloc_offset .. shared_alloc_offset + s];
-        shared_alloc_offset += s;
-        // Wrap as GpuBuffer with static memory
+    shared_mtx.lock();
+    const slice_opt: ?[]f32 = blk: {
+        defer shared_mtx.unlock();
+        const end = std.math.add(usize, shared_alloc_offset, s) catch break :blk null;
+        if (end <= shared_scratchpad.len) {
+            const sl = shared_scratchpad[shared_alloc_offset..end];
+            shared_alloc_offset = end;
+            break :blk sl;
+        }
+        break :blk null;
+    };
+    if (slice_opt) |slice| {
         const buf = try std.heap.c_allocator.create(GpuBuffer);
         buf.* = GpuBuffer{
             .allocator = std.heap.c_allocator,
@@ -40,6 +50,8 @@ pub fn shared_array(size_dyn: Dynamic) anyerror!Dynamic {
 }
 
 pub fn reset_shared_memory() void {
+    shared_mtx.lock();
+    defer shared_mtx.unlock();
     shared_alloc_offset = 0;
 }
 

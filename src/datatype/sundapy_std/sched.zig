@@ -8,12 +8,27 @@ pub fn default_time() f64 {
 }
 
 pub fn default_delay(delay_sec: f64) void {
-    if (delay_sec <= 0.0) return;
-    const sec: i64 = @intFromFloat(delay_sec);
-    const nsec: i64 = @intFromFloat((delay_sec - @as(f64, @floatFromInt(sec))) * 1e9);
-    const req = std.os.linux.timespec{ .sec = sec, .nsec = nsec };
+    if (std.math.isNan(delay_sec) or delay_sec <= 0.0) return;
+    const clamped = @min(delay_sec, 315_360_000.0);
+    const sec_i: i64 = @intFromFloat(clamped);
+    const rem_f = @max(0.0, (clamped - @as(f64, @floatFromInt(sec_i))) * 1e9);
+    const nsec_i: i64 = @min(@as(i64, 999_999_999), @as(i64, @intFromFloat(rem_f)));
+    const max_sec = std.math.maxInt(@FieldType(std.os.linux.timespec, "sec"));
+    var req = std.os.linux.timespec{
+        .sec = @intCast(@min(sec_i, max_sec)),
+        .nsec = @intCast(nsec_i),
+    };
     var rem = std.os.linux.timespec{ .sec = 0, .nsec = 0 };
-    _ = std.os.linux.nanosleep(&req, &rem);
+    while (true) {
+        const rc = std.os.linux.nanosleep(&req, &rem);
+        const s_rc: isize = @bitCast(rc);
+        if (s_rc >= 0) break;
+        if (-s_rc == 4) {
+            req = rem;
+            continue;
+        }
+        break;
+    }
 }
 
 pub const Event = struct {
@@ -88,6 +103,7 @@ pub const Scheduler = struct {
     }
 
     pub fn enterabs(self: *Scheduler, time_val: f64, priority_val: i64, action: Dynamic, argument: Dynamic, kwargs: ?Dynamic) !*Event {
+        if (std.math.isNan(time_val)) return error.ValueError;
         self.seq_counter += 1;
         const ev = try self.alloc.create(Event);
         ev.* = .{
@@ -99,20 +115,25 @@ pub const Scheduler = struct {
             .sequence = self.seq_counter,
             .canceled = false,
         };
+        errdefer self.alloc.destroy(ev);
         try self.insertSorted(ev);
         return ev;
     }
 
     pub fn enter(self: *Scheduler, delay_val: f64, priority_val: i64, action: Dynamic, argument: Dynamic, kwargs: ?Dynamic) !*Event {
-        const target_time = self.getTime() + delay_val;
-        return self.enterabs(target_time, priority_val, action, argument, kwargs);
+        if (std.math.isNan(delay_val)) return error.ValueError;
+        return self.enterabs(self.getTime() + delay_val, priority_val, action, argument, kwargs);
     }
 
     pub fn cancel(self: *Scheduler, ev: *Event) !void {
+        return self.cancelBySeq(ev.sequence);
+    }
+
+    pub fn cancelBySeq(self: *Scheduler, seq: usize) !void {
         for (self.events.items, 0..) |item, i| {
-            if (item == ev) {
+            if (item.sequence == seq) {
                 _ = self.events.orderedRemove(i);
-                ev.canceled = true;
+                self.alloc.destroy(item);
                 return;
             }
         }
@@ -132,14 +153,19 @@ pub const Scheduler = struct {
                 self.delay(ev.time - now);
             } else {
                 _ = self.events.orderedRemove(0);
-                if (!ev.canceled) {
+                const action = ev.action;
+                const argument = ev.argument;
+                const kwargs = ev.kwargs;
+                const canceled = ev.canceled;
+                self.alloc.destroy(ev);
+                if (!canceled) {
                     var args_slice: []const Dynamic = &.{};
-                    if (ev.argument.value == .tuple_type) {
-                        args_slice = ev.argument.value.tuple_type.items;
-                    } else if (ev.argument.value == .list_type) {
-                        args_slice = ev.argument.value.list_type.items.items;
+                    if (argument.value == .tuple_type) {
+                        args_slice = argument.value.tuple_type.items;
+                    } else if (argument.value == .list_type) {
+                        args_slice = argument.value.list_type.items.items;
                     }
-                    _ = ev.action.builtin_call(self.alloc, args_slice, ev.kwargs) catch {};
+                    _ = action.builtin_call(self.alloc, args_slice, kwargs) catch {};
                 }
             }
         }
@@ -150,74 +176,53 @@ pub const Scheduler = struct {
         for (self.events.items) |ev| {
             list.append(self.alloc, ev.toDynamic(self.alloc)) catch {};
         }
-        return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+        return Dynamic.initList(list);
     }
 };
 
-var last_scheduler: ?*Scheduler = null;
-
-fn hasSelf(args: []const Dynamic) bool {
+fn resolveSched(args: []const Dynamic) ?*Scheduler {
     if (args.len > 0 and args[0].value == .dict_type) {
         if (args[0].dictGet(Dynamic.initStr("_ptr")) catch null) |p| {
-            return p.value == .py_obj_type and p.value.py_obj_type != null;
+            if (p.value == .py_obj_type and p.value.py_obj_type != null) {
+                return @ptrCast(@alignCast(p.value.py_obj_type));
+            }
         }
     }
-    return false;
-}
-
-fn resolveSched(args: []const Dynamic) ?*Scheduler {
-    if (hasSelf(args)) {
-        const p = args[0].dictGet(Dynamic.initStr("_ptr")) catch null;
-        if (p != null and p.?.value == .py_obj_type and p.?.value.py_obj_type != null) {
-            return @ptrCast(@alignCast(p.?.value.py_obj_type));
-        }
-    }
-    return last_scheduler;
+    return null;
 }
 
 fn dyn_sched_enterabs(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) anyerror!Dynamic {
     _ = kwargs;
     const s = resolveSched(args) orelse return error.ValueError;
-    const offset: usize = if (hasSelf(args)) 1 else 0;
-    const time_val = if (args.len > offset) args[offset].toFloat() else 0.0;
-    const prio_val = if (args.len > offset + 1) args[offset + 1].toInt() else 0;
-    const action = if (args.len > offset + 2) args[offset + 2] else Dynamic.initNone();
-    const argument = if (args.len > offset + 3) args[offset + 3] else Dynamic.initTuple(alloc, &.{});
-    const kw = if (args.len > offset + 4) args[offset + 4] else null;
+    const time_val = if (args.len > 1) args[1].toFloat() else 0.0;
+    const prio_val = if (args.len > 2) args[2].toInt() else 0;
+    const action = if (args.len > 3) args[3] else Dynamic.initNone();
+    const argument = if (args.len > 4) args[4] else Dynamic.initTuple(alloc, &.{});
+    const kw = if (args.len > 5) args[5] else null;
     const ev = try s.enterabs(time_val, prio_val, action, argument, kw);
-    var d = ev.toDynamic(alloc);
-    _ = try d.dictSet(Dynamic.initStr("_ev_ptr"), Dynamic.initObject(ev));
-    return d;
+    return ev.toDynamic(alloc);
 }
 
 fn dyn_sched_enter(alloc: std.mem.Allocator, args: []const Dynamic, kwargs: ?Dynamic) anyerror!Dynamic {
     _ = kwargs;
     const s = resolveSched(args) orelse return error.ValueError;
-    const offset: usize = if (hasSelf(args)) 1 else 0;
-    const delay_val = if (args.len > offset) args[offset].toFloat() else 0.0;
-    const prio_val = if (args.len > offset + 1) args[offset + 1].toInt() else 0;
-    const action = if (args.len > offset + 2) args[offset + 2] else Dynamic.initNone();
-    const argument = if (args.len > offset + 3) args[offset + 3] else Dynamic.initTuple(alloc, &.{});
-    const kw = if (args.len > offset + 4) args[offset + 4] else null;
+    const delay_val = if (args.len > 1) args[1].toFloat() else 0.0;
+    const prio_val = if (args.len > 2) args[2].toInt() else 0;
+    const action = if (args.len > 3) args[3] else Dynamic.initNone();
+    const argument = if (args.len > 4) args[4] else Dynamic.initTuple(alloc, &.{});
+    const kw = if (args.len > 5) args[5] else null;
     const ev = try s.enter(delay_val, prio_val, action, argument, kw);
-    var d = ev.toDynamic(alloc);
-    _ = try d.dictSet(Dynamic.initStr("_ev_ptr"), Dynamic.initObject(ev));
-    return d;
+    return ev.toDynamic(alloc);
 }
 
 fn dyn_sched_cancel(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
     const s = resolveSched(args) orelse return error.ValueError;
-    const offset: usize = if (hasSelf(args)) 1 else 0;
-    if (args.len > offset) {
-        const ev_dyn = args[offset];
-        if (ev_dyn.value == .dict_type) {
-            if (ev_dyn.dictGet(Dynamic.initStr("_ev_ptr")) catch null) |p| {
-                if (p.value == .py_obj_type and p.value.py_obj_type != null) {
-                    const ev: *Event = @ptrCast(@alignCast(p.value.py_obj_type));
-                    try s.cancel(ev);
-                    return Dynamic.initNone();
-                }
-            }
+    if (args.len > 1 and args[1].value == .dict_type) {
+        if (args[1].dictGet(Dynamic.initStr("sequence")) catch null) |seq_d| {
+            const seq_i = seq_d.toInt();
+            if (seq_i < 0 or seq_i > std.math.maxInt(usize)) return error.ValueError;
+            try s.cancelBySeq(@intCast(seq_i));
+            return Dynamic.initNone();
         }
     }
     return error.ValueError;
@@ -230,8 +235,7 @@ fn dyn_sched_empty(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) any
 
 fn dyn_sched_run(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
     const s = resolveSched(args) orelse return error.ValueError;
-    const offset: usize = if (hasSelf(args)) 1 else 0;
-    const blocking = if (args.len > offset) args[offset].toBool() else true;
+    const blocking = if (args.len > 1) args[1].toBool() else true;
     try s.run(blocking);
     return Dynamic.initNone();
 }
@@ -246,11 +250,11 @@ pub fn scheduler(timefunc: anytype, delayfunc: anytype) Dynamic {
     const tf_d = Dynamic.fromAny(timefunc);
     const df_d = Dynamic.fromAny(delayfunc);
 
-    const s = alloc.create(Scheduler) catch unreachable;
+    const s = alloc.create(Scheduler) catch return Dynamic.initNone();
     s.* = Scheduler.init(alloc, if (tf_d.value == .none_type) null else tf_d, if (df_d.value == .none_type) null else df_d);
-    last_scheduler = s;
 
     var d = Dynamic.initDict(alloc);
+    _ = d.dictSet(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true)) catch {};
     _ = d.dictSet(Dynamic.initStr("enterabs"), Dynamic{ .value = .{ .func_type_slice = dyn_sched_enterabs } }) catch {};
     _ = d.dictSet(Dynamic.initStr("enter"), Dynamic{ .value = .{ .func_type_slice = dyn_sched_enter } }) catch {};
     _ = d.dictSet(Dynamic.initStr("cancel"), Dynamic{ .value = .{ .func_type_slice = dyn_sched_cancel } }) catch {};

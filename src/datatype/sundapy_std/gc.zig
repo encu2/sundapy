@@ -1,5 +1,6 @@
 const std = @import("std");
 const Dynamic = @import("datatype/dynamic.zig").Dynamic;
+const arena_rt = @import("datatype/arena.zig");
 
 pub var gc_enabled: bool = true;
 
@@ -8,13 +9,11 @@ pub fn disable() void { gc_enabled = false; }
 pub fn isenabled() bool { return gc_enabled; }
 pub fn collect() i64 { return 0; }
 pub fn get_count() Dynamic {
-    const alloc = std.heap.c_allocator;
-    return Dynamic.initTuple(alloc, &[_]Dynamic{ Dynamic.initInt(0), Dynamic.initInt(0), Dynamic.initInt(0) });
+    return Dynamic.initTuple(arena_rt.alloc, &[_]Dynamic{ Dynamic.initInt(0), Dynamic.initInt(0), Dynamic.initInt(0) });
 }
 
 pub fn get_threshold() Dynamic {
-    const alloc = std.heap.c_allocator;
-    return Dynamic.initTuple(alloc, &[_]Dynamic{ Dynamic.initInt(700), Dynamic.initInt(10), Dynamic.initInt(10) });
+    return Dynamic.initTuple(arena_rt.alloc, &[_]Dynamic{ Dynamic.initInt(700), Dynamic.initInt(10), Dynamic.initInt(10) });
 }
 
 fn set_threshold_fn(t0: anytype, t1: anytype, t2: anytype) void {

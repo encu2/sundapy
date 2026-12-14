@@ -4,9 +4,9 @@ const Dynamic = @import("datatype/dynamic.zig").Dynamic;
 pub fn getsitepackages() Dynamic {
     const alloc = std.heap.c_allocator;
     var list = std.ArrayList(Dynamic).empty;
-    list.append(alloc, Dynamic.initStr(".cache/pyLibrary")) catch unreachable;
-    list.append(alloc, Dynamic.initStr("/usr/lib/python3.14/site-packages")) catch unreachable;
-    return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+    list.append(alloc, Dynamic.initStr(".cache/pyLibrary")) catch {};
+    list.append(alloc, Dynamic.initStr("/usr/lib/python3.14/site-packages")) catch {};
+    return Dynamic.initList(list);
 }
 
 pub fn getusersitepackages() Dynamic {

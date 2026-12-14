@@ -15,6 +15,11 @@ const gateway = @import("gpu_gateway.zig");
 const pool = @import("gpu_pool.zig");
 const gpu_types = @import("datatype/gpu_types.zig");
 const graph = @import("gpu_graph.zig");
+const multi = @import("gpu_multi.zig");
+const collectives = @import("gpu_collectives.zig");
+const vk_compute = @import("gpu_vulkan_compute.zig");
+const tier = @import("gpu_tier.zig");
+const kernel_cc = @import("gpu_kernel_cc.zig");
 
 // ============================================================================
 // Extra GPU Subsystem Dynamic Dispatch Table
@@ -81,7 +86,16 @@ fn copy_slice(_: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror
     return error.CopyFailed;
 }
 
+pub fn free_buf(buf_dyn: Dynamic) anyerror!Dynamic {
+    if (buf_dyn.value == .gpu_buffer_type) {
+        const buf: *gpu_types.GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
+        buf.deinit();
+    }
+    return Dynamic.initNone();
+}
+
 pub fn lookup(attr: []const u8) ?Dynamic {
+    if (std.mem.eql(u8, attr, "free")) return dynamic.toDynamicFunc(free_buf);
     // Hardware Lock-Free Atomics
     if (std.mem.eql(u8, attr, "atomic_add")) return dynamic.toDynamicFunc(atomic.atomic_add);
     if (std.mem.eql(u8, attr, "atomic_sub")) return dynamic.toDynamicFunc(atomic.atomic_sub);
@@ -166,9 +180,33 @@ pub fn lookup(attr: []const u8) ?Dynamic {
     if (std.mem.eql(u8, attr, "arena_defragment")) return dynamic.toDynamicFunc(arena.arena_defragment);
     if (std.mem.eql(u8, attr, "arena_sparse_alloc")) return dynamic.toDynamicFunc(arena.arena_sparse_alloc);
 
-    // Interop Gateway & Sparse Page Mapping
+    // Interop Gateway, Sparse Page Mapping & PEP 688/3118 Zero-Copy Buffer Handoff
     if (std.mem.eql(u8, attr, "sparse_page_map")) return dynamic.toDynamicFunc(gateway.sparse_page_map);
     if (std.mem.eql(u8, attr, "commit_virtual_range")) return dynamic.toDynamicFunc(gateway.commit_virtual_range);
+    if (std.mem.eql(u8, attr, "as_buffer_view")) return dynamic.toDynamicFunc(gateway.as_buffer_view);
+    if (std.mem.eql(u8, attr, "release_buffer_view")) return dynamic.toDynamicFunc(gateway.release_buffer_view);
+    if (std.mem.eql(u8, attr, "from_buffer")) return dynamic.toDynamicFunc(gateway.from_buffer);
+
+    // Tahap 5: Multi-GPU, Async Streams, P2P, Collectives, Vulkan Compute, Tiering, Kernel CC
+    if (std.mem.eql(u8, attr, "set_device")) return dynamic.toDynamicFunc(multi.set_device);
+    if (std.mem.eql(u8, attr, "get_current_device")) return dynamic.toDynamicFunc(multi.get_current_device);
+    if (std.mem.eql(u8, attr, "create_stream")) return dynamic.toDynamicFunc(multi.create_stream);
+    if (std.mem.eql(u8, attr, "sync_stream")) return dynamic.toDynamicFunc(multi.sync_stream);
+    if (std.mem.eql(u8, attr, "can_access_peer")) return dynamic.toDynamicFunc(multi.can_access_peer);
+    if (std.mem.eql(u8, attr, "multi_gpu_info")) return dynamic.toDynamicFunc(multi.multi_gpu_info);
+    if (std.mem.eql(u8, attr, "comm_backend")) return dynamic.toDynamicFunc(collectives.comm_backend);
+    if (std.mem.eql(u8, attr, "comm_world_size")) return dynamic.toDynamicFunc(collectives.comm_world_size);
+    if (std.mem.eql(u8, attr, "comm_rank")) return dynamic.toDynamicFunc(collectives.comm_rank);
+    if (std.mem.eql(u8, attr, "all_reduce")) return dynamic.toDynamicFunc(collectives.all_reduce);
+    if (std.mem.eql(u8, attr, "broadcast")) return dynamic.toDynamicFunc(collectives.broadcast);
+    if (std.mem.eql(u8, attr, "barrier")) return dynamic.toDynamicFunc(collectives.barrier);
+    if (std.mem.eql(u8, attr, "vulkan_compute_init")) return dynamic.toDynamicFunc(vk_compute.vulkan_compute_init);
+    if (std.mem.eql(u8, attr, "vulkan_dispatch_builtin")) return dynamic.toDynamicFunc(vk_compute.vulkan_dispatch_builtin);
+    if (std.mem.eql(u8, attr, "get_gpu_tier")) return dynamic.toDynamicFunc(tier.get_gpu_tier);
+    if (std.mem.eql(u8, attr, "set_power_profile")) return dynamic.toDynamicFunc(tier.set_power_profile);
+    if (std.mem.eql(u8, attr, "get_tier_profile")) return dynamic.toDynamicFunc(tier.get_tier_profile);
+    if (std.mem.eql(u8, attr, "is_unified_memory")) return dynamic.toDynamicFunc(tier.is_unified_memory);
+    if (std.mem.eql(u8, attr, "compile_kernel")) return dynamic.toDynamicFunc(kernel_cc.compile_kernel);
 
     // High-Throughput Worker Pool
     if (std.mem.eql(u8, attr, "pool_stats")) return dynamic.toDynamicFunc(pool.pool_stats);

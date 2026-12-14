@@ -42,14 +42,21 @@ pub fn ffiGetAttribute(ptr: *anyopaque, attr: []const u8) Dynamic {
             // Direct symbol lookup on library object: lib.symbol_name
             const sym = handle.getSymbol(attr) catch return Dynamic.initNone();
             const bf = alloc.create(binding.BoundFunction) catch return Dynamic.initNone();
-            const argtypes = alloc.alloc(u8, 0) catch return Dynamic.initNone();
+            const argtypes = alloc.alloc(u8, 0) catch {
+                alloc.destroy(bf);
+                return Dynamic.initNone();
+            };
             bf.* = .{
                 .fn_ptr = sym,
                 .name = attr,
                 .restype = types.TYPE_I64,
                 .argtypes = argtypes,
             };
-            const fn_obj = alloc.create(FfiObj) catch return Dynamic.initNone();
+            const fn_obj = alloc.create(FfiObj) catch {
+                alloc.free(argtypes);
+                alloc.destroy(bf);
+                return Dynamic.initNone();
+            };
             fn_obj.* = .{ .bound_fn = bf };
             return fn_obj.toDynamic();
         },
@@ -63,7 +70,7 @@ pub fn ffiGetAttribute(ptr: *anyopaque, attr: []const u8) Dynamic {
         },
         .struct_inst => |inst| {
             if (std.mem.eql(u8, attr, "_addr") or std.mem.eql(u8, attr, "_ptr")) {
-                return Dynamic.initInt(@as(i64, @bitCast(@intFromPtr(inst.data))));
+                return Dynamic.initInt(@intCast(@intFromPtr(inst.data)));
             } else if (std.mem.eql(u8, attr, "sizeof")) {
                 return Dynamic.initInt(@intCast(inst.desc.total_size));
             }
@@ -86,9 +93,11 @@ pub fn ffiCall(ptr: *anyopaque, alloc: std.mem.Allocator, args: []const Dynamic,
         },
         .struct_desc => |desc| {
             const raw_mem_buf = try alloc.alloc(u8, desc.total_size);
+            errdefer alloc.free(raw_mem_buf);
             @memset(raw_mem_buf, 0);
 
             const inst = try alloc.create(binding.FfiStructInstance);
+            errdefer alloc.destroy(inst);
             inst.* = .{
                 .desc = desc,
                 .data = raw_mem_buf.ptr,
@@ -113,10 +122,12 @@ pub fn ffiCall(ptr: *anyopaque, alloc: std.mem.Allocator, args: []const Dynamic,
                         if (args.len == 0) return Dynamic.initNone();
                         const sym_name = args[0].builtin_str(alloc).value.str_type;
                         const sym = try handle.getSymbol(sym_name);
-                        return Dynamic.initInt(@as(i64, @bitCast(@intFromPtr(sym))));
+                        return Dynamic.initInt(@intCast(@intFromPtr(sym)));
                     } else if (std.mem.eql(u8, meth.method_name, "call_raw")) {
                         if (args.len == 0) return Dynamic.initNone();
-                        const fn_ptr: *anyopaque = @ptrFromInt(@as(usize, @bitCast(args[0].asInt())));
+                        const addr: usize = @truncate(@as(u64, @bitCast(args[0].asInt())));
+                        if (addr == 0) return error.NullPointer;
+                        const fn_ptr: *anyopaque = @ptrFromInt(addr);
                         return dynlib.DynLibHandle.callRaw(fn_ptr, args[1..]);
                     } else if (std.mem.eql(u8, meth.method_name, "bind")) {
                         if (args.len < 1) return Dynamic.initNone();
@@ -125,6 +136,7 @@ pub fn ffiCall(ptr: *anyopaque, alloc: std.mem.Allocator, args: []const Dynamic,
 
                         const restype_id: u8 = if (args.len > 1) types.parseTypeId(args[1]) else types.TYPE_VOID;
                         var argtypes = std.ArrayList(u8).empty;
+                        errdefer argtypes.deinit(alloc);
                         if (args.len > 2) {
                             const at = args[2];
                             switch (at.value) {
@@ -144,12 +156,15 @@ pub fn ffiCall(ptr: *anyopaque, alloc: std.mem.Allocator, args: []const Dynamic,
                             }
                         }
 
+                        const arg_slice = try argtypes.toOwnedSlice(alloc);
+                        errdefer alloc.free(arg_slice);
                         const bf = try alloc.create(binding.BoundFunction);
+                        errdefer alloc.destroy(bf);
                         bf.* = .{
                             .fn_ptr = sym,
                             .name = sym_name,
                             .restype = restype_id,
-                            .argtypes = argtypes.items,
+                            .argtypes = arg_slice,
                         };
                         const fn_obj = try alloc.create(FfiObj);
                         fn_obj.* = .{ .bound_fn = bf };

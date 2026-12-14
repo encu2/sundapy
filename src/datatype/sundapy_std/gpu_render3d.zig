@@ -176,7 +176,9 @@ fn renderRowChunk(p: RowChunkPayload) void {
                 if (is_floor) {
                     const fx = @floor(hit_p.x * 1.5);
                     const fz = @floor(hit_p.z * 1.5);
-                    const check = @mod(@as(i32, @intFromFloat(fx)) + @as(i32, @intFromFloat(fz)), 2) == 0;
+                    const ix: i32 = if (std.math.isFinite(fx)) @intFromFloat(std.math.clamp(fx, -1e6, 1e6)) else 0;
+                    const iz: i32 = if (std.math.isFinite(fz)) @intFromFloat(std.math.clamp(fz, -1e6, 1e6)) else 0;
+                    const check = @mod(ix + iz, 2) == 0;
                     const base_c: f32 = if (check) 180.0 else 90.0;
                     const illum = (0.2 + 0.8 * diff * shadow);
                     col_r = base_c * illum;
@@ -203,14 +205,19 @@ fn renderRowChunk(p: RowChunkPayload) void {
 
             const pixel_idx = py * p.w + px;
             if (p.is_rgb3) {
-                const out_idx = pixel_idx * 3;
-                p.buf.data[out_idx] = col_r;
-                p.buf.data[out_idx + 1] = col_g;
-                p.buf.data[out_idx + 2] = col_b;
-            } else {
-                const ur: u32 = @min(255, @as(u32, @intFromFloat(col_r)));
-                const ug: u32 = @min(255, @as(u32, @intFromFloat(col_g)));
-                const ub: u32 = @min(255, @as(u32, @intFromFloat(col_b)));
+                const out_idx = pixel_idx *| 3;
+                if (out_idx +| 2 < p.buf.data.len) {
+                    p.buf.data[out_idx] = col_r;
+                    p.buf.data[out_idx + 1] = col_g;
+                    p.buf.data[out_idx + 2] = col_b;
+                }
+            } else if (pixel_idx < p.buf.data.len) {
+                const safe_r: f32 = if (std.math.isFinite(col_r)) @max(0.0, col_r) else 0.0;
+                const safe_g: f32 = if (std.math.isFinite(col_g)) @max(0.0, col_g) else 0.0;
+                const safe_b: f32 = if (std.math.isFinite(col_b)) @max(0.0, col_b) else 0.0;
+                const ur: u32 = @intFromFloat(@min(255.0, safe_r));
+                const ug: u32 = @intFromFloat(@min(255.0, safe_g));
+                const ub: u32 = @intFromFloat(@min(255.0, safe_b));
                 const packed_pixel: u32 = 0xFF000000 | (ur << 16) | (ug << 8) | ub;
                 p.buf.data[pixel_idx] = @floatFromInt(packed_pixel);
             }
@@ -275,11 +282,15 @@ pub fn render_3d_object(
     const right = forward.cross(world_up).normalize();
     const up = right.cross(forward).normalize();
 
-    const is_rgb3 = (buf.size >= w * h * 3);
+    if (w == 0 or h == 0) return Dynamic.initNone();
+    const wh = std.math.mul(usize, w, h) catch return error.Overflow;
+    const rgb3_len = std.math.mul(usize, wh, 3) catch std.math.maxInt(usize);
+    const is_rgb3 = (buf.data.len >= rgb3_len and buf.size >= rgb3_len);
 
     const global_pool = pool.getGlobalPool();
     const num_workers = global_pool.num_workers;
     const num_threads = @min(h, @max(1, num_workers));
+    if (num_threads == 0) return Dynamic.initNone();
 
     var payloads: [pool.MAX_WORKERS]RowChunkPayload = undefined;
     var funcs: [pool.MAX_WORKERS]pool.TaskFn = undefined;

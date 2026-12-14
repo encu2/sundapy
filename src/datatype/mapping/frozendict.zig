@@ -14,7 +14,7 @@ pub const FrozenDict = struct {
     pub fn init(allocator: std.mem.Allocator, keys: []const []const u8, values: []const Dynamic) !FrozenDict {
         const n_items = @min(keys.len, values.len);
         var entries = try allocator.alloc(FrozenEntry, n_items);
-        var h: u64 = 0x811c9dc5; // FNV/Wyhash accumulator
+        var h: u64 = @as(u64, @intCast(n_items)) *% 0x9e3779b97f4a7c15;
 
         for (0..n_items) |i| {
             const key_hash = std.hash.Wyhash.hash(0, keys[i]);
@@ -23,14 +23,20 @@ pub const FrozenDict = struct {
                 .key = keys[i],
                 .val = values[i],
             };
-            h ^= key_hash;
-            h = h *% 0x1000193;
+            // Commutative mix so hash(dict) is independent of key insertion order.
+            const mixed = (key_hash *% 0xbf58476d1ce4e5b9) ^ std.math.rotl(u64, key_hash, 31);
+            h +%= mixed;
         }
 
         return FrozenDict{
             .entries = entries,
             .cached_hash = h,
         };
+    }
+
+    pub fn deinit(self: *FrozenDict, allocator: std.mem.Allocator) void {
+        allocator.free(self.entries);
+        self.entries = &.{};
     }
 
     pub fn get(self: FrozenDict, key: []const u8) ?Dynamic {

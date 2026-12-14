@@ -1,6 +1,8 @@
 const std = @import("std");
 const Dynamic = @import("datatype/dynamic.zig").Dynamic;
 
+const EINTR: isize = 4;
+
 fn toSlice(d: Dynamic) []const u8 {
     return switch (d.value) {
         .str_type => |s| s,
@@ -9,198 +11,192 @@ fn toSlice(d: Dynamic) []const u8 {
     };
 }
 
-fn imapSendRecv(fd: i32, tag: []const u8, cmd: []const u8, al: std.mem.Allocator) Dynamic {
+fn hasCtrlOrNul(s: []const u8) bool {
+    for (s) |c| {
+        if (c == '\r' or c == '\n' or c == 0) return true;
+    }
+    return false;
+}
+
+fn sendAll(fd: i32, data: []const u8) !void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = std.os.linux.sendto(fd, data[off..].ptr, data.len - off, std.os.linux.MSG.NOSIGNAL, null, 0);
+        const n: isize = @bitCast(rc);
+        if (n < 0) {
+            if (-n == EINTR) continue;
+            return error.ConnectionError;
+        }
+        if (n == 0) return error.ConnectionError;
+        off += @intCast(n);
+    }
+}
+
+fn recvLine(fd: i32, al: std.mem.Allocator) ![]const u8 {
+    var in_buf: [4096]u8 = undefined;
+    while (true) {
+        const rcv = std.os.linux.recvfrom(fd, &in_buf, in_buf.len, 0, null, null);
+        const rlen: isize = @bitCast(rcv);
+        if (rlen < 0) {
+            if (-rlen == EINTR) continue;
+            return error.ConnectionError;
+        }
+        return try al.dupe(u8, in_buf[0..@intCast(rlen)]);
+    }
+}
+
+fn imapSendRecv(fd: i32, tag: []const u8, cmd: []const u8, al: std.mem.Allocator) !Dynamic {
+    if (hasCtrlOrNul(tag) or hasCtrlOrNul(cmd)) return error.ValueError;
     if (fd < 0) {
         var l = Dynamic.initList(.empty);
-        _ = l.value.list_type.items.append(al, Dynamic.initStr("SIMULATED")) catch {};
-        const pair = [_]Dynamic{ Dynamic.initStr("OK"), l };
-        return Dynamic.initTuple(al, &pair);
+        try l.value.list_type.items.append(al, Dynamic.initStr("SIMULATED"));
+        return Dynamic.initTuple(al, &[_]Dynamic{ Dynamic.initStr("OK"), l });
     }
-    var buf: [512]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, "{s} {s}\r\n", .{ tag, cmd }) catch return Dynamic.initNone();
-    _ = std.os.linux.sendto(fd, s.ptr, s.len, 0, null, 0);
-
-    var in_buf: [4096]u8 = undefined;
-    const rcv = std.os.linux.recvfrom(fd, &in_buf, in_buf.len, 0, null, null);
-    const rlen: isize = @bitCast(rcv);
+    const s = try std.fmt.allocPrint(al, "{s} {s}\r\n", .{ tag, cmd });
+    defer al.free(s);
+    try sendAll(fd, s);
     var l = Dynamic.initList(.empty);
-    if (rlen > 0) {
-        const raw = al.dupe(u8, in_buf[0..@as(usize, @intCast(rlen))]) catch "";
-        _ = l.value.list_type.items.append(al, Dynamic.initStr(raw)) catch {};
-    }
-    const pair = [_]Dynamic{ Dynamic.initStr("OK"), l };
-    return Dynamic.initTuple(al, &pair);
+    const raw = try recvLine(fd, al);
+    if (raw.len > 0) try l.value.list_type.items.append(al, Dynamic.initStr(raw));
+    return Dynamic.initTuple(al, &[_]Dynamic{ Dynamic.initStr("OK"), l });
+}
+
+fn getSockFd(d: Dynamic) !i32 {
+    const fd_v = d.getSubscript(Dynamic.initStr("sock_fd"));
+    if (fd_v.value != .i64_type) return -1;
+    const v = fd_v.value.i64_type;
+    if (v < -1 or v > std.math.maxInt(i32)) return error.EBADF;
+    return @intCast(v);
 }
 
 pub fn IMAP4(host_arg: Dynamic, port_arg: Dynamic) anyerror!Dynamic {
     const alloc = std.heap.c_allocator;
     var d = Dynamic.initDict(alloc);
-
+    _ = d.setSubscript(Dynamic.initStr("__bind_methods__"), Dynamic.initBool(true));
     _ = d.setSubscript(Dynamic.initStr("host"), host_arg);
     _ = d.setSubscript(Dynamic.initStr("port"), if (port_arg.value == .i64_type) port_arg else Dynamic.initInt(143));
     _ = d.setSubscript(Dynamic.initStr("sock_fd"), Dynamic.initInt(-1));
     _ = d.setSubscript(Dynamic.initStr("tag_seq"), Dynamic.initInt(1));
 
-    // login(user, password)
-    const login_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("login"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            if (args.len < 3) {
-                const l = Dynamic.initList(.empty);
-                const p = [_]Dynamic{ Dynamic.initStr("OK"), l };
-                return Dynamic.initTuple(al, &p);
-            }
-            var self_dict = args[0];
+            if (args.len < 3) return Dynamic.initTuple(al, &[_]Dynamic{ Dynamic.initStr("OK"), Dynamic.initList(.empty) });
             const u = toSlice(args[1]);
             const p = toSlice(args[2]);
-            const fd_v = self_dict.getSubscript(Dynamic.initStr("sock_fd"));
-            const fd: i32 = if (fd_v.value == .i64_type) @intCast(fd_v.value.i64_type) else -1;
-
-            var cbuf: [256]u8 = undefined;
-            const cmd = std.fmt.bufPrint(&cbuf, "LOGIN {s} {s}", .{ u, p }) catch "LOGIN";
-            return imapSendRecv(fd, "A001", cmd, al);
+            if (hasCtrlOrNul(u) or hasCtrlOrNul(p)) return error.ValueError;
+            const cmd = try std.fmt.allocPrint(al, "LOGIN \"{s}\" \"{s}\"", .{ u, p });
+            defer al.free(cmd);
+            return imapSendRecv(try getSockFd(args[0]), "A001", cmd, al);
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("login"), login_fn);
+    }.f } });
 
-    // select(mailbox='INBOX', readonly=False)
-    const select_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("select"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            if (args.len == 0) {
-                const l = Dynamic.initList(.empty);
-                const p = [_]Dynamic{ Dynamic.initStr("OK"), l };
-                return Dynamic.initTuple(al, &p);
-            }
-            const self_dict = args[0];
+            if (args.len == 0) return Dynamic.initTuple(al, &[_]Dynamic{ Dynamic.initStr("OK"), Dynamic.initList(.empty) });
             const mb = if (args.len > 1 and args[1].value == .str_type) args[1].value.str_type else "INBOX";
-            const fd_v = self_dict.getSubscript(Dynamic.initStr("sock_fd"));
-            const fd: i32 = if (fd_v.value == .i64_type) @intCast(fd_v.value.i64_type) else -1;
-
-            var cbuf: [256]u8 = undefined;
-            const cmd = std.fmt.bufPrint(&cbuf, "SELECT \"{s}\"", .{mb}) catch "SELECT INBOX";
-            return imapSendRecv(fd, "A002", cmd, al);
+            if (hasCtrlOrNul(mb) or std.mem.indexOfScalar(u8, mb, '"') != null) return error.ValueError;
+            const cmd = try std.fmt.allocPrint(al, "SELECT \"{s}\"", .{mb});
+            defer al.free(cmd);
+            return imapSendRecv(try getSockFd(args[0]), "A002", cmd, al);
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("select"), select_fn);
+    }.f } });
 
-    // search(charset, *criteria)
-    const search_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("search"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            if (args.len == 0) {
-                const l = Dynamic.initList(.empty);
-                const p = [_]Dynamic{ Dynamic.initStr("OK"), l };
-                return Dynamic.initTuple(al, &p);
-            }
-            const self_dict = args[0];
-            const fd_v = self_dict.getSubscript(Dynamic.initStr("sock_fd"));
-            const fd: i32 = if (fd_v.value == .i64_type) @intCast(fd_v.value.i64_type) else -1;
-            return imapSendRecv(fd, "A003", "SEARCH ALL", al);
+            if (args.len == 0) return Dynamic.initTuple(al, &[_]Dynamic{ Dynamic.initStr("OK"), Dynamic.initList(.empty) });
+            return imapSendRecv(try getSockFd(args[0]), "A003", "SEARCH ALL", al);
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("search"), search_fn);
+    }.f } });
 
-    // fetch(message_set, message_parts)
-    const fetch_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("fetch"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            if (args.len == 0) {
-                const l = Dynamic.initList(.empty);
-                const p = [_]Dynamic{ Dynamic.initStr("OK"), l };
-                return Dynamic.initTuple(al, &p);
-            }
-            const self_dict = args[0];
+            if (args.len == 0) return Dynamic.initTuple(al, &[_]Dynamic{ Dynamic.initStr("OK"), Dynamic.initList(.empty) });
             const ms = if (args.len > 1 and args[1].value == .str_type) args[1].value.str_type else "1";
             const mp = if (args.len > 2 and args[2].value == .str_type) args[2].value.str_type else "(RFC822)";
-            const fd_v = self_dict.getSubscript(Dynamic.initStr("sock_fd"));
-            const fd: i32 = if (fd_v.value == .i64_type) @intCast(fd_v.value.i64_type) else -1;
-
-            var cbuf: [256]u8 = undefined;
-            const cmd = std.fmt.bufPrint(&cbuf, "FETCH {s} {s}", .{ ms, mp }) catch "FETCH 1 (RFC822)";
-            return imapSendRecv(fd, "A004", cmd, al);
+            if (hasCtrlOrNul(ms) or hasCtrlOrNul(mp)) return error.ValueError;
+            const cmd = try std.fmt.allocPrint(al, "FETCH {s} {s}", .{ ms, mp });
+            defer al.free(cmd);
+            return imapSendRecv(try getSockFd(args[0]), "A004", cmd, al);
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("fetch"), fetch_fn);
+    }.f } });
 
-    // close()
-    const close_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("close"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
-            if (args.len == 0) {
-                const l = Dynamic.initList(.empty);
-                const p = [_]Dynamic{ Dynamic.initStr("OK"), l };
-                return Dynamic.initTuple(al, &p);
-            }
-            const self_dict = args[0];
-            const fd_v = self_dict.getSubscript(Dynamic.initStr("sock_fd"));
-            const fd: i32 = if (fd_v.value == .i64_type) @intCast(fd_v.value.i64_type) else -1;
-            return imapSendRecv(fd, "A005", "CLOSE", al);
+            if (args.len == 0) return Dynamic.initTuple(al, &[_]Dynamic{ Dynamic.initStr("OK"), Dynamic.initList(.empty) });
+            return imapSendRecv(try getSockFd(args[0]), "A005", "CLOSE", al);
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("close"), close_fn);
+    }.f } });
 
-    // logout()
-    const logout_fn = Dynamic{ .value = .{ .func_type_slice = struct {
+    _ = d.setSubscript(Dynamic.initStr("logout"), Dynamic{ .value = .{ .func_type_slice = struct {
         fn f(al: std.mem.Allocator, args: []const Dynamic, _: ?Dynamic) anyerror!Dynamic {
             if (args.len > 0 and args[0].value == .dict_type) {
-                var self_dict = args[0];
-                const fd_v = self_dict.getSubscript(Dynamic.initStr("sock_fd"));
-                const fd: i32 = if (fd_v.value == .i64_type) @intCast(fd_v.value.i64_type) else -1;
+                var sd = args[0];
+                const fd = getSockFd(sd) catch -1;
                 if (fd >= 0) {
-                    _ = imapSendRecv(fd, "A006", "LOGOUT", al);
+                    _ = imapSendRecv(fd, "A006", "LOGOUT", al) catch Dynamic.initNone();
                     _ = std.os.linux.close(fd);
-                    _ = self_dict.setSubscript(Dynamic.initStr("sock_fd"), Dynamic.initInt(-1));
+                    _ = sd.setSubscript(Dynamic.initStr("sock_fd"), Dynamic.initInt(-1));
                 }
             }
             var l = Dynamic.initList(.empty);
-            _ = l.value.list_type.items.append(al, Dynamic.initStr("BYE SundaPy IMAP4 terminating")) catch {};
-            const p = [_]Dynamic{ Dynamic.initStr("BYE"), l };
-            return Dynamic.initTuple(al, &p);
+            try l.value.list_type.items.append(al, Dynamic.initStr("BYE SundaPy IMAP4 terminating"));
+            return Dynamic.initTuple(al, &[_]Dynamic{ Dynamic.initStr("BYE"), l });
         }
-    }.f } };
-    _ = d.setSubscript(Dynamic.initStr("logout"), logout_fn);
+    }.f } });
 
-    // Try connecting if host provided
     if (host_arg.value == .str_type and host_arg.value.str_type.len > 0) {
         const host_s = host_arg.value.str_type;
-        const port_v = if (port_arg.value == .i64_type) port_arg.value.i64_type else 143;
+        const port_v: i64 = if (port_arg.value == .i64_type) port_arg.value.i64_type else 143;
+        if (port_v < 1 or port_v > 65535) return error.ValueError;
+        if (host_s.len >= 255 or hasCtrlOrNul(host_s)) return error.ValueError;
         const port: u16 = @intCast(port_v);
 
         var hints: std.c.addrinfo = undefined;
         @memset(std.mem.asBytes(&hints), 0);
-        hints.family = std.os.linux.AF.INET;
+        hints.family = std.os.linux.AF.UNSPEC;
         hints.socktype = std.os.linux.SOCK.STREAM;
-
         var host_z: [256]u8 = undefined;
-        if (host_s.len < 255) {
-            @memcpy(host_z[0..host_s.len], host_s);
-            host_z[host_s.len] = 0;
-            var port_z: [16]u8 = undefined;
-            const port_str = std.fmt.bufPrintZ(&port_z, "{d}", .{port}) catch "143";
+        @memcpy(host_z[0..host_s.len], host_s);
+        host_z[host_s.len] = 0;
+        var port_z: [16]u8 = undefined;
+        const port_str = std.mem.printSentinel(&port_z, "{d}", .{port}, 0) catch return error.ValueError;
 
-            var res_addr: ?*std.c.addrinfo = null;
-            if (@intFromEnum(std.c.getaddrinfo(@ptrCast(&host_z), @ptrCast(port_str), &hints, &res_addr)) == 0 and res_addr != null) {
-                defer std.c.freeaddrinfo(res_addr.?);
-                const sockfd = std.os.linux.socket(std.os.linux.AF.INET, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC, 0);
-                if (@as(isize, @bitCast(sockfd)) >= 0) {
-                    const fd: i32 = @intCast(sockfd);
-                    var tv = std.os.linux.timeval{ .sec = 4, .usec = 0 };
-                    _ = std.os.linux.setsockopt(fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.SNDTIMEO, @ptrCast(&tv), @sizeOf(std.os.linux.timeval));
-                    _ = std.os.linux.setsockopt(fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(std.os.linux.timeval));
+        var res_addr: ?*std.c.addrinfo = null;
+        if (@intFromEnum(std.c.getaddrinfo(@ptrCast(&host_z), @ptrCast(port_str), &hints, &res_addr)) != 0 or res_addr == null) return error.GaiError;
+        defer std.c.freeaddrinfo(res_addr.?);
 
-                    const sa_ptr: *const std.os.linux.sockaddr = @ptrCast(res_addr.?.addr.?);
-                    if (@as(isize, @bitCast(std.os.linux.connect(fd, sa_ptr, res_addr.?.addrlen))) >= 0) {
-                        _ = d.setSubscript(Dynamic.initStr("sock_fd"), Dynamic.initInt(fd));
-                        var in_buf: [1024]u8 = undefined;
-                        _ = std.os.linux.recvfrom(fd, &in_buf, in_buf.len, 0, null, null);
-                    }
-                }
+        var cur = res_addr;
+        var sock_fd: i32 = -1;
+        while (cur) |ai| : (cur = ai.next) {
+            const sa = ai.addr orelse continue;
+            if (ai.family < 0) continue;
+            const sfd = std.os.linux.socket(@intCast(ai.family), std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC, 0);
+            const sfd_i: isize = @bitCast(sfd);
+            if (sfd_i < 0 or sfd_i > std.math.maxInt(i32)) continue;
+            const fd: i32 = @intCast(sfd_i);
+            var tv = std.os.linux.timeval{ .sec = 5, .usec = 0 };
+            _ = std.os.linux.setsockopt(fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.SNDTIMEO, @ptrCast(&tv), @sizeOf(std.os.linux.timeval));
+            _ = std.os.linux.setsockopt(fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(std.os.linux.timeval));
+            if (@as(isize, @bitCast(std.os.linux.connect(fd, @ptrCast(sa), ai.addrlen))) >= 0) {
+                sock_fd = fd;
+                break;
             }
+            _ = std.os.linux.close(fd);
         }
+        if (sock_fd < 0) return error.ConnectionError;
+        _ = d.setSubscript(Dynamic.initStr("sock_fd"), Dynamic.initInt(sock_fd));
+        const banner = try recvLine(sock_fd, alloc);
+        alloc.free(banner);
     }
 
     return d;
 }
 
 pub fn IMAP4_SSL(host_arg: Dynamic, port_arg: Dynamic) anyerror!Dynamic {
-    const port = if (port_arg.value == .none_type) Dynamic.initInt(993) else port_arg;
-    return IMAP4(host_arg, port);
+    _ = host_arg;
+    _ = port_arg;
+    // Refuse silent plaintext downgrade on TLS IMAP4 sessions.
+    return error.SSLError;
 }
 
 pub fn builtin_getattr(attr: []const u8) Dynamic {

@@ -11,7 +11,7 @@ pub fn split(allocator: std.mem.Allocator, self: Dynamic, sep: Dynamic) !Dynamic
         try list.append(allocator, Dynamic{ .value = .{ .str_type = part } });
     }
 
-    return Dynamic{ .value = .{ .list_type = .{ .items = list } } };
+    return Dynamic.initList(list);
 }
 
 pub fn replace(allocator: std.mem.Allocator, self: Dynamic, old: Dynamic, new: Dynamic) !Dynamic {

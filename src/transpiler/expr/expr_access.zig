@@ -2,7 +2,23 @@ const std = @import("std");
 const ast = @import("../../core/ast.zig");
 const Transpiler = @import("../transpiler.zig").Transpiler;
 
+fn emitBreakGetattrRes(self: *Transpiler, lid: usize, pad: []const u8, comptime wrap_any: bool) !void {
+    const o = if (wrap_any) "Dynamic.fromAny(" else "";
+    const c = if (wrap_any) ")" else "";
+    if (self.in_defer) {
+        try self.emit("{s}break :blk_{d} if (@typeInfo(@TypeOf(_res_{d})) == .error_union) {s}(_res_{d} catch break :blk_{d} Dynamic.initNone()){s} else {s}_res_{d}{s};\n", .{ pad, lid, lid, o, lid, lid, c, o, lid, c });
+    } else if (self.try_depth > 0) {
+        self.label_counter += 1;
+        const eid = self.label_counter;
+        try self.emit("{s}break :blk_{d} if (@typeInfo(@TypeOf(_res_{d})) == .error_union) {s}(_res_{d} catch |err_{d}| break :try_blk_{d} err_{d}){s} else {s}_res_{d}{s};\n", .{ pad, lid, lid, o, lid, eid, self.try_depth, eid, c, o, lid, c });
+    } else {
+        try self.emit("{s}break :blk_{d} if (@typeInfo(@TypeOf(_res_{d})) == .error_union) {s}(try _res_{d}){s} else {s}_res_{d}{s};\n", .{ pad, lid, lid, o, lid, c, o, lid, c });
+    }
+}
+
 pub fn transpileGetattr(self: *Transpiler, g: anytype) anyerror!void {
+    const esc_attr = try self.escapeKeyword(g.attr);
+    defer self.allocator.free(esc_attr);
     if (g.target.* == .identifier) {
         const id = g.target.identifier.name;
         var is_mod = false;
@@ -11,77 +27,60 @@ pub fn transpileGetattr(self: *Transpiler, g: anytype) anyerror!void {
         }
         if (!is_mod and self.module_aliases.get(id) != null) is_mod = true;
         if (is_mod) {
-            const esc_id = try self.escapeKeyword(id);
+            const esc_id_raw = try self.escapeKeyword(id);
+            defer self.allocator.free(esc_id_raw);
+            // Function-local imports are plain local `const`s, not `_sundapy_mod` decls.
+            const esc_id = if (self.isFnLocalImport(id))
+                try self.allocator.dupe(u8, esc_id_raw)
+            else
+                try std.fmt.allocPrint(self.allocator, "_sundapy_mod.{s}", .{esc_id_raw});
             defer self.allocator.free(esc_id);
-            if (self.is_strict) {
-                try self.emit("{s}.{s}", .{esc_id, g.attr});
+            const is_lazy_mod = self.lazy_imports.contains(id);
+            if (is_lazy_mod) {
+                self.label_counter += 1;
+                const lz_id = self.label_counter;
+                const dh = @import("../driver_helper.zig");
+                try self.emit("(blk_lz_{d}: {{ if (comptime @hasDecl({s}, \"__sundapy_module_init\")) ", .{ lz_id, esc_id });
+                try dh.emitPropagateOpen(self);
+                try self.emit("{s}.__sundapy_module_init()", .{esc_id});
+                try dh.emitPropagateCloseOr(self, "{}");
+                try self.emit("; break :blk_lz_{d} ", .{lz_id});
+            }
+            if (self.uses_annotations and std.mem.eql(u8, g.attr, "__annotations__")) {
+                try self.emit("(if (comptime @hasDecl({s}, \"__sundapy_mod_annotations\")) {s}.__sundapy_mod_annotations() else Dynamic.initDict(_sundapy_arena.alloc))", .{ esc_id, esc_id });
+            } else if (self.is_strict) {
+                try self.emit("{s}.{s}", .{ esc_id, esc_attr });
             } else {
                 try self.emit("(if (comptime @hasDecl({s}, \"{s}\")) (if (comptime @TypeOf({s}.{s}) == type) {s}.{s} else Dynamic.fromAny({s}.{s})) else if (comptime @hasDecl({s}, \"builtin_getattr\")) {s}.builtin_getattr(\"{s}\") else {s}.{s})", .{
-                    esc_id, g.attr, esc_id, g.attr, esc_id, g.attr, esc_id, g.attr,
+                    esc_id, g.attr, esc_id, esc_attr, esc_id, esc_attr, esc_id, esc_attr,
                     esc_id, esc_id, g.attr,
-                    esc_id, g.attr,
+                    esc_id, esc_attr,
                 });
             }
+            if (is_lazy_mod) try self.emit("; }})", .{});
             return;
         }
     }
 
-    self.label_counter += 1;
-    const lid = self.label_counter;
-    try self.emit("((blk_{d}: {{\n", .{lid});
-    try self.emit("    const _target_{d} = ", .{lid});
-    try self.transpileExpr(g.target);
-    try self.emit(";\n", .{});
-    try self.emit("    const T_{d} = @TypeOf(_target_{d});\n", .{ lid, lid });
-    try self.emit("    const info_{d} = @typeInfo(T_{d});\n", .{ lid, lid });
-    try self.emit("    if (T_{d} == Dynamic) {{\n", .{lid});
-    try self.emit("        break :blk_{d} _target_{d}.builtin_getattr(\"{s}\");\n", .{ lid, lid, g.attr });
-    try self.emit("    }} else if (info_{d} == .pointer and @typeInfo(info_{d}.pointer.child) == .@\"struct\") {{\n", .{ lid, lid });
-    try self.emit("        if (@hasField(info_{d}.pointer.child, \"{s}\")) {{\n", .{ lid, g.attr });
-    try self.emit("            const _f = @field(_target_{d}, \"{s}\");\n", .{ lid, g.attr });
-    try self.emit("            const F = @TypeOf(_f);\n", .{});
-    try self.emit("            if (F == Dynamic) break :blk_{d} _f;\n", .{lid});
-    try self.emit("            if (@typeInfo(F) == .int or F == comptime_int) break :blk_{d} Dynamic{{ .value = .{{ .i64_type = @intCast(_f) }} }};\n", .{lid});
-    try self.emit("            if (@typeInfo(F) == .float or F == comptime_float) break :blk_{d} Dynamic{{ .value = .{{ .float_type = @floatCast(_f) }} }};\n", .{lid});
-    try self.emit("            if (F == bool) break :blk_{d} Dynamic{{ .value = .{{ .bool_type = _f }} }};\n", .{lid});
-    try self.emit("            if (@typeInfo(F) == .pointer) break :blk_{d} Dynamic{{ .value = .{{ .str_type = _f }} }};\n", .{lid});
-    try self.emit("            break :blk_{d} Dynamic.fromAny(_f);\n", .{lid});
-    try self.emit("        }}\n", .{});
-    try self.emit("    }} else if (info_{d} == .@\"struct\") {{\n", .{lid});
-    try self.emit("        if (@hasField(T_{d}, \"{s}\")) {{\n", .{ lid, g.attr });
-    try self.emit("            const _f = @field(_target_{d}, \"{s}\");\n", .{ lid, g.attr });
-    try self.emit("            const F = @TypeOf(_f);\n", .{});
-    try self.emit("            if (F == Dynamic) break :blk_{d} _f;\n", .{lid});
-    try self.emit("            if (@typeInfo(F) == .int or F == comptime_int) break :blk_{d} Dynamic{{ .value = .{{ .i64_type = @intCast(_f) }} }};\n", .{lid});
-    try self.emit("            if (@typeInfo(F) == .float or F == comptime_float) break :blk_{d} Dynamic{{ .value = .{{ .float_type = @floatCast(_f) }} }};\n", .{lid});
-    try self.emit("            if (F == bool) break :blk_{d} Dynamic{{ .value = .{{ .bool_type = _f }} }};\n", .{lid});
-    try self.emit("            if (@typeInfo(F) == .pointer) break :blk_{d} Dynamic{{ .value = .{{ .str_type = _f }} }};\n", .{lid});
-    try self.emit("            break :blk_{d} Dynamic.fromAny(_f);\n", .{lid});
-    try self.emit("        }}\n", .{});
-    try self.emit("    }} else if (T_{d} == type) {{\n", .{lid});
-    try self.emit("        if (@hasDecl(_target_{d}, \"{s}\")) {{\n", .{ lid, g.attr });
-    try self.emit("            const _d = @field(_target_{d}, \"{s}\");\n", .{ lid, g.attr });
-    try self.emit("            const D = @TypeOf(_d);\n", .{});
-    try self.emit("            if (D == Dynamic) break :blk_{d} _d;\n", .{lid});
-    try self.emit("            if (@typeInfo(D) == .int or D == comptime_int) break :blk_{d} Dynamic{{ .value = .{{ .i64_type = @intCast(_d) }} }};\n", .{lid});
-    try self.emit("            if (@typeInfo(D) == .float or D == comptime_float) break :blk_{d} Dynamic{{ .value = .{{ .float_type = @floatCast(_d) }} }};\n", .{lid});
-    try self.emit("            if (D == bool) break :blk_{d} Dynamic{{ .value = .{{ .bool_type = _d }} }};\n", .{lid});
-    try self.emit("            if (@typeInfo(D) == .pointer) break :blk_{d} Dynamic{{ .value = .{{ .str_type = _d }} }};\n", .{lid});
-    try self.emit("            if (D == type and @hasDecl(_target_{d}, \"builtin_getattr\")) {{\n", .{lid});
-    try self.emit("                const _res_{d} = _target_{d}.builtin_getattr(\"{s}\");\n", .{ lid, lid, g.attr });
-    try self.emit("                break :blk_{d} if (@typeInfo(@TypeOf(_res_{d})) == .error_union) try _res_{d} else _res_{d};\n", .{ lid, lid, lid, lid });
-    try self.emit("            }}\n", .{});
-    try self.emit("            break :blk_{d} Dynamic.fromAny(_d);\n", .{lid});
-    try self.emit("        }} else if (@hasDecl(_target_{d}, \"builtin_getattr\")) {{\n", .{lid});
-    try self.emit("            const _res_{d} = _target_{d}.builtin_getattr(\"{s}\");\n", .{ lid, lid, g.attr });
-    try self.emit("            break :blk_{d} if (@typeInfo(@TypeOf(_res_{d})) == .error_union) try _res_{d} else _res_{d};\n", .{ lid, lid, lid, lid });
-    try self.emit("        }}\n", .{});
-    try self.emit("    }} else if ((info_{d} == .@\"struct\" or info_{d} == .@\"union\") and @hasDecl(T_{d}, \"builtin_getattr\")) {{\n", .{ lid, lid, lid });
-    try self.emit("        const _res_{d} = _target_{d}.builtin_getattr(\"{s}\");\n", .{ lid, lid, g.attr });
-    try self.emit("        break :blk_{d} if (@typeInfo(@TypeOf(_res_{d})) == .error_union) try _res_{d} else _res_{d};\n", .{ lid, lid, lid, lid });
-    try self.emit("    }}\n", .{});
-    try self.emit("    break :blk_{d} Dynamic{{ .value = .none_type }};\n", .{lid});
-    try self.emit("}}))", .{});
+    if (self.uses_annotations and try @import("../stmt/stmt_annotations.zig").emitAttrAnnotation(self, g, true)) {
+        return;
+    }
+
+    if (self.in_defer) {
+        try self.emit("(_sundapy_getattr(", .{});
+        try self.transpileExpr(g.target);
+        try self.emit(", \"{s}\") catch Dynamic.initNone())", .{g.attr});
+    } else if (self.try_depth > 0) {
+        self.label_counter += 1;
+        const eid = self.label_counter;
+        try self.emit("(_sundapy_getattr(", .{});
+        try self.transpileExpr(g.target);
+        try self.emit(", \"{s}\") catch |err_{d}| break :try_blk_{d} err_{d})", .{ g.attr, eid, self.try_depth, eid });
+    } else {
+        try self.emit("(try _sundapy_getattr(", .{});
+        try self.transpileExpr(g.target);
+        try self.emit(", \"{s}\"))", .{g.attr});
+    }
 }
 
 pub fn transpileSafeGetattr(self: *Transpiler, g: anytype) anyerror!void {

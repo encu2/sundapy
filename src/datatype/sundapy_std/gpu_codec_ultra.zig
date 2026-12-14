@@ -242,24 +242,30 @@ pub fn bcsrDecompressSliceInto(comp_data: []const u8, out_slice: []f32) !void {
     const words_per_row: usize = std.mem.readInt(u32, comp_data[8..12], .little);
     const nnz: usize = std.mem.readInt(u32, comp_data[12..16], .little);
 
-    const expected_total = 16 + (rows + 1) * 4 + (rows * words_per_row) * 8 + nnz * 4;
+    const rows_plus_1 = std.math.add(usize, rows, 1) catch return error.Overflow;
+    const hdr_off = std.math.mul(usize, rows_plus_1, 4) catch return error.Overflow;
+    const r_words = std.math.mul(usize, rows, words_per_row) catch return error.Overflow;
+    const bm_bytes = std.math.mul(usize, r_words, 8) catch return error.Overflow;
+    const val_bytes = std.math.mul(usize, nnz, 4) catch return error.Overflow;
+    const expected_total = std.math.add(usize, 16, std.math.add(usize, hdr_off, std.math.add(usize, bm_bytes, val_bytes) catch return error.Overflow) catch return error.Overflow) catch return error.Overflow;
     if (comp_data.len < expected_total) return error.TruncatedStream;
 
-    const total_elements = rows * cols;
+    const total_elements = std.math.mul(usize, rows, cols) catch return error.Overflow;
     if (total_elements > out_slice.len) return error.BufferTooSmall;
     @memset(out_slice[0..total_elements], 0.0);
 
     var cur: usize = 16;
-    const row_offsets = try std.heap.c_allocator.alloc(usize, rows + 1);
+    const row_offsets = try std.heap.c_allocator.alloc(usize, rows_plus_1);
     defer std.heap.c_allocator.free(row_offsets);
-    for (0..rows + 1) |r| {
+    for (0..rows_plus_1) |r| {
         row_offsets[r] = std.mem.readInt(u32, comp_data[cur .. cur + 4][0..4], .little);
+        if (row_offsets[r] > nnz) return error.CorruptData;
         cur += 4;
     }
 
-    const bitmasks = try std.heap.c_allocator.alloc(u64, rows * words_per_row);
+    const bitmasks = try std.heap.c_allocator.alloc(u64, r_words);
     defer std.heap.c_allocator.free(bitmasks);
-    for (0..rows * words_per_row) |i| {
+    for (0..r_words) |i| {
         bitmasks[i] = std.mem.readInt(u64, comp_data[cur .. cur + 8][0..8], .little);
         cur += 8;
     }
@@ -276,6 +282,7 @@ pub fn bcsrDecompressSliceInto(comp_data: []const u8, out_slice: []f32) !void {
         const row_start = r * cols;
         var val_idx = row_offsets[r];
         const end_val = row_offsets[r + 1];
+        if (val_idx > end_val) return error.CorruptData;
 
         for (0..words_per_row) |w| {
             var mask = bitmasks[r * words_per_row + w];

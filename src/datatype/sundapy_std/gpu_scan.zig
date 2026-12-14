@@ -14,7 +14,7 @@ pub fn prefix_sum(in_dyn: Dynamic, out_dyn: Dynamic) anyerror!Dynamic {
     const src: *GpuBuffer = @ptrCast(@alignCast(in_dyn.value.gpu_buffer_type));
     const dst: *GpuBuffer = @ptrCast(@alignCast(out_dyn.value.gpu_buffer_type));
 
-    const n = @min(src.size, dst.size);
+    const n = @min(@min(src.size, src.data.len), @min(dst.size, dst.data.len));
     if (n == 0) return Dynamic.initNone();
 
     // Fast SIMD-accelerated inclusive scan
@@ -53,7 +53,7 @@ pub fn exclusive_scan(in_dyn: Dynamic, out_dyn: Dynamic) anyerror!Dynamic {
     const src: *GpuBuffer = @ptrCast(@alignCast(in_dyn.value.gpu_buffer_type));
     const dst: *GpuBuffer = @ptrCast(@alignCast(out_dyn.value.gpu_buffer_type));
 
-    const n = @min(src.size, dst.size);
+    const n = @min(@min(src.size, src.data.len), @min(dst.size, dst.data.len));
     if (n == 0) return Dynamic.initNone();
 
     var running_acc: f32 = 0.0;
@@ -70,14 +70,15 @@ pub fn exclusive_scan(in_dyn: Dynamic, out_dyn: Dynamic) anyerror!Dynamic {
 pub fn reduce_min(buf_dyn: Dynamic) anyerror!Dynamic {
     if (buf_dyn.value != .gpu_buffer_type) return error.TypeError;
     const buf: *GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
-    if (buf.size == 0) return Dynamic.initFloat(0.0);
+    const n = @min(buf.size, buf.data.len);
+    if (n == 0) return Dynamic.initFloat(0.0);
 
     const Vector8f = @Vector(8, f32);
     var v_min: Vector8f = @splat(std.math.inf(f32));
     var min_val: f32 = std.math.inf(f32);
 
     var i: usize = 0;
-    while (i + 8 <= buf.size) : (i += 8) {
+    while (i + 8 <= n) : (i += 8) {
         const v: Vector8f = buf.data[i..][0..8].*;
         v_min = @min(v_min, v);
     }
@@ -85,7 +86,7 @@ pub fn reduce_min(buf_dyn: Dynamic) anyerror!Dynamic {
     for (arr_min) |val| {
         min_val = @min(min_val, val);
     }
-    while (i < buf.size) : (i += 1) {
+    while (i < n) : (i += 1) {
         min_val = @min(min_val, buf.data[i]);
     }
     return Dynamic.initFloat(@floatCast(min_val));
@@ -94,14 +95,15 @@ pub fn reduce_min(buf_dyn: Dynamic) anyerror!Dynamic {
 pub fn reduce_max(buf_dyn: Dynamic) anyerror!Dynamic {
     if (buf_dyn.value != .gpu_buffer_type) return error.TypeError;
     const buf: *GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
-    if (buf.size == 0) return Dynamic.initFloat(0.0);
+    const n = @min(buf.size, buf.data.len);
+    if (n == 0) return Dynamic.initFloat(0.0);
 
     const Vector8f = @Vector(8, f32);
     var v_max: Vector8f = @splat(-std.math.inf(f32));
     var max_val: f32 = -std.math.inf(f32);
 
     var i: usize = 0;
-    while (i + 8 <= buf.size) : (i += 8) {
+    while (i + 8 <= n) : (i += 8) {
         const v: Vector8f = buf.data[i..][0..8].*;
         v_max = @max(v_max, v);
     }
@@ -109,7 +111,7 @@ pub fn reduce_max(buf_dyn: Dynamic) anyerror!Dynamic {
     for (arr_max) |val| {
         max_val = @max(max_val, val);
     }
-    while (i < buf.size) : (i += 1) {
+    while (i < n) : (i += 1) {
         max_val = @max(max_val, buf.data[i]);
     }
     return Dynamic.initFloat(@floatCast(max_val));
@@ -118,14 +120,15 @@ pub fn reduce_max(buf_dyn: Dynamic) anyerror!Dynamic {
 pub fn reduce_prod(buf_dyn: Dynamic) anyerror!Dynamic {
     if (buf_dyn.value != .gpu_buffer_type) return error.TypeError;
     const buf: *GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
-    if (buf.size == 0) return Dynamic.initFloat(1.0);
+    const n = @min(buf.size, buf.data.len);
+    if (n == 0) return Dynamic.initFloat(1.0);
 
     const Vector8f = @Vector(8, f32);
     var v_prod: Vector8f = @splat(1.0);
     var prod_val: f32 = 1.0;
 
     var i: usize = 0;
-    while (i + 8 <= buf.size) : (i += 8) {
+    while (i + 8 <= n) : (i += 8) {
         const v: Vector8f = buf.data[i..][0..8].*;
         v_prod = v_prod * v;
     }
@@ -133,7 +136,7 @@ pub fn reduce_prod(buf_dyn: Dynamic) anyerror!Dynamic {
     for (arr_prod) |val| {
         prod_val *= val;
     }
-    while (i < buf.size) : (i += 1) {
+    while (i < n) : (i += 1) {
         prod_val *= buf.data[i];
     }
     return Dynamic.initFloat(@floatCast(prod_val));
@@ -142,12 +145,13 @@ pub fn reduce_prod(buf_dyn: Dynamic) anyerror!Dynamic {
 pub fn argmin(buf_dyn: Dynamic) anyerror!Dynamic {
     if (buf_dyn.value != .gpu_buffer_type) return error.TypeError;
     const buf: *GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
-    if (buf.size == 0) return Dynamic.initInt(-1);
+    const n = @min(buf.size, buf.data.len);
+    if (n == 0) return Dynamic.initInt(-1);
 
     var best_idx: usize = 0;
     var best_val: f32 = buf.data[0];
 
-    for (buf.data, 0..) |v, idx| {
+    for (buf.data[0..n], 0..) |v, idx| {
         if (v < best_val) {
             best_val = v;
             best_idx = idx;
@@ -159,12 +163,13 @@ pub fn argmin(buf_dyn: Dynamic) anyerror!Dynamic {
 pub fn argmax(buf_dyn: Dynamic) anyerror!Dynamic {
     if (buf_dyn.value != .gpu_buffer_type) return error.TypeError;
     const buf: *GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
-    if (buf.size == 0) return Dynamic.initInt(-1);
+    const n = @min(buf.size, buf.data.len);
+    if (n == 0) return Dynamic.initInt(-1);
 
     var best_idx: usize = 0;
     var best_val: f32 = buf.data[0];
 
-    for (buf.data, 0..) |v, idx| {
+    for (buf.data[0..n], 0..) |v, idx| {
         if (v > best_val) {
             best_val = v;
             best_idx = idx;
@@ -176,20 +181,20 @@ pub fn argmax(buf_dyn: Dynamic) anyerror!Dynamic {
 pub fn radix_sort(keys_dyn: Dynamic) anyerror!Dynamic {
     if (keys_dyn.value != .gpu_buffer_type) return error.TypeError;
     const keys: *GpuBuffer = @ptrCast(@alignCast(keys_dyn.value.gpu_buffer_type));
-    const n = keys.size;
+    const n = @min(keys.size, keys.data.len);
     if (n <= 1) return Dynamic.initNone();
 
     const temp = try std.heap.c_allocator.alloc(f32, n);
     defer std.heap.c_allocator.free(temp);
 
-    var src = keys.data;
+    var src = keys.data[0..n];
     var dst = temp;
 
     // 8 passes of 4 bits each (32-bit float radix sort)
     var pass: usize = 0;
     while (pass < 8) : (pass += 1) {
         const shift: u5 = @intCast(pass * 4);
-        var count = [_]usize{0} ** 16;
+        var count: [16]usize = @splat(0);
 
         for (src) |f| {
             var u: u32 = @bitCast(f);
@@ -201,7 +206,7 @@ pub fn radix_sort(keys_dyn: Dynamic) anyerror!Dynamic {
             count[bucket] += 1;
         }
 
-        var offset = [_]usize{0} ** 16;
+        var offset: [16]usize = @splat(0);
         var acc: usize = 0;
         for (0..16) |b| {
             offset[b] = acc;
@@ -224,7 +229,7 @@ pub fn radix_sort(keys_dyn: Dynamic) anyerror!Dynamic {
     }
 
     if (src.ptr != keys.data.ptr) {
-        @memcpy(keys.data, src);
+        @memcpy(keys.data[0..n], src);
     }
     keys.toDevice();
     return Dynamic.initNone();

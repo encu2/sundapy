@@ -5,6 +5,7 @@ const gpu_types = @import("datatype/gpu_types.zig");
 const GpuBuffer = gpu_types.GpuBuffer;
 const driver = @import("gpu_driver.zig");
 const buddy = @import("gpu_slab_buddy.zig");
+const sync = @import("gpu_sync.zig");
 
 // ============================================================================
 // Ultra-Fast VRAM Slab & Buddy Sub-Allocator (Zero-Driver Calls, 256B Aligned)
@@ -66,28 +67,44 @@ pub const SlabPage = struct {
     }
 };
 
-pub const SpinLock = struct {
-    state: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+pub const SpinLock = sync.FutexMutex;
 
-    pub fn lock(self: *SpinLock) void {
-        while (self.state.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
+fn getRecommendedSlabPoolBytes() usize {
+    if (@import("builtin").target.os.tag == .linux) {
+        const rc = std.os.linux.open("/proc/meminfo", .{ .ACCMODE = .RDONLY }, 0);
+        const fd_signed: isize = @bitCast(rc);
+        if (fd_signed >= 0) {
+            const fd: i32 = @intCast(fd_signed);
+            defer _ = std.os.linux.close(fd);
+            var buf: [256]u8 = undefined;
+            const n = std.os.linux.read(fd, &buf, buf.len);
+            const sn: isize = @bitCast(n);
+            if (sn > 0) {
+                const sl = buf[0..@intCast(sn)];
+                if (std.mem.indexOf(u8, sl, "MemTotal:")) |pos| {
+                    var idx = pos + "MemTotal:".len;
+                    while (idx < sl.len and (sl[idx] == ' ' or sl[idx] == '\t')) : (idx += 1) {}
+                    const start = idx;
+                    while (idx < sl.len and sl[idx] >= '0' and sl[idx] <= '9') : (idx += 1) {}
+                    if (idx > start) {
+                        const kb = std.fmt.parseInt(u64, sl[start..idx], 10) catch 0;
+                        if (kb > 0 and kb < 2 * 1024 * 1024) return 16 * 1024 * 1024;
+                    }
+                }
+            }
         }
     }
-
-    pub fn unlock(self: *SpinLock) void {
-        self.state.store(false, .release);
-    }
-};
+    return MASTER_POOL_BYTES;
+}
 
 pub const VramSlabManager = struct {
     master_host_mem: []u8 = &[_]u8{},
     master_dev_ptr: u64 = 0,
+    master_pool_bytes: usize = MASTER_POOL_BYTES,
     is_managed: bool = false,
-    buddy_allocator: buddy.BuddyAllocator = undefined,
-    pages_per_class: [SIZE_CLASSES.len]std.ArrayList(SlabPage),
-
-    active_allocations: std.AutoHashMap(usize, SlabSlot),
+    buddy_allocator: buddy.BuddyAllocator = .{},
+    pages_per_class: [SIZE_CLASSES.len]std.ArrayList(SlabPage) = @splat(.empty),
+    active_allocations: ?std.AutoHashMap(usize, SlabSlot) = null,
     total_allocated_bytes: usize = 0,
     total_alloc_count: usize = 0,
     total_free_count: usize = 0,
@@ -95,39 +112,49 @@ pub const VramSlabManager = struct {
     is_init: bool = false,
 
     pub fn init(self: *VramSlabManager) !void {
-        if (self.is_init) return;
+        if (@atomicLoad(bool, &self.is_init, .acquire)) return;
         self.lock.lock();
         defer self.lock.unlock();
         if (self.is_init) return;
 
+        const pool_bytes = getRecommendedSlabPoolBytes();
+        self.master_pool_bytes = pool_bytes;
+
         driver.initGpuDriver(null);
         if (driver.active_backend == .cuda and driver.cuda_api != null and driver.cuda_api.?.cuMemAllocManaged != null) {
             var cu_ptr: driver.CUdeviceptr = 0;
-            if (driver.cuda_api.?.cuMemAllocManaged.?(&cu_ptr, MASTER_POOL_BYTES, 1) == driver.CUDA_SUCCESS) {
-                const host_ptr: [*]u8 = @ptrFromInt(cu_ptr);
-                self.master_host_mem = host_ptr[0..MASTER_POOL_BYTES];
-                self.master_dev_ptr = cu_ptr;
-                self.is_managed = true;
+            if (driver.cuda_api.?.cuMemAllocManaged.?(&cu_ptr, pool_bytes, 1) == driver.CUDA_SUCCESS and cu_ptr != 0) {
+                if (std.math.cast(usize, cu_ptr)) |addr| {
+                    const host_ptr: [*]u8 = @ptrFromInt(addr);
+                    self.master_host_mem = host_ptr[0..pool_bytes];
+                    self.master_dev_ptr = cu_ptr;
+                    self.is_managed = true;
+                } else {
+                    driver.freeCudaDevicePtr(cu_ptr);
+                }
             }
         }
 
         if (self.master_host_mem.len == 0) {
-            self.master_host_mem = try std.heap.c_allocator.alloc(u8, MASTER_POOL_BYTES);
+            self.master_host_mem = try std.heap.c_allocator.alloc(u8, pool_bytes);
             if (driver.active_backend == .cuda and driver.cuda_api != null) {
                 var cu_ptr: driver.CUdeviceptr = 0;
-                if (driver.cuda_api.?.cuMemAlloc(&cu_ptr, MASTER_POOL_BYTES) == driver.CUDA_SUCCESS) {
+                if (driver.cuda_api.?.cuMemAlloc(&cu_ptr, pool_bytes) == driver.CUDA_SUCCESS and cu_ptr != 0) {
                     self.master_dev_ptr = cu_ptr;
                 }
             }
         }
         @memset(self.master_host_mem, 0);
 
-        try self.buddy_allocator.init(MASTER_POOL_BYTES);
+        try self.buddy_allocator.init(pool_bytes);
         for (0..SIZE_CLASSES.len) |i| {
             self.pages_per_class[i] = .empty;
         }
         self.active_allocations = std.AutoHashMap(usize, SlabSlot).init(std.heap.c_allocator);
-        self.is_init = true;
+        if (gpu_types.buffer_slab_free_fn == null) {
+            gpu_types.buffer_slab_free_fn = slabFreeRaw;
+        }
+        @atomicStore(bool, &self.is_init, true, .release);
     }
 
     fn findSizeClass(bytes: usize) ?usize {
@@ -138,6 +165,7 @@ pub const VramSlabManager = struct {
     }
 
     pub fn alloc(self: *VramSlabManager, req_bytes: usize) !struct { dev_ptr: u64, host_ptr: [*]u8, size_bytes: usize } {
+        if (!@atomicLoad(bool, &self.is_init, .acquire)) try self.init();
         self.lock.lock();
         defer self.lock.unlock();
 
@@ -150,11 +178,13 @@ pub const VramSlabManager = struct {
             for (page_list.items, 0..) |*page, p_idx| {
                 if (page.allocSlot()) |slot_res| {
                     const host_addr = @intFromPtr(slot_res.host_ptr);
-                    self.active_allocations.put(host_addr, .{
-                        .page_idx = @intCast(p_idx),
-                        .slot_idx = slot_res.slot_idx,
-                        .size_class_idx = @intCast(sc_idx),
-                    }) catch {};
+                    if (self.active_allocations) |*map| {
+                        map.put(host_addr, .{
+                            .page_idx = @intCast(p_idx),
+                            .slot_idx = slot_res.slot_idx,
+                            .size_class_idx = @intCast(sc_idx),
+                        }) catch {};
+                    }
                     self.total_allocated_bytes += slot_size;
                     return .{ .dev_ptr = slot_res.dev_ptr, .host_ptr = slot_res.host_ptr, .size_bytes = slot_size };
                 }
@@ -162,6 +192,7 @@ pub const VramSlabManager = struct {
 
             // Allocate a new SlabPage from Buddy Allocator
             const buddy_res = self.buddy_allocator.alloc(SLAB_PAGE_BYTES) orelse return error.OutOfMemory;
+            if (buddy_res.offset + SLAB_PAGE_BYTES > self.master_host_mem.len) return error.OutOfMemory;
             const dev_base = if (self.master_dev_ptr != 0) self.master_dev_ptr + buddy_res.offset else 0;
             const host_slice = self.master_host_mem[buddy_res.offset .. buddy_res.offset + SLAB_PAGE_BYTES];
 
@@ -171,17 +202,20 @@ pub const VramSlabManager = struct {
             try page_list.append(std.heap.c_allocator, new_page);
 
             const host_addr = @intFromPtr(slot_res.host_ptr);
-            self.active_allocations.put(host_addr, .{
-                .page_idx = @intCast(new_p_idx),
-                .slot_idx = slot_res.slot_idx,
-                .size_class_idx = @intCast(sc_idx),
-            }) catch {};
+            if (self.active_allocations) |*map| {
+                map.put(host_addr, .{
+                    .page_idx = @intCast(new_p_idx),
+                    .slot_idx = slot_res.slot_idx,
+                    .size_class_idx = @intCast(sc_idx),
+                }) catch {};
+            }
             self.total_allocated_bytes += slot_size;
             return .{ .dev_ptr = slot_res.dev_ptr, .host_ptr = slot_res.host_ptr, .size_bytes = slot_size };
         }
 
         // 2. Direct Buddy allocation for blocks > 64KB
-        const aligned_req = (req_bytes + (GPU_ALIGNMENT - 1)) & ~(GPU_ALIGNMENT - 1);
+        const aligned_tmp = std.math.add(usize, req_bytes, GPU_ALIGNMENT - 1) catch return error.Overflow;
+        const aligned_req = aligned_tmp & ~(GPU_ALIGNMENT - 1);
         const buddy_res = self.buddy_allocator.alloc(aligned_req) orelse return error.OutOfMemory;
         const dev_base = if (self.master_dev_ptr != 0) self.master_dev_ptr + buddy_res.offset else 0;
         const host_ptr = self.master_host_mem.ptr + buddy_res.offset;
@@ -191,28 +225,34 @@ pub const VramSlabManager = struct {
     }
 
     pub fn free(self: *VramSlabManager, host_ptr: [*]u8) void {
+        if (!@atomicLoad(bool, &self.is_init, .acquire) or self.master_host_mem.len == 0) return;
         self.lock.lock();
         defer self.lock.unlock();
 
         self.total_free_count += 1;
         const addr = @intFromPtr(host_ptr);
-        if (self.active_allocations.fetchRemove(addr)) |entry| {
-            const sc_idx = entry.value.size_class_idx;
-            const p_idx = entry.value.page_idx;
-            const s_idx = entry.value.slot_idx;
-            if (sc_idx < SIZE_CLASSES.len and p_idx < self.pages_per_class[sc_idx].items.len) {
-                self.pages_per_class[sc_idx].items[p_idx].freeSlot(s_idx);
-                if (self.total_allocated_bytes >= SIZE_CLASSES[sc_idx]) {
-                    self.total_allocated_bytes -= SIZE_CLASSES[sc_idx];
+        if (self.active_allocations) |*map| {
+            if (map.fetchRemove(addr)) |entry| {
+                const sc_idx = entry.value.size_class_idx;
+                const p_idx = entry.value.page_idx;
+                const s_idx = entry.value.slot_idx;
+                if (sc_idx < SIZE_CLASSES.len and p_idx < self.pages_per_class[sc_idx].items.len) {
+                    self.pages_per_class[sc_idx].items[p_idx].freeSlot(s_idx);
+                    if (self.total_allocated_bytes >= SIZE_CLASSES[sc_idx]) {
+                        self.total_allocated_bytes -= SIZE_CLASSES[sc_idx];
+                    }
                 }
+                return;
             }
-            return;
         }
 
         // Must be a Buddy block
-        const offset = addr - @intFromPtr(self.master_host_mem.ptr);
-        if (offset < MASTER_POOL_BYTES) {
-            _ = self.buddy_allocator.free(offset);
+        const base_addr = @intFromPtr(self.master_host_mem.ptr);
+        if (addr >= base_addr) {
+            const offset = addr - base_addr;
+            if (offset < self.master_pool_bytes) {
+                _ = self.buddy_allocator.free(offset);
+            }
         }
     }
 
@@ -261,7 +301,7 @@ pub const VramSlabManager = struct {
         const frag_ratio = if (total_free > 0) (1.0 - (@as(f64, @floatFromInt(max_contig)) / @as(f64, @floatFromInt(total_free)))) * 100.0 else 0.0;
 
         var dict = Dynamic.initDict(std.heap.c_allocator);
-        try dict.value.dict_type.put(Dynamic.initStr("master_pool_bytes"), Dynamic.initInt(@intCast(MASTER_POOL_BYTES)));
+        try dict.value.dict_type.put(Dynamic.initStr("master_pool_bytes"), Dynamic.initInt(@intCast(self.master_pool_bytes)));
         try dict.value.dict_type.put(Dynamic.initStr("allocated_bytes"), Dynamic.initInt(@intCast(self.total_allocated_bytes)));
         try dict.value.dict_type.put(Dynamic.initStr("total_free_bytes"), Dynamic.initInt(@intCast(total_free)));
         try dict.value.dict_type.put(Dynamic.initStr("fragmentation_ratio"), Dynamic.initFloat(frag_ratio));
@@ -271,13 +311,10 @@ pub const VramSlabManager = struct {
     }
 };
 
-var global_slab_manager: VramSlabManager = .{
-    .pages_per_class = undefined,
-    .active_allocations = undefined,
-};
+var global_slab_manager: VramSlabManager = .{};
 
 pub fn getGlobalSlabManager() *VramSlabManager {
-    if (!global_slab_manager.is_init) {
+    if (!@atomicLoad(bool, &global_slab_manager.is_init, .acquire)) {
         global_slab_manager.init() catch {};
     }
     return &global_slab_manager;
@@ -291,10 +328,11 @@ pub fn slabFreeRaw(ptr: [*]u8) void {
 pub fn slab_alloc(size_dyn: Dynamic) anyerror!Dynamic {
     if (size_dyn.value != .i64_type) return error.TypeError;
     const num_floats: usize = @intCast(@max(1, size_dyn.value.i64_type));
-    const byte_size = num_floats * @sizeOf(f32);
+    const byte_size = std.math.mul(usize, num_floats, @sizeOf(f32)) catch return error.Overflow;
 
     const mgr = getGlobalSlabManager();
     const res = try mgr.alloc(byte_size);
+    errdefer mgr.free(res.host_ptr);
 
     const host_floats: [*]f32 = @ptrCast(@alignCast(res.host_ptr));
     const gbuf = try std.heap.c_allocator.create(GpuBuffer);
@@ -317,11 +355,16 @@ pub fn slab_alloc(size_dyn: Dynamic) anyerror!Dynamic {
 pub fn slab_free(buf_dyn: Dynamic) anyerror!Dynamic {
     if (buf_dyn.value != .gpu_buffer_type) return error.TypeError;
     const buf: *GpuBuffer = @ptrCast(@alignCast(buf_dyn.value.gpu_buffer_type));
-    if (buf.data.len > 0) {
-        const mgr = getGlobalSlabManager();
-        mgr.free(@ptrCast(buf.data.ptr));
+    // Avoid double-free: if gpu_types.buffer_slab_free_fn is registered, buf.deinit() invokes slabFreeRaw
+    if (buf.is_suballocated and gpu_types.buffer_slab_free_fn != null) {
+        buf.deinit();
+    } else {
+        if (buf.data.len > 0) {
+            getGlobalSlabManager().free(@ptrCast(buf.data.ptr));
+            buf.data = &[_]f32{};
+        }
+        buf.deinit();
     }
-    buf.deinit();
     return Dynamic.initNone();
 }
 

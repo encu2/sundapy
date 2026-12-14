@@ -37,7 +37,7 @@
       "hasil = .()",
       "print(\"Hasil C:\", hasil)"
     ],
-    "description": "Direct C Header Import (@cImport): Mengimpor file header .h atau library C langsung ke kode SundaPy tanpa runtime wrapper."
+    "description": "Direct C Header Import (zig translate-c): Mengimpor file header .h atau library C langsung ke kode SundaPy tanpa runtime wrapper."
   },
   "SundaPy Keyword If": {
     "prefix": [
